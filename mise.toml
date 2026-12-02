@@ -111,6 +111,10 @@ description = "Fuzz one target (smtp_session, proxy_header, seal_frame, link_fra
 dir = "fuzz"
 run = "cargo +nightly fuzz run"
 
+[tasks.fixtures]
+description = "Write this version's fixture set to crates/hopmail-e2e/fixtures/<version>/ (once per release; never overwrites)"
+run = "cargo run -q -p hopmail-e2e --bin fixtures --"
+
 [tasks."diagrams:check"]
 description = "Fail if a committed SVG differs from what its .d2 source renders"
 run = "scripts/diagrams.sh --check"

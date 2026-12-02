@@ -18,6 +18,7 @@ Exit criteria, for `0.1.0`:
 - [ ] DuckDuckGo's forwarding headers measured from real forwarded mail, and the README's *to be measured* replaced with what can be relied on.
 - [ ] Both images and charts running on a real cluster on both amd64 and arm64.
 - [ ] No cargo-vet exemptions left for direct dependencies.
+- [ ] The first fixture set committed (`mise run fixtures` at `0.1.0`), and one more with every release after, so each version is tested against every older one's data.
 
 Then the previous MX is removed and `0.1.0` is released.
 
@@ -39,7 +40,7 @@ Exit criteria, for 1.0 ("stable"):
 
 1. Read the release notes for config, `data_dir` and API changes.
 2. Back up `data_dir` (it's ciphertext and the state database; safe to copy anywhere).
-3. Upgrade the drain first, then the relay. A drain opens anything an older or newer relay seals: the seal frame is versioned (`HOPMAIL1`).
+3. Upgrade the drain first, then the relay. A drain opens anything an older or newer relay seals: the seal frame is versioned (`HOPMAIL1`), and readers ignore metadata fields they don't know. Each database records its `schema_version` and is migrated forward on start; a database a newer version has touched is refused, so a rollback needs the backup.
 4. Watch [what to watch](README.md#what-to-watch) for an hour, and `hopmail_relay_messages_accepted_total` for the first real message.
 
 To roll back: if the release notes say `data_dir` is compatible with the previous version, put the previous binary back and restart. If not, run until `hopmail_relay_spool_messages` is 0 with the drain up, stop the relay (senders retry, or use the backup MX), then restore the previous binary and the `data_dir` backup. Never copy spool files between data directories: at startup the relay deletes any spool file without an index row, as the leftover of an interrupted write.

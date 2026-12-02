@@ -1310,10 +1310,14 @@ dependencies = [
 name = "hopmail-e2e"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "age",
+ "chacha20poly1305",
  "hopmail-core",
  "hopmail-drain",
  "hopmail-relay",
  "prometheus-client",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
