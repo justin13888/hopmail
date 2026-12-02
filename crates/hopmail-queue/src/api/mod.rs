@@ -4,6 +4,7 @@
 
 pub mod addy;
 pub mod jmap;
+pub mod oidc;
 pub mod principal;
 pub mod ui;
 
@@ -29,6 +30,7 @@ pub const MAX_REQUEST: u64 = 1 << 20;
 pub struct Ctx {
     pub(crate) parts: Parts,
     pub(crate) api: Arc<ApiConfig>,
+    pub(crate) oidc: Option<Arc<oidc::Oidc>>,
 }
 
 impl Ctx {
@@ -129,6 +131,9 @@ macro_rules! router {
                 ui::revoke_token,
                 ui::queue_status,
                 ui::list_users,
+                oidc::login,
+                oidc::callback,
+                oidc::logout,
             ])
             .intercept(kynos::middleware::limits::body_size::BodySize::new(MAX_REQUEST))
             // Bearer tokens aren't ambient, so any origin may call with one (Bitwarden's web vault
@@ -142,10 +147,11 @@ macro_rules! router {
     };
 }
 
-/// Builds the service.
+/// Builds the service. `oidc` is `None` when sign-in isn't configured.
 pub fn service(
     parts: Parts,
     api: Arc<ApiConfig>,
+    oidc: Option<Arc<oidc::Oidc>>,
 ) -> Result<kynos::router::service::Service<PublicApi>, String> {
     let store = parts.aliases.store().clone();
     let sessions = Sessions {
@@ -154,7 +160,7 @@ pub fn service(
     };
     router!()
         .build(PublicApi {
-            ctx: Ctx { parts, api },
+            ctx: Ctx { parts, api, oidc },
             tokens: Tokens { store },
             sessions,
         })
@@ -176,13 +182,17 @@ pub async fn serve(
     api: ApiConfig,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let oidc = match &api.oidc {
+        Some(o) => Some(Arc::new(oidc::Oidc::new(o, &api.public_url)?)),
+        None => None,
+    };
     let api = Arc::new(api);
     let listen = api.listen;
     hopmail_core::http::serve(
         "api",
         hopmail_core::http::Listen::Addr(listen),
         None,
-        || service(parts.clone(), Arc::clone(&api)),
+        || service(parts.clone(), Arc::clone(&api), oidc.clone()),
         shutdown,
     )
     .await

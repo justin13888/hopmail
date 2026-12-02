@@ -99,6 +99,14 @@ impl Config {
                         .into(),
                 );
             }
+            if let Some(o) = q.api.as_ref().and_then(|a| a.oidc.as_ref())
+                && !(o.issuer.starts_with("https://") || is_loopback_url(&o.issuer))
+            {
+                // The ID token's signature isn't checked; TLS to the provider stands in for it.
+                return bad(
+                    "queue.api.oidc.issuer must be https:// (or loopback, for development)".into(),
+                );
+            }
         }
         if let Some(d) = &self.drain {
             if d.transport == Transport::Pull && d.queue.is_none() {
@@ -491,6 +499,19 @@ pub struct OidcConfig {
     pub session_ttl: Span,
 }
 
+/// True for `http://localhost…`, `http://127.…` and `http://[::1]…`.
+fn is_loopback_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    let host = host
+        .rsplit_once(':')
+        .filter(|(h, p)| !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .map_or(host, |(h, _)| h);
+    host == "localhost" || host.starts_with("127.") || host == "[::1]"
+}
+
 fn default_groups_claim() -> String {
     "groups".into()
 }
@@ -669,5 +690,15 @@ mod tests {
         let mut cfg = Config::parse(EXAMPLE).unwrap();
         cfg.queue.as_mut().unwrap().classes[0].require = HandoffRequire::default();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn loopback_issuers() {
+        assert!(is_loopback_url("http://127.0.0.1:5556/dex"));
+        assert!(is_loopback_url("http://localhost:8080"));
+        assert!(is_loopback_url("http://[::1]:1/x"));
+        assert!(!is_loopback_url("http://id.example.org"));
+        assert!(!is_loopback_url("http://localhost.evil.test"));
+        assert!(!is_loopback_url("https://localhost"));
     }
 }

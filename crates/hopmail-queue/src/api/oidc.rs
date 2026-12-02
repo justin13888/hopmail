@@ -1,0 +1,512 @@
+//! Sign-in with `OpenID` Connect, as a backend-for-frontend: the queue runs the authorization code
+//! flow with PKCE, and the browser only ever holds an opaque session cookie.
+//!
+//! The ID token is taken from the token endpoint over TLS verified against the system roots,
+//! with client authentication, so its signature isn't checked: `OpenID` Connect Core §3.1.3.7
+//! allows TLS server validation in its place for exactly this case. Issuer, audience, expiry
+//! and nonce are checked.
+//!
+//! A sign-in is bound to the browser that started it by a short-lived `SameSite=Lax` cookie
+//! holding the `state`, so a callback URL can't be replayed in someone else's browser.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use hopmail_core::config::OidcConfig;
+use hopmail_core::hash::token_digest;
+use hopmail_core::telemetry::kind;
+use kynos::middleware::cookies::SetCookieHeaders;
+use kynos::prelude::*;
+use kynos::response::cookie::{Cookie, SameSite};
+use kynos::response::headers::WithHeaders;
+use kynos::response::status::{Location, Redirect};
+use kynos::security::auth::Auth;
+use serde::Deserialize;
+use sha2::Digest as _;
+use tokio::sync::OnceCell;
+
+use super::Ctx;
+use super::principal::{SESSION_COOKIE, SessionCookie};
+use crate::model::{PendingLogin, Session, User, now_ms};
+
+/// The cookie binding a sign-in to its browser.
+pub const LOGIN_COOKIE: &str = "__Host-hopmail-login";
+const LOGIN_TTL: Duration = Duration::from_mins(10);
+
+/// The provider endpoints hopmail uses.
+#[derive(Clone, Debug, Deserialize)]
+struct Discovery {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    end_session_endpoint: Option<String>,
+}
+
+/// A configured provider. Discovery is fetched on first use, so the queue starts (and takes
+/// mail) while the provider is down.
+pub struct Oidc {
+    cfg: OidcConfig,
+    secret: String,
+    redirect_uri: String,
+    http: reqwest::Client,
+    discovery: OnceCell<Discovery>,
+}
+
+impl std::fmt::Debug for Oidc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Oidc")
+            .field("issuer", &self.cfg.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Oidc {
+    /// Reads the client secret and builds the HTTP client.
+    pub fn new(cfg: &OidcConfig, public_url: &str) -> Result<Self, String> {
+        let secret = std::fs::read_to_string(&cfg.client_secret_file)
+            .map_err(|e| {
+                format!(
+                    "queue.api.oidc.client_secret_file {}: {e}",
+                    cfg.client_secret_file.display()
+                )
+            })?
+            .trim()
+            .to_owned();
+
+        let tls = rustls::ClientConfig::builder_with_provider(hopmail_core::tls::provider())
+            .with_safe_default_protocol_versions()
+            .and_then(rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier)
+            .map_err(|e| format!("OIDC TLS: {e}"))?
+            .with_no_client_auth();
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("hopmail/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("OIDC HTTP client: {e}"))?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            secret,
+            redirect_uri: format!("{}/auth/callback", public_url.trim_end_matches('/')),
+            http,
+            discovery: OnceCell::new(),
+        })
+    }
+
+    async fn discovery(&self) -> Result<&Discovery, String> {
+        self.discovery
+            .get_or_try_init(|| async {
+                let url = format!(
+                    "{}/.well-known/openid-configuration",
+                    self.cfg.issuer.trim_end_matches('/')
+                );
+                let d: Discovery = self
+                    .http
+                    .get(&url)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| e.to_string())?
+                    .json()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if d.issuer.trim_end_matches('/') != self.cfg.issuer.trim_end_matches('/') {
+                    return Err(format!(
+                        "discovery says issuer `{}`, configured `{}`",
+                        d.issuer, self.cfg.issuer
+                    ));
+                }
+                Ok(d)
+            })
+            .await
+    }
+}
+
+/// Why sign-in failed. The detail is logged; the browser sees only the title.
+#[derive(Debug, thiserror::Error, ApiError)]
+pub enum SignInError {
+    /// Sign-in isn't configured.
+    #[error("sign-in isn't configured")]
+    #[problem(status = 404, title = "Sign-in isn't configured")]
+    Off,
+    /// The callback doesn't match a sign-in this browser started, or the provider refused.
+    #[error("sign-in failed")]
+    #[problem(status = 400, title = "Sign-in failed")]
+    Failed,
+    /// The user isn't in `user_group`.
+    #[error("not allowed")]
+    #[problem(status = 403, title = "You aren't allowed to use this hopmail")]
+    NotAllowed,
+    /// The provider or the store is unreachable.
+    #[error("unavailable")]
+    #[problem(status = 503, title = "Sign-in is unavailable, try again later")]
+    Unavailable,
+}
+
+fn failed(why: &str) -> SignInError {
+    tracing::warn!(kind = kind::OIDC, reason = why, "sign-in failed");
+    SignInError::Failed
+}
+
+fn unavailable(why: &dyn std::fmt::Display) -> SignInError {
+    tracing::error!(kind = kind::OIDC, error = %why, "sign-in unavailable");
+    SignInError::Unavailable
+}
+
+/// The callback's query.
+#[derive(Debug, Schema, QueryParams, Deserialize)]
+pub struct CallbackQuery {
+    /// Authorization code.
+    pub code: Option<String>,
+    /// The `state` sent with the authorization request.
+    pub state: Option<String>,
+    /// Set by the provider on refusal.
+    pub error: Option<String>,
+}
+
+/// The cookie binding a sign-in to its browser.
+#[derive(Debug, CookieParams)]
+pub struct LoginCookie {
+    #[cookie(rename = "__Host-hopmail-login")]
+    login: Option<String>,
+}
+
+type SeeOther = WithHeaders<Redirect<303>, SetCookieHeaders>;
+
+fn see_other(to: &str, cookies: Vec<Cookie>) -> Result<SeeOther, SignInError> {
+    let location: Location = to.parse().map_err(|_| SignInError::Failed)?;
+    Ok(WithHeaders::new(
+        Redirect::to(location),
+        SetCookieHeaders { cookies },
+    ))
+}
+
+fn host_cookie(
+    name: &'static str,
+    value: String,
+    same_site: SameSite,
+    max_age: Duration,
+) -> Cookie {
+    Cookie::new(name, value)
+        .path("/")
+        .secure()
+        .http_only()
+        .same_site(same_site)
+        .max_age(max_age)
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()))
+}
+
+fn oidc(ctx: &Ctx) -> Result<&Arc<Oidc>, SignInError> {
+    ctx.oidc.as_ref().ok_or(SignInError::Off)
+}
+
+/// Starts a sign-in: redirects to the provider.
+#[kynos::get("/auth/login", operation_id = "login")]
+pub(super) async fn login(Inject(ctx): Inject<Ctx>) -> Result<SeeOther, SignInError> {
+    let o = oidc(&ctx)?;
+    let d = o.discovery().await.map_err(|e| unavailable(&e))?;
+    let (state, nonce, verifier) = (
+        hopmail_core::id::random_token(),
+        hopmail_core::id::random_token(),
+        hopmail_core::id::random_token(),
+    );
+    let pending = PendingLogin {
+        nonce: nonce.clone(),
+        pkce_verifier: verifier.clone(),
+        expires_at: now_ms() + i64::try_from(LOGIN_TTL.as_millis()).unwrap_or(0),
+    };
+    let key = state.clone();
+    ctx.parts
+        .aliases
+        .store()
+        .run(move |s| s.put_login(&key, &pending))
+        .await
+        .map_err(|e| unavailable(&e))?;
+    let mut scopes = vec![
+        "openid".to_owned(),
+        "email".to_owned(),
+        "profile".to_owned(),
+    ];
+    scopes.extend(o.cfg.scopes.iter().cloned());
+    let mut url = reqwest::Url::parse(&d.authorization_endpoint).map_err(|e| unavailable(&e))?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &o.cfg.client_id)
+        .append_pair("redirect_uri", &o.redirect_uri)
+        .append_pair("scope", &scopes.join(" "))
+        .append_pair("state", &state)
+        .append_pair("nonce", &nonce)
+        .append_pair("code_challenge", &pkce_challenge(&verifier))
+        .append_pair("code_challenge_method", "S256");
+    see_other(
+        url.as_str(),
+        vec![host_cookie(LOGIN_COOKIE, state, SameSite::Lax, LOGIN_TTL)],
+    )
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    id_token: String,
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    iss: String,
+    aud: Audience,
+    exp: i64,
+    nonce: Option<String>,
+    sub: String,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::One(a) => a == id,
+            Self::Many(v) => v.iter().any(|a| a == id),
+        }
+    }
+}
+
+/// Reads an ID token's claims. The signature isn't checked; see the module docs.
+fn claims_of(id_token: &str) -> Option<Claims> {
+    let payload = id_token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn groups(c: &Claims, claim: &str) -> Vec<String> {
+    match c.rest.get(claim) {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|g| g.as_str().map(str::to_owned))
+            .collect(),
+        Some(serde_json::Value::String(s)) => s
+            .split([' ', ','])
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn claim_str(c: &Claims, k: &str) -> Option<String> {
+    c.rest
+        .get(k)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Where the provider sends the browser back.
+#[kynos::get("/auth/callback", operation_id = "callback")]
+pub(super) async fn callback(
+    Inject(ctx): Inject<Ctx>,
+    Query(q): Query<CallbackQuery>,
+    Cookies(c): Cookies<LoginCookie>,
+) -> Result<SeeOther, SignInError> {
+    let o = oidc(&ctx)?;
+    if let Some(e) = &q.error {
+        return Err(failed(&format!("provider refused: {e}")));
+    }
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return Err(failed("callback without code or state"));
+    };
+    if c.login.as_deref() != Some(state.as_str()) {
+        return Err(failed("state doesn't match this browser's sign-in"));
+    }
+    let key = state.clone();
+    let pending = ctx
+        .parts
+        .aliases
+        .store()
+        .run(move |s| s.take_login(&key))
+        .await
+        .map_err(|e| unavailable(&e))?;
+    let pending = pending
+        .filter(|p| p.expires_at > now_ms())
+        .ok_or_else(|| failed("sign-in expired or unknown"))?;
+    let d = o.discovery().await.map_err(|e| unavailable(&e))?;
+    let resp = o
+        .http
+        .post(&d.token_endpoint)
+        .basic_auth(&o.cfg.client_id, Some(&o.secret))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &o.redirect_uri),
+            ("code_verifier", &pending.pkce_verifier),
+        ])
+        .send()
+        .await
+        .map_err(|e| unavailable(&e))?;
+    if !resp.status().is_success() {
+        return Err(failed(&format!(
+            "token endpoint answered {}",
+            resp.status()
+        )));
+    }
+    let tokens: TokenResponse = resp
+        .json()
+        .await
+        .map_err(|_| failed("token response without an id_token"))?;
+    let claims = claims_of(&tokens.id_token).ok_or_else(|| failed("unreadable id_token"))?;
+    if claims.iss.trim_end_matches('/') != d.issuer.trim_end_matches('/')
+        || !claims.aud.contains(&o.cfg.client_id)
+    {
+        return Err(failed("id_token for another issuer or client"));
+    }
+    if claims.exp * 1000 < now_ms() || claims.nonce.as_deref() != Some(pending.nonce.as_str()) {
+        return Err(failed("id_token expired or nonce mismatch"));
+    }
+    let member_of = groups(&claims, &o.cfg.groups_claim);
+    if o.cfg
+        .user_group
+        .as_ref()
+        .is_some_and(|g| !member_of.contains(g))
+    {
+        tracing::info!(kind = kind::OIDC, "sign-in refused: not in user_group");
+        return Err(SignInError::NotAllowed);
+    }
+    let admin = o
+        .cfg
+        .admin_group
+        .as_ref()
+        .is_some_and(|g| member_of.contains(g));
+    let name = claim_str(&claims, "name")
+        .or_else(|| claim_str(&claims, "preferred_username"))
+        .or_else(|| claim_str(&claims, "email"))
+        .unwrap_or_else(|| claims.sub.clone());
+    let verified = claims
+        .rest
+        .get("email_verified")
+        .and_then(serde_json::Value::as_bool)
+        != Some(false);
+    let target = claim_str(&claims, &o.cfg.target_claim)
+        .filter(|_| verified || o.cfg.target_claim != "email");
+    let user = User {
+        id: format!("oidc:{}", claims.sub),
+        name,
+        target,
+        admin,
+        created_at: now_ms(),
+    };
+    let user = ctx
+        .parts
+        .aliases
+        .ensure_user(user)
+        .await
+        .map_err(|e| unavailable(&e))?;
+
+    let cookie = hopmail_core::id::random_token();
+    let ttl = o.cfg.session_ttl.get();
+    let session = Session {
+        user: user.id.clone(),
+        expires_at: now_ms() + i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX),
+    };
+    let digest = token_digest(&cookie);
+    ctx.parts
+        .aliases
+        .store()
+        .run(move |s| s.put_session(&digest, &session))
+        .await
+        .map_err(|e| unavailable(&e))?;
+    tracing::info!(user = %user.id, admin = user.admin, "signed in");
+    see_other(
+        "/",
+        vec![
+            host_cookie(SESSION_COOKIE, cookie, SameSite::Strict, ttl),
+            Cookie::removal(LOGIN_COOKIE).path("/").secure(),
+        ],
+    )
+}
+
+/// Signs out here, then (if the provider supports it) at the provider.
+#[kynos::post("/auth/logout", operation_id = "logout")]
+pub(super) async fn logout(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+    Cookies(c): Cookies<SessionValue>,
+) -> Result<SeeOther, SignInError> {
+    let user = who.into_inner().user;
+    if let Some(v) = c.session {
+        let digest = token_digest(&v);
+        ctx.parts
+            .aliases
+            .store()
+            .run(move |s| s.delete_session(&digest))
+            .await
+            .map_err(|e| unavailable(&e))?;
+    }
+    tracing::info!(%user, "signed out");
+    let to = match &ctx.oidc {
+        Some(o) => match o
+            .discovery()
+            .await
+            .ok()
+            .and_then(|d| d.end_session_endpoint.clone())
+        {
+            Some(end) => {
+                let mut url = reqwest::Url::parse(&end).map_err(|e| unavailable(&e))?;
+                url.query_pairs_mut()
+                    .append_pair("client_id", &o.cfg.client_id)
+                    .append_pair("post_logout_redirect_uri", &ctx.api.public_url);
+                url.to_string()
+            }
+            None => "/".into(),
+        },
+        None => "/".into(),
+    };
+    see_other(
+        &to,
+        vec![Cookie::removal(SESSION_COOKIE).path("/").secure()],
+    )
+}
+
+/// The session cookie's value, to delete its record on sign-out.
+#[derive(Debug, CookieParams)]
+pub struct SessionValue {
+    #[cookie(rename = "__Host-hopmail")]
+    session: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_matches_rfc7636_appendix_b() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn id_token_claims() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"iss":"https://id.test","aud":["hop","x"],"exp":1,"nonce":"n","sub":"s","groups":["a","admins"],"email":"me@x.test"}"#,
+        );
+        let c = claims_of(&format!("h.{payload}.sig")).unwrap();
+        assert!(c.aud.contains("hop"));
+        assert_eq!(groups(&c, "groups"), ["a", "admins"]);
+        assert_eq!(claim_str(&c, "email").as_deref(), Some("me@x.test"));
+        assert!(claims_of("garbage").is_none());
+    }
+}

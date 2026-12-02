@@ -78,7 +78,7 @@ public_url = "https://hop.example.org"
         .await
         .unwrap();
     let api = Arc::new(q.api.clone().unwrap());
-    let client = TestClient::new(hopmail_queue::api::service(parts, api).unwrap());
+    let client = TestClient::new(hopmail_queue::api::service(parts, api, None).unwrap());
     Api {
         client,
         manage,
