@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+use rustls::pki_types::pem::{self, PemObject as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -22,9 +23,9 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// Reads a PEM certificate chain.
 pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
     let pem = std::fs::read(path).map_err(|e| TlsError::Read(path.to_owned(), e))?;
-    let certs = rustls_pemfile::certs(&mut pem.as_slice())
+    let certs = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| TlsError::Read(path.to_owned(), e))?;
+        .map_err(|e| bad_pem(path, e))?;
     if certs.is_empty() {
         return Err(TlsError::Empty(path.to_owned(), "certificate"));
     }
@@ -34,9 +35,17 @@ pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError>
 /// Reads a PEM private key (PKCS#8, PKCS#1 or SEC1).
 pub fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
     let pem = std::fs::read(path).map_err(|e| TlsError::Read(path.to_owned(), e))?;
-    rustls_pemfile::private_key(&mut pem.as_slice())
-        .map_err(|e| TlsError::Read(path.to_owned(), e))?
-        .ok_or_else(|| TlsError::Empty(path.to_owned(), "private key"))
+    PrivateKeyDer::from_pem_slice(&pem).map_err(|e| match e {
+        pem::Error::NoItemsFound => TlsError::Empty(path.to_owned(), "private key"),
+        e => bad_pem(path, e),
+    })
+}
+
+fn bad_pem(path: &Path, e: pem::Error) -> TlsError {
+    TlsError::Read(
+        path.to_owned(),
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+    )
 }
 
 fn certified_key(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, TlsError> {
