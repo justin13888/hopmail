@@ -9,8 +9,8 @@
 #   says otherwise (STABILIZATION.md).
 # - distroless/cc adds glibc, libgcc and CA certificates to an otherwise empty image: no shell,
 #   no package manager. Debugging uses `kubectl debug` with an ephemeral container.
-# - Built on Debian 12 to match the runtime's glibc (2.36). The release binaries share it, so
-#   they need glibc 2.36 or newer on the host.
+# - Built on Debian 12 to match the runtime's glibc (2.36). The release tarballs are built
+#   separately on Ubuntu 22.04, so they run on glibc 2.35 and newer.
 # - Runs as uid 65532 (`nonroot`). State lives in /var/lib/hopmail; mount a volume there.
 #
 # Both bases are pinned by digest; Dependabot proposes updates.

@@ -4,7 +4,7 @@ A small inbound mail relay. hopmail answers for your domain on port 25, accepts 
 
 It's for a mail server that sits somewhere private (at home, behind NAT, sometimes offline) while a small public host takes mail on its behalf. The public host never stores readable mail.
 
-> **Status: design only. There is no code yet.** This README is the specification the first release is built against. Anything marked *to be measured* or *to be chosen* is open.
+> **Status: alpha.** `0.1.0-alpha.N` releases are in production on the author's own domain. [STABILIZATION.md](STABILIZATION.md) says what has to hold before `0.1.0`, and before anyone should call it stable.
 
 ## Why
 
@@ -25,134 +25,86 @@ The missing piece is a public mail edge that:
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  S[Sending servers] -- "SMTP :25, STARTTLS" --> Q
-  F["Forwarding services, e.g. DuckDuckGo"] -- "SMTP :25" --> Q
-  PM["Password manager generator"] -- "HTTPS alias API" --> Q
-  subgraph Public host
-    Q["hopmail queue<br/>recipients, policy, limits<br/>seals in memory"] --> SP[("Sealed spool<br/>ciphertext only")]
-  end
-  subgraph Private site
-    D["hopmail drain<br/>holds the private key"] -- "LMTP or SMTP" --> M["Mail server<br/>IMAP, JMAP, storage, spam"]
-  end
-  D -- "pull over a private network, mutual TLS" --> Q
-  M --> C[Mail clients]
-```
+![The queue on a public host takes SMTP and alias requests and keeps only sealed messages; the drain at the private site pulls them over mutual TLS and delivers to the mail server.](docs/diagrams/architecture.svg)
 
 One binary, two roles:
 
-- **`hopmail queue`** runs on the public host. It speaks SMTP, checks recipients and policy, seals each message, writes only ciphertext, and serves the alias API and the drain's pull API. It never sends mail and never decrypts.
-- **`hopmail drain`** runs beside the mail server. It connects out to the queue, takes sealed messages, decrypts them, and delivers them by LMTP or SMTP. It then tells the queue to delete each one, but only after the mail server has accepted it.
+- **`hopmail queue`** runs on the public host. It speaks SMTP, checks recipients and policy, seals each message, writes only ciphertext, and serves the alias APIs and the drain API. It never sends mail and never decrypts.
+- **`hopmail drain`** runs beside the mail server. It connects out to the queue, takes sealed messages, opens them, and delivers them by LMTP or SMTP. Only after the mail server accepts a message does it tell the queue to delete it.
 
-The drain connects out, so the private site needs no open port, and the queue holds no credential for the private site.
+The drain connects out, so the private site needs no open port, and the queue holds no credential for it.
 
 ### One message, start to finish
 
-```mermaid
-sequenceDiagram
-  participant S as Sender
-  participant Q as hopmail queue
-  participant D as hopmail drain
-  participant M as Mail server
-  S->>Q: EHLO, STARTTLS, MAIL FROM, RCPT TO
-  Q-->>S: 250, or 4xx/5xx refused in session
-  S->>Q: DATA (streamed, sealed chunk by chunk)
-  Q->>Q: verify SPF, DKIM, DMARC; enforce limits; fsync the ciphertext
-  Q-->>S: 250 queued
-  D->>Q: lease next message
-  Q-->>D: sealed message, lease id
-  D->>D: open seal, check integrity
-  D->>M: LMTP or SMTP delivery
-  M-->>D: 250
-  D->>Q: ack lease id
-  Q->>Q: delete ciphertext
-```
+![Sequence: the sender's session ends with 250 only after the sealed message is fsynced; later the drain leases it, opens it, delivers it, and acks, and only then does the queue delete it.](docs/diagrams/message-flow.svg)
 
 ## Guarantees
 
-- **`250` means durable.** The queue answers `250` only after the sealed message is on disk and fsynced. A crash before then leaves no file, and the sender retries.
-- **Plaintext never touches the queue's disk.** The message is sealed while it streams in. Envelope addresses and authentication results go inside the seal. On disk outside the seal: an internal id, size, arrival time, a keyed hash of the recipient, and the counters the limits need.
-- **Nothing is deleted until downstream says `250`.** A lease that isn't acknowledged expires, and the message is offered again.
-- **At-least-once.** A crash between the mail server's `250` and the ack can deliver a message twice. Each message carries a stable id header so the mail server or a client can recognise the duplicate.
-- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. Once accepted, a message is never dropped by age; it alerts instead.
+- **`250` means durable.** The queue answers `250` only after the sealed message is on disk and fsynced, file and directory. A crash before then leaves no file, and the sender retries.
+- **Plaintext never touches the queue's disk.** The message is sealed while it streams in. Envelope addresses and authentication results go inside the seal. On disk outside the seal: an internal id, size, arrival time, a keyed hash of each recipient and of the sender's domain, and the counters the limits need.
+- **Nothing is deleted until downstream says `250`.** A lease the drain doesn't ack expires after `lease_ttl`, and the message is offered again.
+- **At-least-once.** A crash between the mail server's `250` and the ack can deliver a message twice. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
+- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays queued and alerts; nothing accepted is dropped, by age or otherwise.
 
 ## Handoff modes
 
-| Mode | Behaviour | Use when |
+| `queue.mode` | Behaviour | Use when |
 | --- | --- | --- |
-| `queue` (default) | Accept, seal, spool; the drain pulls | The private site is sometimes offline |
-| `proxy` | During DATA, relay to the drain or downstream in the same session, and answer the sender with downstream's reply. Nothing is stored | You want a pure proxy, like HAProxy, and accept refusing mail while downstream is down |
-| `proxy-then-queue` | `proxy` while downstream answers, `queue` when it doesn't | You want minimal storage normally, and continuity during outages |
+| `queue` (default) | Accept, seal, spool; the drain takes it later | The private site is sometimes offline |
+| `proxy` | During DATA, pass the sealed message to the drain, which delivers it at once; the sender gets downstream's own reply. Nothing is stored | You want a pure relay, and accept refusing mail (4xx) while downstream is down |
+| `proxy-then-queue` | `proxy` while the drain answers within `push.timeout`, `queue` when it doesn't | You want minimal storage normally, and continuity during outages |
 
-Transport between queue and drain is **pull** by default. **Push** is an option: the queue connects to a listener on the drain, still sending only sealed messages, for sites that prefer inbound connections.
+`queue.transport` decides who connects. **`pull`** (default): the drain polls the queue's drain API. **`push`**: the queue posts each sealed message to a listener on the drain, for sites that prefer inbound connections; `proxy` modes always use it. Both sides authenticate with client certificates, and only sealed messages cross.
 
 ## Recipients and aliases
 
-There is no catch-all and no subaddressing. An address exists only if it's in the recipient directory.
+There is no catch-all and no subaddressing. An address exists only if it's in the queue's directory.
 
-- **Address:** the full address, matched exactly and case-insensitively.
-- **Class:**
-  - `direct` (anyone may send);
-  - `handoff` (only an authenticated forwarding service may send, see below);
-  - `system` (`postmaster`, which [RFC 5321](https://www.rfc-editor.org/rfc/rfc5321#section-4.5.1) requires).
-- **State**, following JMAP MaskedEmail (below), plus one extension:
+- **Address:** the full address, matched exactly and case-insensitively. Generated ones are three words and two digits (`quiet-otter-lamp-42@example.org`), never derived from the site.
+- **Class:** `direct` (anyone may send), a `handoff` class (only that forwarding service may send, [below](#forwarding-services-eg-duckduckgo-email-protection)), or `system`: `postmaster@` every domain, which [RFC 5321](https://www.rfc-editor.org/rfc/rfc5321#section-4.5.1) requires, delivered to `default_target`.
+- **State**, following JMAP MaskedEmail, plus one extension:
   - `pending`: just created; becomes `enabled` on its first message, and is deleted if none arrives within `pending_ttl`;
   - `enabled`: delivered normally;
-  - `disabled`: accepted, and delivered marked for the junk folder;
+  - `disabled`: accepted, and delivered with the junk header (`drain.junk_header`) so the mail server files it as junk;
   - `deleted`: refused with `550`;
   - `paused` (hopmail only): refused with `450`, so senders keep the mail and retry.
-- **Limits:** optional expiry date, maximum messages and rate.
-- **Delivery target:** the downstream mailbox, defaulting to one per instance. The original recipient goes inside the seal.
-- **`forDomain`, `description`, `url`:** what the alias is for. Sealed to the drain key when written, so the queue never stores them readable.
+- **Limits:** optional expiry (`550` after), maximum messages (`550` once reached) and rate (`450` over it).
+- **Owner and target:** every alias belongs to a user. Mail goes to the alias's target, else its owner's, else `default_target`. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
+- **Note:** `forDomain`, `description` and `url` say what the alias is for. They're sealed to the drain's key when written, so the queue never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For`.
+
+Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the queue and all users in the web UI.
 
 ### Alias APIs
 
-Bitwarden's username generator talks to six alias services, each with its own API ([SDK](https://github.com/bitwarden/sdk-internal/tree/main/crates/bitwarden-generators/src/username_forwarders)):
+Bitwarden's username generator talks to six alias services, each with its own API ([SDK](https://github.com/bitwarden/sdk-internal/tree/main/crates/bitwarden-generators/src/username_forwarders)). Only one has a published data model, Fastmail's [JMAP](https://jmap.io/) [MaskedEmail](https://www.fastmail.com/dev/): an explicit lifecycle, a structured `forDomain`, and batch create, update and query. Only two, addy.io and SimpleLogin, can be pointed at another server in every Bitwarden client. hopmail therefore serves two:
 
-| Service | Request | Auth | Site name sent as | Custom server URL |
-| --- | --- | --- | --- | --- |
-| addy.io | `POST /api/v1/aliases` `{domain, description}` | `Bearer` | Text inside `description` | **Yes** |
-| SimpleLogin | `POST /api/alias/random/new?hostname=` `{note}` | `Authentication:` header | Query string | **Yes** |
-| Fastmail | JMAP: session discovery, then `MaskedEmail/set` | `Bearer` | `forDomain` field | No |
-| Forward Email | `POST /v1/domains/{domain}/aliases` `{labels, description}` | Basic | `labels` | No |
-| Firefox Relay | `POST /api/v1/relayaddresses/` `{enabled, generated_for, description}` | `Token` | `generated_for` | No |
-| DuckDuckGo | `POST /api/email/addresses`, no body | `Bearer` | Not sent | No |
+- **Native API: JMAP MaskedEmail.** `GET /.well-known/jmap` and `POST /jmap/api/` with `MaskedEmail/get`, `/set`, `/changes` and `/query`, plus `Core/echo`. Extension properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email` to choose an address. The note fields are write-only: they're sealed, so `get` returns them empty. Result references aren't supported.
+- **Bitwarden: the addy.io endpoint**, `POST /api/v1/aliases`, which creates a `pending` alias with `forDomain` parsed from the description. Chosen over SimpleLogin's because it uses standard `Bearer` auth, takes the domain, and keeps the site out of the URL and so out of access logs. Turn it off with `api.bitwarden_addy = false`.
 
-That's six different APIs and one standard. Five are vendor REST shapes. Fastmail's is a [JMAP](https://jmap.io/) capability, [MaskedEmail](https://www.fastmail.com/dev/), and the only one with a published data model: an explicit lifecycle, a structured `forDomain`, server-set `createdAt`, `createdBy` and `lastMessageAt`, and batch create, update and query. Only addy.io and SimpleLogin can be pointed at another server, in the web, desktop, extension, Android and iOS clients ([iOS](https://github.com/bitwarden/ios)).
-
-hopmail therefore uses two:
-
-- **Native API: JMAP MaskedEmail.** `GET /.well-known/jmap` and `POST /jmap/api/`, with `MaskedEmail/get`, `/set`, `/changes` and `/query`, for the CLI and any client. Its lifecycle is the state list above. Clients built for Fastmail's masked email work against it, given a configurable server URL.
-- **Bitwarden ingress: the addy.io endpoint**, translated to `MaskedEmail/set` (`create`, `state: pending`, `forDomain` parsed from the description). It's chosen over SimpleLogin's because it uses standard `Bearer` auth, chooses the domain, and keeps the site out of the URL and so out of access logs.
-
-```
-POST {server}/api/v1/aliases
-Authorization: Bearer <token>
-{"domain": "example.org", "description": "Website: shop.example. Generated by Bitwarden."}
-
-201 {"data": {"email": "quiet-otter-lamp-42@example.org"}}
-```
-
-In Bitwarden, set Username → Forwarded email alias → **Addy.io**, with the server URL, a `create` token and the domain. One tap at sign-up creates the alias. Names are three words and two digits, never derived from the site.
+In Bitwarden: Generator → Username → Forwarded email alias → **Addy.io**, with your `public_url` as the server URL, a `create` token, and one of your domains. One tap at sign-up creates the alias.
 
 Limits of this route:
 
-- A generic forwarder for Bitwarden exists only as a [community proposal](https://community.bitwarden.com/t/generic-forwarded-email-service-api-specification/94686). If Fastmail's URL becomes configurable, the addy.io shim can go.
 - Bitwarden sends the site's name; hopmail seals it at once, but the queue host sees it in memory.
-- Each tap creates an alias, saved or not. `pending` deletes those that never receive mail.
+- Each tap creates an alias, saved or not. `pending` deletes the ones that never receive mail.
 - The device must reach the API when you tap.
-- A web vault whose content security policy blocks other origins may refuse the call; the extension and the apps aren't affected. *To be checked.*
+- A web vault whose content security policy blocks other origins may refuse the call; the extension and the apps aren't affected. *To be checked* ([STABILIZATION.md](STABILIZATION.md)).
 
-Tokens are scoped: `create` (generators), `manage` (everything in MaskedEmail) and `drain`. Revocable, stored hashed.
+**Tokens** (`Authorization: Bearer hmc_…` or `hmm_…`) are per user and scoped: `create` may only create aliases, `manage` may do everything in MaskedEmail for that user's aliases. Only a hash is stored; the secret is shown once. Tokens never carry admin rights. Make them in the web UI or with `hopmail token create`.
+
+The OpenAPI 3.1 documents for every HTTP API are in [`openapi/`](openapi), and `hopmail openapi [public|drain|push]` prints them.
+
+### Web UI
+
+Set `api.web_ui = true` and configure `api.oidc` to serve a small UI at `/` (37 KB of script, compiled into the binary): your aliases with search, state changes and creation; your API tokens and the Bitwarden settings; and for admins, the queue's fill and the users. Sign-in is OpenID Connect with PKCE, handled by the server: the browser holds only an HttpOnly, `SameSite=Strict` session cookie. Register `{public_url}/auth/callback` as the redirect URI.
 
 ### Forwarding services (e.g. DuckDuckGo Email Protection)
 
-A forwarding service sends everything to one destination you give it. Make that destination a `handoff` address used for nothing else. Only the forwarder itself may then deliver to it:
+A forwarding service sends everything to one destination you give it. Make that destination an alias of a `handoff` class, used for nothing else. Only the forwarder may then deliver to it:
 
-- the session must authenticate as the forwarder: SPF passing for its domain, or an aligned DKIM signature from it, checked live and never as a copied IP list;
+- the session must authenticate as the forwarder: SPF passing for its domain, or a valid DKIM signature from it (`[[queue.class]] require`), checked live, never against a copied IP list;
 - anything else is refused with `550`, so knowing the destination isn't enough to inject mail;
-- the original sender's DKIM is verified again where it survived forwarding. The result goes inside the seal, so downstream can tell "authenticated original" from "vouched for by the forwarder only".
+- the original sender's DKIM is verified again where it survived forwarding. The result goes inside the seal and arrives in `Authentication-Results` and `X-Hopmail-Handoff`, so the mail server can tell "authenticated original" from "vouched for by the forwarder only".
 
 Which forwarded alias a message arrived on is only as reliable as the headers the forwarder adds. DuckDuckGo doesn't document them; *to be measured* from real forwarded mail.
 
@@ -162,13 +114,13 @@ Each check runs at the earliest stage that has its information.
 
 | Stage | Checks | Possible results |
 | --- | --- | --- |
-| Connect | PROXY header from a trusted proxy only; concurrency and rate per source (an IPv4 address or IPv6 /64) | Accept, delay, `421` |
-| EHLO | Syntax; STARTTLS offered | Continue |
-| MAIL | TLS required unless the policy exempts the source; size declared against limits | `530`, `552` |
-| RCPT | Directory lookup, class, state, per-recipient rate; repeated unknown recipients slow, then cut off the source | `250`, `450`, `550` |
+| Connect | PROXY header from `proxy_protocol.trusted` networks only; `max_concurrency`; `per_source` sessions and rate (an IPv4 address or IPv6 /64) | Accept, `421` |
+| EHLO | Syntax; STARTTLS offered when `tls` is set | Continue |
+| MAIL | TLS required (unless `tls.exempt`); declared size against `max_message_size` and the queue | `530`, `552`, `452` |
+| RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source | `250`, `450`, `452`, `550`, `421` |
 | DATA | Line endings (bare CR or LF refused, against [SMTP smuggling](https://www.postfix.org/smtp-smuggling.html)); size; SPF, DKIM, DMARC and ARC; handoff authentication; queue limits | `250`, `451`, `452`, `550`, `552` |
 
-DMARC `p=reject` failures are refused; other results are recorded inside the seal for downstream. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message.
+DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`); every other result goes inside the seal for downstream. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
 
 ## Queue limits
 
@@ -177,20 +129,21 @@ The queue protects itself, and never by dropping accepted mail:
 | Limit | When reached |
 | --- | --- |
 | `max_message_size` | `552` at MAIL (declared size) or during DATA |
-| `max_bytes`, `max_messages` | Above the high-water mark, new mail gets `452`, so senders keep it and retry. Accepting resumes below the low-water mark |
-| `share.per_recipient`, `share.per_sender_domain` | One recipient or sending domain may use at most this fraction of the queue, so one flood can't fill it for everyone |
+| `max_bytes`, `max_messages` | Above `high_water` of either, new mail gets `452`, so senders keep it and retry. Accepting resumes below `low_water` |
+| `share.per_recipient`, `share.per_sender_domain` | One recipient or sending domain may hold at most this fraction of the queue, so one flood can't fill it for everyone |
 | `max_age` | Alert only. Mail is never dropped for age |
-| `max_concurrency`, `per_source` | `421` or delayed greeting |
+| `max_concurrency`, `per_source` | `421` |
 
 Memory is bounded by concurrency times a fixed per-session buffer, not by message size: messages are sealed as they stream.
 
 ## Sealing and keys
 
-- **What's sealed:** the complete message as received, byte for byte, so DKIM still verifies downstream. With it: envelope, connection facts, authentication results and the alias note.
-- **To whom:** every key in the `recipients` list: normally the drain's key plus an offline recovery key. Any one of them opens the message.
-- **Format:** *to be chosen.* The requirement is a maintained Rust implementation, streaming, multi-recipient, and a post-quantum hybrid KEM (ML-KEM-768 with X25519); age-style and OpenPGP v6 are the candidates. A `none` mode exists for operators who trust the queue host's disk.
-- **Rotation:** add the new key to `recipients`, deploy the drain with both private keys, remove the old one once the queue holds nothing sealed to it.
-- **Pinning:** the drain is configured with the recipient set it expects, and refuses and alerts on any message sealed to an unexpected key.
+- **What's sealed:** the complete message as received, byte for byte, so DKIM still verifies downstream; with it the envelope, connection facts, TLS details, authentication results and the handoff verdict.
+- **Format:** [age](https://age-encryption.org), with post-quantum hybrid recipients (ML-KEM-768 with X25519, `age1pq1…`). It streams, takes several recipients, and has a maintained Rust implementation by one of its designers. `seal.none = true` stores plaintext, for operators who trust the queue host's disk.
+- **To whom:** every key in `seal.recipients`: normally the drain's key plus an offline recovery key. Any one of them opens the message. `hopmail keygen --out drain.key` writes a private key (mode 0600) and prints its public key.
+- **Pinning:** `drain.expect_stanzas` is how many recipients a message must be sealed to. A message sealed to more is refused and alerted on: the queue may be sealing to a key of its own. It stays queued for you to look at.
+- **Rotation:** add the new public key to `seal.recipients` and raise `expect_stanzas`; give the drain both private keys in `identities`; once the queue holds nothing sealed to the old key, remove it and lower `expect_stanzas`.
+- **Recovery:** the recovery key opens any spooled message with the `age` CLI. The plaintext is `HOPMAIL1`, the message exactly as received, the metadata as JSON, its length (u32, big-endian) and `HOPMEND1`.
 
 ## Threat model
 
@@ -199,73 +152,186 @@ The queue host is semi-trusted: assume its provider can read its disk and memory
 | Who | Can | Can't |
 | --- | --- | --- |
 | Someone who copies the disk or backups | See sizes, arrival times, counts, hashed recipients | Read any message, header or alias note |
-| Root on the running queue host | Read mail as it arrives; drop, delay or forge mail; add aliases; seal to a key of its own | Read mail already queued; reach the private site through the drain |
-| A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused); see that mail flows | Read or alter mail sent with TLS |
+| Root on the running queue host | Read mail as it arrives; drop, delay or forge mail; add aliases | Read mail already queued; seal to an extra key unnoticed; reach the private site through the drain |
+| A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused with `530`); see that mail flows | Read or alter mail sent with TLS |
 | A forwarding service | Read the mail it forwards | Inject mail to `direct` aliases as anyone but itself |
 
-Residual: TLS between senders and the queue is only as post-quantum as the sender's TLS. A drain that pins its key set detects a compromised queue sealing to a new key, but not one that only reads arriving mail.
+Residual: TLS between senders and the queue is only as post-quantum as the sender's TLS. Pinning detects a compromised queue sealing to an extra key, but not one that only reads arriving mail. [SECURITY.md](SECURITY.md) covers the web UI's sign-in and how to report a vulnerability.
 
-## Configuration sketch
+## Install
 
-Keys and structure only.
+| What | Where |
+| --- | --- |
+| Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/justin13888/hopmail/releases), with build provenance |
+| Container image | `ghcr.io/justin13888/hopmail:<version>`, multi-arch |
+| Helm chart | `oci://ghcr.io/justin13888/charts/hopmail` |
+| From source | `cargo install hopmail --locked` |
 
-```toml
-[queue]
-hostname = "mx.example.org"
-listen = "[::]:2525"                        # behind a TCP proxy
-proxy_protocol = { trusted = ["10.0.0.0/8"] }
-tls = { cert = "/run/tls/tls.crt", key = "/run/tls/tls.key", require = true }
-mode = "queue"                              # queue | proxy | proxy-then-queue
-spool = "/var/lib/hopmail/spool"
+**Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the image is distroless (glibc, CA certificates, no shell) and runs as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The queue's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
 
-[queue.limits]
-max_message_size = "25MiB"
-max_bytes = "4GiB"
-max_messages = 50000
-high_water = 0.9
-low_water = 0.8
-share = { per_recipient = 0.25, per_sender_domain = 0.25 }
-max_age = "30d"
-max_concurrency = 32
-per_source = { connections = 4, rate = "20/min" }
+### Quickstart
 
-[queue.seal]
-recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
+1. On the private site, make the keys, and a recovery key to keep offline:
+   ```sh
+   hopmail keygen --out /etc/hopmail/keys/drain.key        # prints age1pq1…
+   hopmail keygen --out recovery.key                       # prints age1pq1…; store offline
+   ```
+2. Issue certificates for the queue–drain link: a server certificate for the drain API and a client certificate for the drain, from a CA of your own (cert-manager, `step`, or `openssl`).
+3. Configure both roles from [`examples/hopmail.toml`](examples/hopmail.toml) (the queue gets `[queue]`, the drain `[drain]`), then check each with `hopmail config check`.
+4. Start them: `hopmail queue` on the public host, `hopmail drain` beside the mail server. They log JSON to stdout and stop cleanly on SIGTERM.
+5. Point your domain's MX record at the queue, and make an address:
+   ```sh
+   hopmail user add me --target me@mail.internal
+   hopmail alias add --user local:me hello@example.org
+   ```
+6. Optional: set up `[queue.api]` and a token for Bitwarden (`hopmail token create --user local:me --scope create bitwarden`).
 
-[queue.api]
-listen = "[::]:8080"
-bitwarden_addy = true
+Try the whole thing locally with `mise run dev`: queue, drain, Dex for sign-in and Mailpit as the mail server, on loopback ([compose.dev.yaml](compose.dev.yaml)).
 
-[[class]]
-name = "handoff-duck"
-kind = "handoff"
-require = { spf_domain = "duck.com", or_dkim_domain = "duck.com" }
+### Kubernetes
 
-[drain]
-queue = "https://queue.internal.example.org"
-identity = "/etc/hopmail/keys/drain.key"
-expect_recipients = ["<fingerprint>", "<fingerprint>"]
-deliver = { lmtp = "mail.internal.example.org:24" }
+Install the chart twice, once per role, usually in different clusters:
+
+```sh
+helm install mx oci://ghcr.io/justin13888/charts/hopmail --set role=queue --set-file config=queue.toml -f queue-values.yaml
+helm install drain oci://ghcr.io/justin13888/charts/hopmail --set role=drain --set-file config=drain.toml -f drain-values.yaml
 ```
 
-Recipients live in the queue's own store and change through the API or CLI, not the config file.
+The queue runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; otherwise set `proxy_protocol`). Mount keys and certificates as Secrets through `volumes`; certificates reload when the files change. The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). [`charts/hopmail/values.yaml`](charts/hopmail/values.yaml) documents every value, and [`charts/hopmail/ci/`](charts/hopmail/ci) has a working pair.
+
+## Configuration
+
+One TOML file, `/etc/hopmail/hopmail.toml` unless `-c` or `HOPMAIL_CONFIG` says otherwise. Unknown keys are errors. Durations are like `30s`, `5m`, `7d`; sizes like `25MiB`; rates like `20/min`. [`examples/hopmail.toml`](examples/hopmail.toml) has every table.
+
+**`[log]`, `[telemetry]`** (both roles)
+
+| Key | Default | |
+| --- | --- | --- |
+| `log.level` | `info` | A `tracing` filter. Bare `debug`/`trace` apply to hopmail only. `RUST_LOG` and `-v`/`-q` override it |
+| `log.format` | `json` | `json` (one object per line) or `pretty` |
+| `telemetry.listen` | off | `/metrics`, `/healthz`, `/readyz`. Unauthenticated: keep it private |
+| `telemetry.otlp_endpoint` | off | OTLP/HTTP traces, e.g. `http://otel-collector:4318` |
+| `telemetry.otlp_sample_ratio` | `1.0` | Fraction of traces kept |
+
+**`[queue]`**
+
+| Key | Default | |
+| --- | --- | --- |
+| `hostname` | required | Greeting, EHLO and `Received:` name; should match the MX record and certificate |
+| `domains` | required | Domains answered for; the first is the default for generated aliases |
+| `listen` | `[::]:25` | SMTP |
+| `proxy_protocol.trusted` | off | CIDRs that must send a PROXY v1/v2 header |
+| `tls.cert`, `tls.key` | off | STARTTLS certificate (PEM), reloaded on change |
+| `tls.require`, `tls.exempt` | `true`, `[]` | Refuse MAIL before STARTTLS (`530`), except from these CIDRs |
+| `mode` | `queue` | `queue`, `proxy` or `proxy-then-queue` |
+| `transport` | `pull` | `pull` or `push` |
+| `data_dir` | required | `spool/`, `state.redb`, `hash.key`, `control.sock` |
+| `pending_ttl` | `7d` | Unclaimed `pending` aliases are deleted after this |
+| `default_target` | none | Mailbox for aliases whose owner has no target, and for `postmaster@` |
+| `seal.recipients` | required | `age1pq1…` keys, or files of them |
+| `seal.none` | `false` | Store plaintext instead |
+| `auth.resolver` | `system` | DNS for SPF/DKIM/DMARC/ARC: `system`, `cloudflare`, `google`, `quad9` |
+| `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject` |
+
+**`[queue.limits]`**
+
+| Key | Default | Key | Default |
+| --- | --- | --- | --- |
+| `max_message_size` | `25MiB` | `max_age` | `30d` (alert only) |
+| `max_bytes` | `4GiB` | `max_concurrency` | `32` |
+| `max_messages` | `50000` | `per_source.connections` | `4` |
+| `high_water`, `low_water` | `0.9`, `0.8` | `per_source.rate` | `20/min` |
+| `share.per_recipient` | `0.25` | `max_recipients` | `50` |
+| `share.per_sender_domain` | `0.25` | `max_unknown_recipients` | `10` per hour |
+| `idle_timeout` | `5m` | | |
+
+**`[[queue.class]]`**: `name`, `kind = "handoff"`, and `require.spf_domain` and/or `require.dkim_domain`; either passing is enough.
+
+**`[queue.api]`**: the public HTTP API. Off if absent. Put TLS in front of it.
+
+| Key | Default | |
+| --- | --- | --- |
+| `listen` | required | |
+| `public_url` | required | `https://…` as clients see it |
+| `bitwarden_addy` | `true` | Serve `POST /api/v1/aliases` |
+| `web_ui` | `false` | Serve the UI at `/`; needs `oidc` |
+| `oidc.issuer`, `oidc.client_id`, `oidc.client_secret_file` | required | `https` unless loopback |
+| `oidc.scopes` | `[]` | Beyond `openid email profile` |
+| `oidc.groups_claim` | `groups` | |
+| `oidc.admin_group`, `oidc.user_group` | none | Admins; if set, the only users allowed to sign in |
+| `oidc.target_claim` | `email` | A new user's delivery target (only if `email_verified` isn't false) |
+| `oidc.session_ttl` | `12h` | |
+
+**`[queue.drain_api]`** (transport `pull`): `listen`, `cert`, `key`, `client_ca` (signs drain certificates), `lease_ttl` (`5m`).
+
+**`[queue.push]`** (transport `push`, `proxy` modes): `url`, `ca`, `cert`, `key`, `timeout` (`30s`; in `proxy-then-queue`, how long before queueing instead), `retry_interval` (`1m`).
+
+**`[drain]`**
+
+| Key | Default | |
+| --- | --- | --- |
+| `transport` | `pull` | Must match the queue |
+| `queue`, `queue_ca` | pull: required | The drain API URL and the CA that signs it |
+| `push_listen`, `push_client_ca` | push: required | Listener for the queue's posts, and the CA that signs the queue's certificate |
+| `cert`, `key` | required | Client certificate (pull) or server certificate (push) |
+| `identities` | required | Files of `AGE-SECRET-KEY-PQ-1…` keys |
+| `expect_stanzas` | required | Recipients every message is sealed to; see [pinning](#sealing-and-keys) |
+| `poll_interval`, `batch` | `5s`, `8` | Pull: wait between empty polls; messages per lease |
+| `junk_header` | `X-Spam-Flag: YES` | Added for `disabled` aliases |
+| `deliver.lmtp` or `deliver.smtp` | required | `host:port` |
+| `deliver.starttls`, `deliver.ca` | `off`, system roots | `require` to insist on STARTTLS, verified against `ca` |
+| `deliver.timeout`, `deliver.helo` | `2m`, `hopmail-drain` | |
+| `deliver.add_headers` | `{}` | Extra `Name = "value"` headers on every message |
+
+## Command line
+
+| Command | |
+| --- | --- |
+| `hopmail queue`, `hopmail drain` | Run a role |
+| `hopmail config check` | Validate the config, then exit |
+| `hopmail keygen --out FILE` | New age identity; prints the public key |
+| `hopmail user add\|list\|remove` | Users (`--target`, `--admin`) |
+| `hopmail alias add\|list\|set` | Aliases; `set` changes state |
+| `hopmail token create\|list\|revoke` | API tokens |
+| `hopmail status` | Queue fill and oldest message |
+| `hopmail openapi [public\|drain\|push]` | Print an OpenAPI document |
+
+The user, alias, token and status commands talk to the running queue through `data_dir/control.sock` (mode 0600), so run them on the queue host as its user. Global flags: `-c FILE`, `-v` (more, repeatable), `-q` (less). The first SIGTERM or SIGINT stops gracefully: in-flight SMTP sessions get `421`, and the drain finishes the message in hand (anything else it leased is offered again when the lease expires). A second one exits at once.
 
 ## Operations
 
-- **Metrics:** Prometheus. Sessions and refusals by reason, queue bytes and messages against limits, oldest message age, lease and ack counts, seal and delivery errors.
-- **Traces:** OTLP, one trace per session and per delivery.
-- **Logs:** structured JSON. Addresses and subjects never appear; recipients are logged as keyed hashes.
-- **Health:** `/healthz` (process) and `/readyz` (spool writable, keys loaded, limits below high water).
-- **Runtime:** one static binary or container, non-root, read-only root filesystem, no capabilities, no outbound connections except DNS. A Kubernetes example ships with the first release. Memory target: tens of MiB at idle, *to be measured*.
-- **Backups:** the spool is ciphertext and safe to back up anywhere. The recovery key belongs offline.
+**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`.
+
+**Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the queue fails when the spool isn't writable.
+
+### What to watch
+
+| Signal | Means | Do |
+| --- | --- | --- |
+| `increase(hopmail_errors_total[15m]) > 0`, by `kind` | Something logged an error | Search the logs for that `kind` |
+| `hopmail_queue_oldest_seconds > 3600` | The drain isn't taking mail | Check the drain's logs and `hopmail_drain_last_success_timestamp_seconds` |
+| `hopmail_queue_refusing == 1` | Queue above high water; senders get `452` | Drain is down or slow, or a flood: `hopmail_smtp_refusals_total` by `reason` |
+| `time() - hopmail_drain_last_success_timestamp_seconds > 600` | The drain can't reach the queue | Network, certificates (`kind="tls"`) |
+| `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays queued | The drain logs downstream's reply |
+| `hopmail_drain_messages_total{result="unopenable"}` | A message the drain can't open, or sealed to an extra key (`kind="pinning"`) | Treat pinning as a possible queue compromise |
+
+The chart's `prometheusRule` installs the first five. Everything else (`hopmail_smtp_*`, `hopmail_auth_results_total`, `hopmail_messages_accepted_total`, `hopmail_handoff_total`, `hopmail_aliases_created_total`) is for understanding, not alerting.
+
+**Backups**: the spool is ciphertext and safe to back up anywhere; `state.redb` holds aliases, users and token hashes, and `hash.key` the key behind the hashed recipients. The recovery key belongs offline.
+
+**Outbound connections**: the queue makes DNS queries, and connects to the OIDC provider and, with transport `push`, the drain. It never sends mail.
 
 ## Non-goals
 
-- Mailbox storage, IMAP, JMAP, POP3 or webmail. The downstream mail server does these.
+- Mailbox storage, IMAP, JMAP mail, POP3 or webmail. The downstream mail server does these.
 - Sending mail: no outbound delivery, forwarding to third parties, bounces or autoreplies.
 - Calendars and contacts. Invitations arrive as ordinary mail.
 - Content spam scoring, Sieve, mailing lists, DNS blocklists.
 - Clustering. One queue and one drain per instance.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the tools, the checks, and how releases happen. [DEPENDENCIES.md](DEPENDENCIES.md) lists every dependency and why it's there.
 
 ## License
 
