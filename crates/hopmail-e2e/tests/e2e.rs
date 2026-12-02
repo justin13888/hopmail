@@ -3,159 +3,23 @@
 
 #![allow(clippy::unwrap_used, reason = "test code")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hopmail_core::config::{DrainConfig, DrainFile, RelayConfig, RelayFile};
-use hopmail_core::link::{LinkKey, PublicKey};
+use hopmail_core::link::PublicKey;
 use hopmail_core::secret::ExposeSecret as _;
 use hopmail_drain::custody::Custody;
 use hopmail_drain::metrics::DrainMetrics;
+use hopmail_e2e::harness::{
+    free_port, free_udp_port, link_key, lmtp_sink, send, wait_for_port, wait_until,
+};
 use hopmail_relay::aliases::{NewAlias, Note};
 use hopmail_relay::model::{AliasState, User};
 use hopmail_relay::spool::Spool;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn link_key(path: &Path) -> PublicKey {
-    LinkKey::create(path).unwrap().0.public()
-}
-
-/// Accepts LMTP sessions, answers the final DATA with `reply`, and sends what it accepted
-/// (recipient, message) to `tx`.
-async fn lmtp_sink(
-    listener: TcpListener,
-    reply: Arc<Mutex<&'static str>>,
-    tx: mpsc::UnboundedSender<(String, String)>,
-) {
-    loop {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (tx, reply) = (tx.clone(), Arc::clone(&reply));
-        tokio::spawn(async move {
-            let (r, mut w) = stream.into_split();
-            let mut r = BufReader::new(r);
-            w.write_all(b"220 sink LMTP\r\n").await.unwrap();
-            let mut rcpt = String::new();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if r.read_line(&mut line).await.unwrap() == 0 {
-                    return;
-                }
-                let up = line.to_ascii_uppercase();
-                if up.starts_with("LHLO") {
-                    w.write_all(b"250-sink\r\n250-8BITMIME\r\n250 PIPELINING\r\n")
-                        .await
-                        .unwrap();
-                } else if up.starts_with("RCPT TO:<") {
-                    rcpt = line[9..line.find('>').unwrap()].to_owned();
-                    w.write_all(b"250 2.1.5 ok\r\n").await.unwrap();
-                } else if up.starts_with("DATA") {
-                    w.write_all(b"354 go\r\n").await.unwrap();
-                    let mut msg = String::new();
-                    loop {
-                        line.clear();
-                        r.read_line(&mut line).await.unwrap();
-                        if line == ".\r\n" {
-                            break;
-                        }
-                        msg.push_str(line.strip_prefix('.').unwrap_or(&line));
-                    }
-                    let answer = *reply.lock().unwrap();
-                    w.write_all(format!("{answer}\r\n").as_bytes())
-                        .await
-                        .unwrap();
-                    if answer.starts_with('2') {
-                        tx.send((rcpt.clone(), msg)).unwrap();
-                    }
-                } else if up.starts_with("QUIT") {
-                    w.write_all(b"221 bye\r\n").await.unwrap();
-                    return;
-                } else {
-                    w.write_all(b"250 ok\r\n").await.unwrap();
-                }
-            }
-        });
-    }
-}
-
-async fn reply(r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> String {
-    let mut all = String::new();
-    loop {
-        let mut line = String::new();
-        r.read_line(&mut line).await.unwrap();
-        all.push_str(&line);
-        if line.len() < 4 || line.as_bytes()[3] == b' ' {
-            return all;
-        }
-    }
-}
-
-/// One SMTP transaction; `body` must already be dot-stuffed. Returns the reply to the message.
-async fn send(port: u16, to: &str, body: &str) -> String {
-    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let (r, mut w) = stream.into_split();
-    let mut r = BufReader::new(r);
-    assert!(reply(&mut r).await.starts_with("220"));
-    for cmd in [
-        "EHLO client.test".to_owned(),
-        "MAIL FROM:<sender@shop.test>".to_owned(),
-        format!("RCPT TO:<{to}>"),
-        "DATA".to_owned(),
-    ] {
-        w.write_all(format!("{cmd}\r\n").as_bytes()).await.unwrap();
-        let got = reply(&mut r).await;
-        assert!(
-            got.starts_with('2') || got.starts_with("354"),
-            "{cmd}: {got}"
-        );
-    }
-    w.write_all(body.as_bytes()).await.unwrap();
-    w.write_all(b"\r\n.\r\n").await.unwrap();
-    let done = reply(&mut r).await;
-    w.write_all(b"QUIT\r\n").await.unwrap();
-    let mut rest = Vec::new();
-    let _ = r.read_to_end(&mut rest).await;
-    done
-}
-
-async fn wait_for_port(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("nothing listening on {port}");
-}
-
-async fn wait_until(what: &str, f: impl Fn() -> bool) {
-    for _ in 0..100 {
-        if f() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("timed out waiting until {what}");
-}
 
 /// Keys, an LMTP sink and free ports, shared by both sides' configs.
 struct World {
