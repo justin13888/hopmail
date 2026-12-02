@@ -12,6 +12,7 @@ pub mod hash;
 pub mod http;
 pub mod id;
 pub mod link;
+pub mod memory;
 pub mod ops;
 pub mod seal;
 pub mod secret;

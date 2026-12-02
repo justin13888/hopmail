@@ -81,7 +81,8 @@ pub async fn run(
     {
         let (stop, custody, metrics) = (shutdown.clone(), custody.clone(), metrics.clone());
         tasks.spawn(async move {
-            crate::link::run(link, cfg.link, custody, metrics, stop).await;
+            let max_sealed = hopmail_core::memory::sealed_limit(cfg.max_message_size.bytes());
+            crate::link::run(link, cfg.link, max_sealed, custody, metrics, stop).await;
             Ok(())
         });
     }

@@ -394,7 +394,15 @@ fn transport(t: Tuning, accept_streams: u32) -> Result<quinn::TransportConfig, L
     ))
     .keep_alive_interval(Some(IDLE_TIMEOUT / 3))
     .max_concurrent_bidi_streams(accept_streams.into())
-    .max_concurrent_uni_streams(0u32.into());
+    .max_concurrent_uni_streams(0u32.into())
+    // Bounded, so `memory` can count them.
+    .stream_receive_window(crate::memory::LINK_STREAM_WINDOW.try_into().map_err(|_| LinkError::Tls("window".into()))?)
+    .receive_window(
+        (crate::memory::LINK_STREAM_WINDOW * u64::from(t.streams.max(1)))
+            .try_into()
+            .map_err(|_| LinkError::Tls("window".into()))?,
+    )
+    .send_window(crate::memory::LINK_SEND_WINDOW);
     if let Some(m) = t.initial_mtu {
         c.initial_mtu(m.max(1200));
     }

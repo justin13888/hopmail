@@ -82,7 +82,10 @@ fn dec<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
 impl Store {
     /// Opens or creates `path`, and makes sure every table exists.
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Database::create(path)?;
+        #[allow(clippy::cast_possible_truncation, reason = "32 MiB")]
+        let db = redb::Builder::new()
+            .set_cache_size(hopmail_core::memory::RELAY_DB_CACHE as usize)
+            .create(path)?;
         let tx = db.begin_write()?;
         tx.open_table(USERS)?;
         tx.open_table(ALIASES)?;

@@ -55,6 +55,9 @@ enum Cmd {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Estimate the memory this config needs, with the breakdown and a Kubernetes request and
+    /// limit. Values the config file doesn't set are asked for (or defaulted without a terminal).
+    Size,
 }
 
 #[derive(Subcommand)]
@@ -96,6 +99,10 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
             out(&kp.recipient);
             Ok(())
         }
+        Cmd::Size => {
+            out(hopmail_core::memory::drain_command(&cli.config)?.trim_end());
+            Ok(())
+        }
         Cmd::LinkKey { out: path } => {
             let (key, _) = hopmail_core::link::LinkKey::create(&path).map_err(|e| e.to_string())?;
             out(&key.public().to_string());
@@ -114,6 +121,11 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
 
 fn serve(path: &Path, cfg: DrainFile, verbosity: i8) -> Result<(), String> {
     let d = cfg.drain.clone();
+    // Before the sandbox, which hides /sys.
+    let memory = hopmail_core::memory::check(
+        &hopmail_core::memory::drain(d.concurrency, d.max_message_size.bytes()),
+        hopmail_core::memory::cgroup_limit(),
+    );
     // The sandbox only grants paths that exist.
     std::fs::create_dir_all(&d.data_dir)
         .map_err(|e| format!("drain.data_dir {}: {e}", d.data_dir.display()))?;
@@ -133,6 +145,9 @@ fn serve(path: &Path, cfg: DrainFile, verbosity: i8) -> Result<(), String> {
             version = env!("CARGO_PKG_VERSION"),
             "hopmail drain starting"
         );
+        if let Some(m) = memory {
+            tracing::warn!(kind = hopmail_core::telemetry::kind::MEMORY, "{m}");
+        }
         hopmail_core::harden::report(sandbox);
         let mut registry = prometheus_client::registry::Registry::default();
         hopmail_core::ops::register_build_info(&mut registry);

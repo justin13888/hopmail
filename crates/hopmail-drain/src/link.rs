@@ -17,10 +17,6 @@ use tracing::{Instrument as _, debug, info, warn};
 use crate::custody::Custody;
 use crate::metrics::{DrainMetrics, inc};
 
-/// The largest sealed message accepted: well above any sane `max_message_size` plus sealing
-/// overhead.
-pub const MAX_SEALED: u64 = 128 << 20;
-
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// How long one address gets to complete the handshake.
@@ -45,6 +41,7 @@ pub fn prepare(cfg: &DrainLink, concurrency: u32) -> Result<quinn::ClientConfig,
 pub async fn run(
     client: quinn::ClientConfig,
     cfg: DrainLink,
+    max_sealed: u64,
     custody: Custody,
     metrics: DrainMetrics,
     mut shutdown: watch::Receiver<bool>,
@@ -64,7 +61,7 @@ pub async fn run(
                 metrics.connected.set(1);
                 metrics.touch();
                 backoff = Duration::from_secs(1);
-                let stopping = serve(&conn, &custody, &metrics, &mut shutdown).await;
+                let stopping = serve(&conn, max_sealed, &custody, &metrics, &mut shutdown).await;
                 metrics.connected.set(0);
                 if stopping {
                     conn.close(0u32.into(), b"drain stopping");
@@ -133,6 +130,7 @@ async fn connect_to(
 /// Handles offers until the connection ends (false) or `shutdown` (true).
 async fn serve(
     conn: &quinn::Connection,
+    max_sealed: u64,
     custody: &Custody,
     metrics: &DrainMetrics,
     shutdown: &mut watch::Receiver<bool>,
@@ -143,7 +141,7 @@ async fn serve(
             s = conn.accept_bi() => match s {
                 Ok((send, recv)) => {
                     let span = tracing::info_span!("offer", stream = %send.id());
-                    tasks.spawn(handle(send, recv, custody.clone(), metrics.clone()).instrument(span));
+                    tasks.spawn(handle(send, recv, max_sealed, custody.clone(), metrics.clone()).instrument(span));
                 }
                 Err(e) => {
                     metrics.error(kind::HANDOFF);
@@ -168,6 +166,7 @@ async fn serve(
 async fn handle(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
+    max_sealed: u64,
     custody: Custody,
     metrics: DrainMetrics,
 ) {
@@ -183,15 +182,15 @@ async fn handle(
             return;
         }
     };
-    let verdict = if offer.size > MAX_SEALED {
+    let verdict = if offer.size > max_sealed {
         metrics.error(kind::OPEN);
         tracing::error!(kind = kind::OPEN, msg = %offer.id, size = offer.size, "offered a sealed message over the size limit");
         Verdict {
             outcome: Outcome::Rejected,
-            detail: format!("over the drain's {MAX_SEALED}-byte limit"),
+            detail: format!("over the drain's {max_sealed}-byte limit (drain.max_message_size)"),
         }
     } else {
-        #[allow(clippy::cast_possible_truncation, reason = "bounded by MAX_SEALED")]
+        #[allow(clippy::cast_possible_truncation, reason = "bounded by max_sealed")]
         let mut sealed = vec![0u8; offer.size as usize];
         if let Err(e) = recv.read_exact(&mut sealed).await {
             warn!(kind = kind::HANDOFF, msg = %offer.id, error = %e, "the offer broke off");

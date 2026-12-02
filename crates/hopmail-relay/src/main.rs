@@ -64,6 +64,9 @@ enum Cmd {
     Alias(AliasCmd),
     /// Spool usage.
     Status,
+    /// Estimate the memory this config needs, with the breakdown and a Kubernetes request and
+    /// limit. Values the config file doesn't set are asked for (or defaulted without a terminal).
+    Size,
 }
 
 #[derive(Subcommand)]
@@ -197,6 +200,10 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
             out(&hopmail_relay::api::openapi()?);
             Ok(())
         }
+        Cmd::Size => {
+            out(hopmail_core::memory::relay_command(&cli.config)?.trim_end());
+            Ok(())
+        }
         Cmd::LinkKey { out: path } => {
             let (key, _) = hopmail_core::link::LinkKey::create(&path).map_err(|e| e.to_string())?;
             out(&key.public().to_string());
@@ -302,6 +309,11 @@ fn check(cfg: &RelayFile) -> Result<(), String> {
 
 fn serve(path: &Path, cfg: RelayFile, verbosity: i8) -> Result<(), String> {
     let q = cfg.relay.clone();
+    // Before the sandbox, which hides /sys.
+    let memory = hopmail_core::memory::check(
+        &hopmail_core::memory::relay(q.limits.max_concurrency, q.limits.inflight_memory.bytes()),
+        hopmail_core::memory::cgroup_limit(),
+    );
     // The sandbox only grants paths that exist.
     std::fs::create_dir_all(&q.data_dir)
         .map_err(|e| format!("relay.data_dir {}: {e}", q.data_dir.display()))?;
@@ -321,6 +333,9 @@ fn serve(path: &Path, cfg: RelayFile, verbosity: i8) -> Result<(), String> {
             version = env!("CARGO_PKG_VERSION"),
             "hopmail relay starting"
         );
+        if let Some(m) = memory {
+            tracing::warn!(kind = hopmail_core::telemetry::kind::MEMORY, "{m}");
+        }
         hopmail_core::harden::report(sandbox);
         let mut registry = prometheus_client::registry::Registry::default();
         hopmail_core::ops::register_build_info(&mut registry);

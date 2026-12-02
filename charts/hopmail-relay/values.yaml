@@ -70,9 +70,10 @@ volumeMounts: []
 
 env: []
 
+# From `hopmail-relay size` at the default limits; run it against your config.
 resources:
-  requests: {cpu: 50m, memory: 64Mi}
-  limits: {memory: 256Mi}
+  requests: {cpu: 50m, memory: 208Mi}
+  limits: {memory: 320Mi}
 
 podSecurityContext:
   runAsNonRoot: true

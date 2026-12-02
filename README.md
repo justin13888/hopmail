@@ -170,6 +170,8 @@ Residual: TLS between senders and the relay is only as post-quantum as the sende
 
 **Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the images are distroless (glibc, CA certificates, no shell) and run as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The relay's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
 
+**Memory** follows from the config: SMTP sessions and `inflight_memory` on the relay; on the drain, `concurrency` messages of up to `max_message_size`, each held whole while it's received and while it's delivered. `size` adds it up; at the defaults, about 210 MiB for the relay and 380 MiB for the drain. Each warns at startup (kind `memory`) when its cgroup's limit is lower. Disable swap on both hosts: mail and keys in memory shouldn't reach a disk.
+
 **Hardening.** Both binaries turn off core dumps and make themselves undumpable before reading a key, abort on panic (logging where, never what), and confine themselves with Landlock (Linux 5.13+) to their own files and `data_dir`. Plaintext and keys in memory are zeroed when dropped. Run hosts without swap: memory hopmail can't reach (a dependency's buffers, the kernel's) could otherwise be paged to disk.
 
 ### Quickstart
@@ -292,6 +294,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `identities` | required | Files of `AGE-SECRET-KEY-PQ-1…` keys |
 | `expect_stanzas` | required | Recipients every message is sealed to; see [pinning](#sealing-and-keys) |
 | `concurrency` | `4` | Deliveries at once, and offers taken from the relay at once |
+| `max_message_size` | `25MiB` | Set it to the relay's `limits.max_message_size`. A larger sealed message is rejected, and memory is sized from it |
 | `retry_interval` | `1m` | Wait after downstream defers a message, doubling per attempt up to an hour. Refused or unopenable messages are retried hourly |
 | `link.relay` | required | The relay's link address, `host:port` |
 | `link.key` | required | The drain's link key; `hopmail-drain link-key` makes one |
@@ -316,12 +319,13 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `hopmail-relay token create\|list\|revoke` | API tokens |
 | `hopmail-relay status` | Spool fill and oldest message |
 | `hopmail-relay openapi` | Print the public API's OpenAPI document |
+| `hopmail-relay size`, `hopmail-drain size` | Memory this config needs, line by line, as a Kubernetes request and limit; asks for what the config file doesn't set |
 
 The user, alias, token and status commands talk to the running relay through `data_dir/control.sock` (mode 0600), so run them on the relay host as its user. Global flags: `-c FILE`, `-v` (more, repeatable), `-q` (less). The first SIGTERM or SIGINT stops gracefully: in-flight SMTP sessions get `421`, and the drain finishes the messages in hand. A second one exits at once.
 
 ## Operations
 
-**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
+**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`, `memory`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
 
 **Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the relay fails when the spool isn't writable (a full spool stays ready: senders get `452`, and the link that empties it stays up).
 

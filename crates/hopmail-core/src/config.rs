@@ -628,6 +628,9 @@ pub struct RelayLink {
     pub retry_interval: Span,
 }
 
+fn default_max_message_size() -> ByteSize {
+    ByteSize(25 << 20)
+}
 fn default_handoff_timeout() -> Span {
     Span(std::time::Duration::from_secs(5))
 }
@@ -660,6 +663,10 @@ pub struct DrainConfig {
     /// Wait after downstream defers a message, doubling with each attempt up to an hour.
     #[serde(default = "default_retry")]
     pub retry_interval: Span,
+    /// The largest message the relay accepts (its `limits.max_message_size`). A sealed message
+    /// too large for it is rejected, and memory is sized from it.
+    #[serde(default = "default_max_message_size")]
+    pub max_message_size: ByteSize,
     /// Header added to messages for `disabled` aliases, so the mail server files them as junk.
     #[serde(default = "default_junk_header")]
     pub junk_header: String,

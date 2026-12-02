@@ -157,7 +157,10 @@ impl Custody {
         for e in std::fs::read_dir(&tmp)? {
             std::fs::remove_file(e?.path())?;
         }
-        let db = Database::create(data_dir.join("custody.redb"))?;
+        #[allow(clippy::cast_possible_truncation, reason = "16 MiB")]
+        let db = redb::Builder::new()
+            .set_cache_size(hopmail_core::memory::DRAIN_DB_CACHE as usize)
+            .create(data_dir.join("custody.redb"))?;
         let tx = db.begin_write()?;
         tx.open_table(MESSAGES)?;
         tx.open_table(DONE)?;

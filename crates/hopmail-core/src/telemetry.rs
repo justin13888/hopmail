@@ -45,6 +45,8 @@ pub mod kind {
     pub const PANIC: &str = "panic";
     /// The Landlock sandbox isn't fully in force.
     pub const SANDBOX: &str = "sandbox";
+    /// The memory limit is below what the config may need.
+    pub const MEMORY: &str = "memory";
 }
 
 /// Keeps trace export alive; flushes on drop.
