@@ -24,13 +24,12 @@ session: SMTP session {
   q -> s: "250 queued" {style.stroke-dash: 3}
 }
 
-handoff: Handoff, whenever the drain is reachable {
+handoff: Handoff, over the link the drain keeps open {
   style: {fill: "#ecfdf5"; stroke: "#6ee7b7"}
-  d -> q: "lease next message"
-  q -> d: "sealed message, lease id" {style.stroke-dash: 3}
+  q -> d: "new stream: offer, sealed message"
   d -> d: "open seal · check key pinning"
   d -> m: "LMTP or SMTP delivery"
   m -> d: "250" {style.stroke-dash: 3}
-  d -> q: "ack lease id"
+  d -> q: "delivered" {style.stroke-dash: 3}
   q -> q: "delete ciphertext"
 }

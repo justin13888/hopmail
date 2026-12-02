@@ -22,6 +22,28 @@ spec:
       targetPort: smtp
 ---
 {{- end }}
+{{- if hasKey .Values.ports "link" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hopmail.name" . }}-link
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+  {{- with .Values.linkService.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.linkService.type }}
+  {{- with .Values.linkService.loadBalancerClass }}
+  loadBalancerClass: {{ . }}
+  {{- end }}
+  selector: {{- include "hopmail.selector" . | nindent 4 }}
+  ports:
+    - name: link
+      port: {{ .Values.ports.link }}
+      targetPort: link
+      protocol: UDP
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -35,7 +57,7 @@ spec:
   selector: {{- include "hopmail.selector" . | nindent 4 }}
   ports:
     {{- range $name, $port := .Values.ports }}
-    {{- if ne $name "smtp" }}
+    {{- if and (ne $name "smtp") (ne $name "link") }}
     - name: {{ $name }}
       port: {{ $port }}
       targetPort: {{ $name }}

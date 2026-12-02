@@ -10,7 +10,7 @@ Exit criteria, for `0.1.0`:
 
 - [ ] 30 consecutive days of real mail with no unexplained `hopmail_errors_total`.
 - [ ] A drain outage of at least 24 hours, with every message delivered afterwards and none lost.
-- [ ] A queue killed with SIGKILL during DATA, during fsync and during an ack, with the outcome each time matching [the guarantees](README.md#guarantees): no `250` without a file, no file lost after `250`.
+- [ ] A relay killed with SIGKILL during DATA, during fsync and while the drain is delivering, with the outcome each time matching [the guarantees](README.md#guarantees): no `250` without a file, no file lost after `250`.
 - [ ] Duplicate deliveries (same `X-Hopmail-Id` twice) counted over those 30 days, and the number written into the README.
 - [ ] Resident memory measured idle and under 32 concurrent sessions, and the README's "tens of MiB" replaced with the numbers.
 - [ ] Bitwarden alias creation tried from the web vault, the browser extension, desktop, Android and iOS, and the README's *to be checked* replaced with the result.
@@ -38,10 +38,10 @@ Exit criteria, for 1.0 ("stable"):
 
 1. Read the release notes for config, `data_dir` and API changes.
 2. Back up `data_dir` (it's ciphertext and the state database; safe to copy anywhere).
-3. Upgrade the drain first, then the queue. A drain opens anything an older or newer queue seals: the seal frame is versioned (`HOPMAIL1`).
+3. Upgrade the drain first, then the relay. A drain opens anything an older or newer relay seals: the seal frame is versioned (`HOPMAIL1`).
 4. Watch [what to watch](README.md#what-to-watch) for an hour, and `hopmail_relay_messages_accepted_total` for the first real message.
 
-To roll back: if the release notes say `data_dir` is compatible with the previous version, put the previous binary back and restart. If not, run until `hopmail_relay_spool_messages` is 0 with the drain up, stop the queue (senders retry, or use the backup MX), then restore the previous binary and the `data_dir` backup. Never copy spool files between data directories: at startup the queue deletes any spool file without an index row, as the leftover of an interrupted write.
+To roll back: if the release notes say `data_dir` is compatible with the previous version, put the previous binary back and restart. If not, run until `hopmail_relay_spool_messages` is 0 with the drain up, stop the relay (senders retry, or use the backup MX), then restore the previous binary and the `data_dir` backup. Never copy spool files between data directories: at startup the relay deletes any spool file without an index row, as the leftover of an interrupted write.
 
 ## What "runtime errors are detectable" means here
 

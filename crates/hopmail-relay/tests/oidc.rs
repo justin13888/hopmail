@@ -92,7 +92,6 @@ async fn sign_in_and_out() {
     tokio::spawn(hopmail_core::http::serve(
         "idp",
         hopmail_core::http::Listen::Listener(idp_listener),
-        None,
         make,
         stop,
     ));
@@ -108,7 +107,7 @@ domains = ["example.org"]
 listen = "127.0.0.1:1"
 data_dir = "{data}"
 seal = {{ none = true }}
-drain_api = {{ listen = "127.0.0.1:1", cert = "x", key = "x", client_ca = "x" }}
+link = {{ listen = "127.0.0.1:0", key = "unused", drain_key = "ed25519:s8M0iVVph97jCFtITCw3iC8NefAFb+J256Wun2D3NWU=" }}
 [relay.api]
 listen = "127.0.0.1:1"
 public_url = "https://hop.example.org"

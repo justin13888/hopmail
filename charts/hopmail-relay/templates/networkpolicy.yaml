@@ -12,6 +12,7 @@ spec:
     {{- range $name, $port := .Values.ports }}
     - ports:
         - port: {{ $name }}
+          protocol: {{ if eq $name "link" }}UDP{{ else }}TCP{{ end }}
       {{- with (index $.Values.networkPolicy.ingress $name) }}
       from: {{- toYaml . | nindent 8 }}
       {{- end }}

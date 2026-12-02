@@ -7,14 +7,11 @@
 
 use hopmail_core::secret::{SecretVec, Zeroize as _, Zeroizing};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hopmail_core::config::{ClassConfig, ClassKind, Mode, RelayConfig};
+use hopmail_core::config::{ClassConfig, ClassKind, RelayConfig};
 use hopmail_core::hash::HashKey;
-use hopmail_core::id::MessageId;
 use hopmail_core::seal::{Meta, Recipients, SealedRecipient, Sealer};
 use hopmail_core::telemetry::kind;
 use smtp_proto::request::receiver::{BdatReceiver, DataReceiver, RequestReceiver};
@@ -35,35 +32,9 @@ const MAX_HEADER_BYTES: usize = 1 << 20;
 /// Protocol errors tolerated before the session is closed.
 const MAX_ERRORS: u32 = 10;
 
-/// What downstream answered in proxy mode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ForwardOutcome {
-    /// Downstream's final reply, relayed to the sender as-is.
-    Reply {
-        /// SMTP code.
-        code: u16,
-        /// Enhanced status, e.g. `2.0.0`.
-        enhanced: String,
-        /// Reply text.
-        text: String,
-    },
-    /// Downstream couldn't be reached or didn't answer in time.
-    Unavailable(String),
-}
-
-/// Hands a sealed message to the drain during the session (modes `proxy`, `proxy-then-queue`).
-pub trait Forward: Send + Sync + 'static {
-    /// Sends the sealed file at `path` and returns downstream's verdict.
-    fn forward<'a>(
-        &'a self,
-        id: MessageId,
-        path: &'a Path,
-    ) -> Pin<Box<dyn Future<Output = ForwardOutcome> + Send + 'a>>;
-}
-
 /// Everything sessions share.
 pub struct Context {
-    /// The `[queue]` config.
+    /// The `[relay]` config.
     pub cfg: Arc<RelayConfig>,
     /// The spool.
     pub spool: Spool,
@@ -81,8 +52,6 @@ pub struct Context {
     pub seal: Recipients,
     /// STARTTLS, if configured.
     pub tls: Option<Arc<rustls::ServerConfig>>,
-    /// The drain, for proxy modes.
-    pub forward: Option<Arc<dyn Forward>>,
 }
 
 impl std::fmt::Debug for Context {
@@ -1068,12 +1037,11 @@ impl Session {
             }
         }
         let hashes: Vec<String> = tx.rcpts.iter().map(|r| r.hash.clone()).collect();
-        if self.ctx.cfg.mode != Mode::Proxy
-            && self
-                .ctx
-                .spool
-                .admit(&hashes, &tx.sender_domain_hash, body.size)
-                != Admission::Ok
+        if self
+            .ctx
+            .spool
+            .admit(&hashes, &tx.sender_domain_hash, body.size)
+            != Admission::Ok
         {
             draft.abort().await;
             return fail(
@@ -1124,30 +1092,9 @@ impl Session {
         let id = draft.id();
         let span = tracing::info_span!("message", msg = %id);
         async {
-            if matches!(self.ctx.cfg.mode, Mode::Proxy | Mode::ProxyThenQueue) {
-                match self.proxy(&mut draft).await {
-                    Some(r) => {
-                        draft.abort().await;
-                        if let ForwardOutcome::Reply { code, enhanced, text } = r {
-                            if (200..300).contains(&code) {
-                                self.accepted(&tx, size, "proxy").await;
-                            } else {
-                                inc(&self.ctx.metrics.refusals, &[("stage", "data"), ("code", &code.to_string()), ("reason", "downstream")]);
-                            }
-                            reply(&mut self.out, code, &enhanced, &text);
-                        }
-                        return;
-                    }
-                    None if self.ctx.cfg.mode == Mode::Proxy => {
-                        draft.abort().await;
-                        return fail(self, 451, "4.4.1", "Downstream unavailable, try again later", "downstream_unavailable");
-                    }
-                    None => {} // proxy-then-queue: fall through to queueing
-                }
-            }
             match self.ctx.spool.commit(draft, hashes, tx.sender_domain_hash.clone()).await {
                 Ok(id) => {
-                    self.accepted(&tx, size, "queue").await;
+                    self.accepted(&tx, size).await;
                     info!(size, rcpts = tx.rcpts.len(), "queued");
                     reply(&mut self.out, 250, "2.0.0", &format!("Queued as {id}"));
                 }
@@ -1162,33 +1109,8 @@ impl Session {
         .await;
     }
 
-    /// Forwards during the session. `None` means downstream was unavailable.
-    async fn proxy(&mut self, draft: &mut Draft) -> Option<ForwardOutcome> {
-        let fwd = self.ctx.forward.clone()?;
-        if let Err(e) = draft.sync().await {
-            tracing::error!(kind = kind::SPOOL_IO, error = %e, "syncing the proxy draft failed");
-            return None;
-        }
-        match fwd.forward(draft.id(), draft.path()).await {
-            ForwardOutcome::Unavailable(why) => {
-                let op = if self.ctx.cfg.mode == Mode::ProxyThenQueue {
-                    "proxy_fallback"
-                } else {
-                    "proxy_fail"
-                };
-                inc(&self.ctx.metrics.handoff, &[("op", op)]);
-                warn!(kind = kind::HANDOFF, reason = %why, "downstream unavailable in proxy mode");
-                None
-            }
-            r @ ForwardOutcome::Reply { .. } => {
-                inc(&self.ctx.metrics.handoff, &[("op", "proxy_ok")]);
-                Some(r)
-            }
-        }
-    }
-
-    async fn accepted(&mut self, tx: &Tx, size: u64, mode: &'static str) {
-        inc(&self.ctx.metrics.accepted, &[("mode", mode)]);
+    async fn accepted(&mut self, tx: &Tx, size: u64) {
+        self.ctx.metrics.accepted.inc();
         #[allow(clippy::cast_precision_loss)]
         self.ctx.metrics.message_size.observe(size as f64);
         let mut seen = std::collections::HashSet::new();

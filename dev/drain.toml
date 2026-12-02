@@ -1,4 +1,5 @@
-# The drain for `mise run dev`: pulls from the queue and delivers to Mailpit.
+# The drain for `mise run dev`: connects to the relay and delivers to Mailpit.
+# scripts/dev.sh copies this to .dev/drain.toml with the relay's link key filled in.
 [log]
 level = "debug"
 format = "pretty"
@@ -7,12 +8,11 @@ format = "pretty"
 listen = "127.0.0.1:9091"
 
 [drain]
-transport = "pull"
-queue = "https://127.0.0.1:8443"
-queue_ca = "/state/pki/ca.crt"
-cert = "/state/pki/drain.crt"
-key = "/state/pki/drain.key"
 identities = ["/state/drain.key"]
 expect_stanzas = 1
-poll_interval = "1s"
 deliver = { smtp = "127.0.0.1:1025" }
+
+[drain.link]
+relay = "127.0.0.1:4433"
+key = "/state/drain-link.key"
+relay_key = "@RELAY_LINK_KEY@"

@@ -14,8 +14,6 @@ domains = ["example.org"]
 listen = "[::]:2525"
 proxy_protocol = { trusted = ["10.0.0.0/8"] }
 tls = { cert = "/run/tls/tls.crt", key = "/run/tls/tls.key", require = true }
-mode = "queue"
-transport = "pull"
 data_dir = "/var/lib/hopmail"
 pending_ttl = "7d"
 default_target = "me@mail.internal.example.org"
@@ -55,9 +53,8 @@ client_id = "hopmail"
 client_secret_file = "/run/secrets/oidc-client-secret"
 admin_group = "hopmail-admins"
 
-[relay.drain_api]
-listen = "[::]:8443"
-cert = "/run/tls/drain-api.crt"
-key = "/run/tls/drain-api.key"
-client_ca = "/run/tls/drain-ca.crt"
-lease_ttl = "5m"
+[relay.link]
+# UDP. Only the drain holding `drain_key` gets past the handshake.
+listen = "[::]:4433"
+key = "/etc/hopmail/keys/relay-link.key"
+drain_key = "ed25519:10grqfjiAMChBdEJr+FGGXDW6G1jZXByrvP7ECtsQ18="

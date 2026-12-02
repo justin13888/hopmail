@@ -501,24 +501,41 @@ impl Store {
         Ok(out)
     }
 
-    /// Finds the message holding lease `lease_id`, if the lease is still live.
-    pub fn by_lease(&self, lease_id: &str, now: Millis) -> Result<Option<(MessageId, Queued)>> {
-        let tx = self.db.begin_read()?;
-        let t = tx.open_table(SPOOL)?;
-        for r in t.iter()? {
-            let (k, v) = r?;
-            let q: Queued = dec(v.value())?;
-            if q.lease.as_ref().is_some_and(|l| {
-                hopmail_core::hash::constant_time_eq(&l.id, lease_id) && l.expires_at > now
-            }) {
-                return Ok(Some((MessageId::from_bytes(k.value().to_be_bytes()), q)));
+    /// Clears every lease, e.g. at startup when no offer can be in flight.
+    pub fn release_all(&self) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(SPOOL)?;
+            let leased: Vec<(u128, Queued)> = t
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .filter_map(|(k, v)| dec::<Queued>(v.value()).ok().map(|q| (k.value(), q)))
+                .filter(|(_, q)| q.lease.is_some())
+                .collect();
+            for (k, mut q) in leased {
+                q.lease = None;
+                t.insert(k, enc(&q)?.as_slice())?;
             }
         }
-        Ok(None)
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Holds a leased message back until `until`, e.g. after the drain couldn't deliver it.
+    pub fn defer(&self, id: MessageId, until: Millis) -> Result<bool> {
+        self.set_lease(id, |q| {
+            if let Some(l) = q.lease.as_mut() {
+                l.expires_at = until;
+            }
+        })
     }
 
     /// Clears a lease so the message is offered again now.
     pub fn release(&self, id: MessageId) -> Result<bool> {
+        self.set_lease(id, |q| q.lease = None)
+    }
+
+    fn set_lease(&self, id: MessageId, f: impl FnOnce(&mut Queued)) -> Result<bool> {
         let tx = self.db.begin_write()?;
         let found = {
             let mut t = tx.open_table(SPOOL)?;
@@ -526,7 +543,7 @@ impl Store {
             let q = t.get(key)?.map(|v| dec::<Queued>(v.value())).transpose()?;
             match q {
                 Some(mut q) => {
-                    q.lease = None;
+                    f(&mut q);
                     t.insert(key, enc(&q)?.as_slice())?;
                     true
                 }
@@ -682,10 +699,10 @@ mod tests {
         assert_eq!(got[0].0, ids[0]);
         // Only the unleased one is offered while the leases live.
         assert_eq!(s.lease(5, 1_200, 500, || "x".into()).unwrap().len(), 1);
-        assert!(s.by_lease("l1", 1_300).unwrap().is_some());
-        assert!(s.by_lease("l1", 1_600).unwrap().is_none(), "expired lease");
-        // After expiry both are offered again.
-        assert_eq!(s.lease(5, 1_600, 500, || "y".into()).unwrap().len(), 2);
+        // Deferring holds one back past the other's expiry.
+        assert!(s.defer(ids[1], 5_000).unwrap());
+        assert_eq!(s.lease(5, 1_600, 500, || "y".into()).unwrap().len(), 1);
+        assert_eq!(s.lease(5, 5_000, 500, || "z".into()).unwrap().len(), 3);
         assert!(s.release(ids[0]).unwrap());
         assert!(s.remove_queued(ids[0]).unwrap().is_some());
         assert_eq!(s.all_queued().unwrap().len(), 2);

@@ -205,7 +205,6 @@ pub async fn serve(
     hopmail_core::http::serve(
         "api",
         hopmail_core::http::Listen::Addr(listen),
-        None,
         || service(parts.clone(), Arc::clone(&api), oidc.clone()),
         shutdown,
     )

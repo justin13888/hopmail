@@ -48,8 +48,13 @@ enum Cmd {
     /// Config commands.
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// Print the OpenAPI 3.1 document of the push listener.
-    Openapi,
+    /// Create the link key (Ed25519) at `--out` unless it exists, and print its public key for
+    /// the relay's `link.drain_key`.
+    LinkKey {
+        /// The key file. Created with mode 0600 if missing; an existing key is kept.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -91,8 +96,9 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
             out(&kp.recipient);
             Ok(())
         }
-        Cmd::Openapi => {
-            out(&hopmail_drain::push::openapi()?);
+        Cmd::LinkKey { out: path } => {
+            let (key, _) = hopmail_core::link::LinkKey::create(&path).map_err(|e| e.to_string())?;
+            out(&key.public().to_string());
             Ok(())
         }
         Cmd::Config(ConfigCmd::Check) => {
@@ -124,11 +130,10 @@ fn serve(path: &Path, cfg: DrainFile, verbosity: i8) -> Result<(), String> {
         hopmail_core::harden::report(sandbox);
         let mut registry = prometheus_client::registry::Registry::default();
         hopmail_core::ops::register_build_info(&mut registry);
-        let (proc, metrics) = hopmail_drain::run::prepare(&d, &mut registry)?;
+        let prepared = hopmail_drain::run::prepare(&d, &mut registry)?;
         hopmail_drain::run::run(
             d,
-            proc,
-            metrics,
+            prepared,
             registry,
             cfg.telemetry.listen,
             hopmail_core::cli::signals(),

@@ -1,5 +1,6 @@
-//! TLS material from PEM files: server configs whose certificate reloads when the file changes,
-//! and mutual-TLS client configs for the queue–drain link.
+//! TLS material from PEM files: the SMTP server config, whose certificate reloads when the file
+//! changes, and CA roots for the drain's STARTTLS to downstream. The link has its own
+//! (`crate::link`).
 //!
 //! Every config uses the aws-lc-rs provider, whose default key exchange prefers the post-quantum
 //! hybrid X25519MLKEM768.
@@ -167,35 +168,6 @@ pub fn roots(ca: &Path) -> Result<rustls::RootCertStore, TlsError> {
     Ok(store)
 }
 
-/// A client config that trusts only `ca` and presents `cert`/`key`: the queue–drain link.
-pub fn mtls_client_config(
-    ca: &Path,
-    cert: &Path,
-    key: &Path,
-) -> Result<rustls::ClientConfig, TlsError> {
-    rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .map_err(TlsError::Rustls)?
-        .with_root_certificates(roots(ca)?)
-        .with_client_auth_cert(load_certs(cert)?, load_key(key)?)
-        .map_err(TlsError::Rustls)
-}
-
-/// An HTTP client for the queue–drain link.
-pub fn mtls_http_client(
-    ca: &Path,
-    cert: &Path,
-    key: &Path,
-    timeout: Duration,
-) -> Result<reqwest::Client, TlsError> {
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(mtls_client_config(ca, cert, key)?)
-        .timeout(timeout)
-        .user_agent(concat!("hopmail/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| TlsError::Client(e.to_string()))
-}
-
 /// Why TLS material couldn't be used.
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
@@ -208,7 +180,4 @@ pub enum TlsError {
     /// rustls refused the material.
     #[error(transparent)]
     Rustls(#[from] rustls::Error),
-    /// The HTTP client couldn't be built.
-    #[error("HTTP client: {0}")]
-    Client(String),
 }

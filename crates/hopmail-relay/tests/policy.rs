@@ -37,7 +37,7 @@ listen = "127.0.0.1:{port}"
 data_dir = "{data}"
 default_target = "me@mail.internal"
 seal = {{ none = true }}
-drain_api = {{ listen = "127.0.0.1:1", cert = "x", key = "x", client_ca = "x" }}
+link = {{ listen = "127.0.0.1:0", key = "{key}", drain_key = "{drain}" }}
 {limits}
 [[relay.class]]
 name = "duck"
@@ -45,10 +45,14 @@ kind = "handoff"
 require = {{ spf_domain = "duck.com", dkim_domain = "duck.com" }}
 "#,
         data = dir.path().join("data").display(),
+        key = dir.path().join("link.key").display(),
+        drain = hopmail_core::link::LinkKey::create(&dir.path().join("drain-link.key"))
+            .unwrap()
+            .0
+            .public(),
     );
-    let mut q = hopmail_core::config::RelayFile::parse(&toml).unwrap().relay;
-    // Only SMTP is under test here; nothing drains.
-    q.drain_api = None;
+    hopmail_core::link::LinkKey::create(&dir.path().join("link.key")).unwrap();
+    let q = hopmail_core::config::RelayFile::parse(&toml).unwrap().relay;
     let mut reg = prometheus_client::registry::Registry::default();
     let parts = hopmail_relay::run::open(&q, &mut reg).unwrap();
     let user = User {

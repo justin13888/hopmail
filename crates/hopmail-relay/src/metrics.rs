@@ -1,4 +1,4 @@
-//! The queue's Prometheus metrics. Every name here is listed in the README's "What to watch".
+//! The relay's Prometheus metrics. Every name here is listed in the README's "What to watch".
 
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -17,7 +17,7 @@ pub fn inc(f: &Counters, labels: &[(&'static str, &str)]) {
         .inc();
 }
 
-/// The queue's metrics.
+/// The relay's metrics.
 #[derive(Clone, Debug)]
 pub struct RelayMetrics {
     /// `hopmail_relay_smtp_connections_total{result}`: `accepted` or a refusal reason.
@@ -26,8 +26,8 @@ pub struct RelayMetrics {
     pub sessions_active: Gauge,
     /// `hopmail_relay_smtp_refusals_total{stage,code,reason}`.
     pub refusals: Counters,
-    /// `hopmail_relay_messages_accepted_total{mode}`: `queue` or `proxy`.
-    pub accepted: Counters,
+    /// `hopmail_relay_messages_accepted_total`.
+    pub accepted: Counter,
     /// `hopmail_relay_message_size_bytes`.
     pub message_size: Histogram,
     /// `hopmail_relay_auth_results_total{method,result}`.
@@ -46,9 +46,11 @@ pub struct RelayMetrics {
     pub queue_refusing: Gauge,
     /// `hopmail_relay_spool_oldest_seconds`: age of the oldest queued message.
     pub queue_oldest_seconds: Gauge,
-    /// `hopmail_relay_handoff_total{op}`: `lease`, `ack`, `release`, `push_ok`, `push_fail`,
-    /// `proxy_ok`, `proxy_fallback`, `proxy_fail`.
+    /// `hopmail_relay_handoff_total{result}`: what the drain said about an offered message
+    /// (`delivered`, `retry`, `refused`, `unopenable`), or `link_error`.
     pub handoff: Counters,
+    /// `hopmail_relay_link_up`: 1 while a drain is connected.
+    pub link_up: Gauge,
     /// `hopmail_errors_total{kind}`: the `kind` of every logged error.
     pub errors: Counters,
     /// `hopmail_relay_aliases_created_total{via}`.
@@ -62,7 +64,7 @@ impl RelayMetrics {
             connections: Counters::default(),
             sessions_active: Gauge::default(),
             refusals: Counters::default(),
-            accepted: Counters::default(),
+            accepted: Counter::default(),
             message_size: Histogram::new([4e3, 16e3, 64e3, 256e3, 1e6, 4e6, 16e6, 64e6]),
             auth: Counters::default(),
             tls: Counters::default(),
@@ -73,6 +75,7 @@ impl RelayMetrics {
             queue_refusing: Gauge::default(),
             queue_oldest_seconds: Gauge::default(),
             handoff: Counters::default(),
+            link_up: Gauge::default(),
             errors: Counters::default(),
             aliases_created: Counters::default(),
         };
@@ -93,7 +96,7 @@ impl RelayMetrics {
         );
         r.register(
             "hopmail_relay_messages_accepted",
-            "Messages answered with 250, by mode",
+            "Messages answered with 250",
             m.accepted.clone(),
         );
         r.register(
@@ -143,8 +146,13 @@ impl RelayMetrics {
         );
         r.register(
             "hopmail_relay_handoff",
-            "Queue-to-drain handoff operations",
+            "Messages offered to the drain, by result",
             m.handoff.clone(),
+        );
+        r.register(
+            "hopmail_relay_link_up",
+            "1 while a drain is connected",
+            m.link_up.clone(),
         );
         r.register("hopmail_errors", "Logged errors, by kind", m.errors.clone());
         r.register(

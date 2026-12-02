@@ -18,10 +18,12 @@ spec:
             summary: "hopmail-drain logged {{ "{{ $labels.kind }}" }} errors"
             description: "Search the logs for kind={{ "{{ $labels.kind }}" }}."
         - alert: HopmailDrainCantReachRelay
-          expr: time() - max(hopmail_drain_last_success_timestamp_seconds{ {{- $sel -}} }) > 600
+          expr: max(hopmail_drain_link_up{ {{- $sel -}} }) == 0
+          for: 10m
           labels: {severity: critical}
           annotations:
-            summary: "hopmail-drain hasn't reached the relay for 10 minutes"
+            summary: "hopmail-drain hasn't been connected to the relay for 10 minutes"
+            description: "Its logs say why (kind=handoff): DNS, UDP blocked, or a link key that doesn't match the other side's pin."
         - alert: HopmailDeliveryRefused
           expr: sum(increase(hopmail_drain_deliveries_total{ {{- $sel -}}, result="permfail"}[30m])) > 0
           labels: {severity: warning}

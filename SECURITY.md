@@ -12,7 +12,7 @@ The README's [threat model](README.md#threat-model) covers mail. This covers the
 
 ### Sealing and pinning
 
-Messages are sealed with age to post-quantum hybrid recipients before any byte reaches the queue's disk ([README](README.md#sealing-and-keys)). The drain refuses a message sealed to more recipients than `expect_stanzas`, because a compromised queue's cheapest attack is adding its own key. It doesn't compare fingerprints: age stanzas don't reveal which key they're for, by design. Counting them is what the format allows.
+Messages are sealed with age to post-quantum hybrid recipients before any byte reaches the relay's disk ([README](README.md#sealing-and-keys)). The drain refuses a message sealed to more recipients than `expect_stanzas`, because a compromised relay's cheapest attack is adding its own key. It doesn't compare fingerprints: age stanzas don't reveal which key they're for, by design. Counting them is what the format allows.
 
 ### OpenID Connect sign-in
 
@@ -32,8 +32,8 @@ The UI is served with a same-origin Content Security Policy and `X-Frame-Options
 
 ### Local and private surfaces
 
-- **Control socket** (`data_dir/control.sock`, mode 0600): full administration for whoever can open it, which is the queue's own user.
-- **Drain API and push listener**: mutual TLS against a CA you configure for that link alone. Don't reuse a public CA.
+- **Control socket** (`data_dir/control.sock`, mode 0600): full administration for whoever can open it, which is the relay's own user.
+- **The link** (UDP): QUIC with TLS 1.3, each side pinning the other's raw Ed25519 public key; anyone else fails the handshake before any hopmail code reads a byte. The relay grants the drain no streams of its own, so a stolen drain key gets sealed mail and nothing else. Only `TLS_AES_256_GCM_SHA384`, `X25519MLKEM768` and Ed25519 are offered (QUIC's Initial packets use AES-128-GCM, as RFC 9001 requires, and carry only the handshake).
 - **Ops listener** (`/metrics`, `/healthz`, `/readyz`): unauthenticated. Bind it to a private address.
 
 ### The processes

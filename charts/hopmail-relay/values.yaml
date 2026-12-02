@@ -16,11 +16,11 @@ config: ""
 args: []
 
 # Ports the config listens on, by name. Each becomes a container port, and is exposed by
-# `service` (or `smtpService` for smtp).
+# `service`, `smtpService` (smtp) or `linkService` (link, UDP).
 ports:
   smtp: 2525
   api: 8080
-  drain-api: 8443
+  link: 4433
   metrics: 9090
 
 # The ops listener (`telemetry.listen`): probes and /metrics.
@@ -44,12 +44,20 @@ smtpService:
   annotations: {}
   loadBalancerClass: ""
 
+# The link the drain dials (QUIC over UDP). Reachable from wherever the drain runs; only the
+# drain holding the pinned key gets past the handshake.
+linkService:
+  type: LoadBalancer
+  annotations: {}
+  loadBalancerClass: ""
+
 # Every other port.
 service:
   type: ClusterIP
   annotations: {}
 
-# Secrets and config files: keys, certificates, the OIDC client secret. For example:
+# Secrets and config files: the link key, sealing recipients, the SMTP certificate, the OIDC
+# client secret. For example:
 #   volumes:
 #     - name: keys
 #       secret: {secretName: hopmail-keys}
@@ -91,7 +99,7 @@ networkPolicy:
   ingress:
     smtp: []
     api: []
-    drain-api: []
+    link: []
     metrics: []
 
 # For the Prometheus Operator.
@@ -105,3 +113,5 @@ prometheusRule:
   labels: {}
   # A message older than this means the drain isn't taking mail.
   spoolAgeSeconds: 3600
+  # No drain connected for this long.
+  noDrainFor: 15m

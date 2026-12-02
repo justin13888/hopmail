@@ -24,6 +24,13 @@ spec:
           annotations:
             summary: "Mail has waited in the hopmail relay's spool for over {{ .Values.prometheusRule.spoolAgeSeconds }}s"
             description: "The drain isn't taking mail, or downstream is refusing it."
+        - alert: HopmailRelayNoDrain
+          expr: max(hopmail_relay_link_up{ {{- $sel -}} }) == 0
+          for: {{ .Values.prometheusRule.noDrainFor }}
+          labels: {severity: warning}
+          annotations:
+            summary: "No hopmail drain has been connected to the relay for {{ .Values.prometheusRule.noDrainFor }}"
+            description: "Mail is accepted and spooled until a drain connects. Check the drain's logs, its link keys, and that UDP reaches the link port."
         - alert: HopmailRelayRefusing
           expr: max(hopmail_relay_spool_refusing{ {{- $sel -}} }) == 1
           for: 5m

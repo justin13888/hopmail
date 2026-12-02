@@ -145,12 +145,7 @@ impl RelayConfig {
         if let Some(o) = self.api.as_ref().and_then(|a| a.oidc.as_ref()) {
             v.push(o.client_secret_file.clone());
         }
-        if let Some(d) = &self.drain_api {
-            v.extend([d.cert.clone(), d.key.clone(), d.client_ca.clone()]);
-        }
-        if let Some(p) = &self.push {
-            v.extend([p.ca.clone(), p.cert.clone(), p.key.clone()]);
-        }
+        v.push(self.link.key.clone());
         v
     }
 
@@ -177,15 +172,6 @@ impl RelayConfig {
         }
         if q.seal.recipients.is_empty() && !q.seal.none {
             return bad("relay.seal.recipients is empty; add a key, or set `none = true` to store plaintext".into());
-        }
-        if matches!(q.mode, Mode::Proxy | Mode::ProxyThenQueue) && q.push.is_none() {
-            return bad("relay.mode proxy and proxy-then-queue need a [relay.push] table".into());
-        }
-        if q.transport == Transport::Push && q.push.is_none() {
-            return bad("relay.transport = \"push\" needs a [relay.push] table".into());
-        }
-        if q.transport == Transport::Pull && q.drain_api.is_none() && q.mode != Mode::Proxy {
-            return bad("relay.transport = \"pull\" needs a [relay.drain_api] table".into());
         }
         for c in &q.classes {
             if c.kind == ClassKind::Handoff
@@ -224,9 +210,7 @@ impl DrainConfig {
     #[must_use]
     pub fn files(&self) -> Vec<PathBuf> {
         let mut v = self.identities.clone();
-        v.extend([self.cert.clone(), self.key.clone()]);
-        v.extend(self.queue_ca.iter().cloned());
-        v.extend(self.push_client_ca.iter().cloned());
+        v.push(self.link.key.clone());
         v.extend(self.deliver.ca.iter().cloned());
         v
     }
@@ -234,11 +218,8 @@ impl DrainConfig {
     /// Checks what serde can't.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let d = self;
-        if d.transport == Transport::Pull && d.queue.is_none() {
-            return bad("drain.transport = \"pull\" needs drain.queue".into());
-        }
-        if d.transport == Transport::Push && d.push_listen.is_none() {
-            return bad("drain.transport = \"push\" needs drain.push_listen".into());
+        if d.concurrency == 0 {
+            return bad("drain.concurrency must be at least 1".into());
         }
         if d.deliver.lmtp.is_some() == d.deliver.smtp.is_some() {
             return bad("drain.deliver needs exactly one of `lmtp` or `smtp`".into());
@@ -307,30 +288,6 @@ pub struct TelemetryConfig {
     pub otlp_sample_ratio: Option<f64>,
 }
 
-/// Where the queue hands mail over, see the README's "Handoff modes".
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Mode {
-    /// Accept, seal, spool; deliver later.
-    #[default]
-    Queue,
-    /// Relay during DATA and answer with downstream's reply; store nothing.
-    Proxy,
-    /// `proxy` while downstream answers, `queue` when it doesn't.
-    ProxyThenQueue,
-}
-
-/// How queued mail moves between queue and drain.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Transport {
-    /// The drain connects to the queue and leases messages.
-    #[default]
-    Pull,
-    /// The queue connects to the drain and posts messages.
-    Push,
-}
-
 /// `[relay]`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -348,12 +305,6 @@ pub struct RelayConfig {
     pub proxy_protocol: Option<ProxyProtocol>,
     /// STARTTLS certificate.
     pub tls: Option<SmtpTls>,
-    /// See [`Mode`].
-    #[serde(default)]
-    pub mode: Mode,
-    /// See [`Transport`].
-    #[serde(default)]
-    pub transport: Transport,
     /// Where state lives: `spool/` (sealed messages), `state.redb` (directory, index, sessions)
     /// and `hash.key`. Must be on a filesystem where fsync means durable.
     pub data_dir: PathBuf,
@@ -376,10 +327,8 @@ pub struct RelayConfig {
     pub classes: Vec<ClassConfig>,
     /// The alias APIs and web UI. Off if unset.
     pub api: Option<ApiConfig>,
-    /// The listener drains pull from (transport `pull`).
-    pub drain_api: Option<DrainApiConfig>,
-    /// The drain's push listener (transport `push`, modes `proxy` and `proxy-then-queue`).
-    pub push: Option<PushTarget>,
+    /// The link the drain connects to.
+    pub link: RelayLink,
 }
 
 fn default_smtp_listen() -> SocketAddr {
@@ -431,7 +380,7 @@ pub struct Limits {
     pub high_water: f64,
     /// Accepting resumes below this fraction.
     pub low_water: f64,
-    /// Per-recipient and per-sender-domain fractions of the queue.
+    /// Per-recipient and per-sender-domain fractions of the spool.
     pub share: Share,
     /// A message older than this raises the `hopmail_relay_spool_oldest_seconds` alert. Never dropped.
     pub max_age: Span,
@@ -470,9 +419,9 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Share {
-    /// Largest fraction of the queue one recipient may hold.
+    /// Largest fraction of the spool one recipient may hold.
     pub per_recipient: f64,
-    /// Largest fraction of the queue one sending domain may hold.
+    /// Largest fraction of the spool one sending domain may hold.
     pub per_sender_domain: f64,
 }
 
@@ -515,7 +464,7 @@ pub struct SealConfig {
     /// message is sealed to all of them; any one opens it.
     #[serde(default)]
     pub recipients: Vec<String>,
-    /// Store plaintext. Only for operators who trust the queue host's disk.
+    /// Store plaintext. Only for operators who trust the relay host's disk.
     #[serde(default)]
     pub none: bool,
 }
@@ -644,49 +593,29 @@ fn default_session_ttl() -> Span {
     Span(std::time::Duration::from_hours(12))
 }
 
-/// `[relay.drain_api]`: the mutual-TLS listener drains pull from.
+/// `[relay.link]`: where the drain connects (QUIC, UDP). See `hopmail_core::link`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct DrainApiConfig {
-    /// Listen address. Keep it on a private network.
+pub struct RelayLink {
+    /// UDP listen address. Only the drain holding `drain_key` gets past the handshake.
     pub listen: SocketAddr,
-    /// Server certificate chain (PEM). The listener restarts when it changes.
-    pub cert: PathBuf,
-    /// Server key (PEM).
+    /// The relay's link key (PKCS#8 PEM). `hopmail-relay link-key --out FILE` creates one.
     pub key: PathBuf,
-    /// CA that signs drain client certificates (PEM).
-    pub client_ca: PathBuf,
-    /// A lease not acked within this long expires and the message is offered again.
-    #[serde(default = "default_lease_ttl")]
-    pub lease_ttl: Span,
-}
-
-fn default_lease_ttl() -> Span {
-    Span(std::time::Duration::from_secs(300))
-}
-
-/// `[relay.push]`: how the queue reaches a drain's push listener.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PushTarget {
-    /// The drain's push URL, e.g. `https://drain.internal:8443`.
-    pub url: String,
-    /// CA that signs the drain's server certificate.
-    pub ca: PathBuf,
-    /// Queue client certificate and key (PEM), presented to the drain.
-    pub cert: PathBuf,
-    /// Queue client key.
-    pub key: PathBuf,
-    /// In `proxy-then-queue`, how long to wait for downstream before queueing instead.
-    #[serde(default = "default_push_timeout")]
+    /// The drain's link public key, `ed25519:…`, as `hopmail-drain link-key` prints it.
+    pub drain_key: crate::link::PublicKey,
+    /// Start path MTU discovery here instead of 1200 bytes, on a path known to carry larger
+    /// datagrams (e.g. 1380 inside a `WireGuard` tunnel). Unset is right almost everywhere.
+    pub initial_mtu: Option<u16>,
+    /// How long the drain gets to answer for one message before it's offered again.
+    #[serde(default = "default_link_timeout")]
     pub timeout: Span,
-    /// How often queued mail is retried in transport `push`.
+    /// After the drain couldn't deliver a message, wait this long before offering it again.
     #[serde(default = "default_retry")]
     pub retry_interval: Span,
 }
 
-fn default_push_timeout() -> Span {
-    Span(std::time::Duration::from_secs(30))
+fn default_link_timeout() -> Span {
+    Span(std::time::Duration::from_secs(600))
 }
 fn default_retry() -> Span {
     Span(std::time::Duration::from_secs(60))
@@ -696,44 +625,39 @@ fn default_retry() -> Span {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainConfig {
-    /// See [`Transport`]; must match the queue's.
-    #[serde(default)]
-    pub transport: Transport,
-    /// Pull: the queue's drain API URL, e.g. `https://queue.internal:8443`.
-    pub queue: Option<String>,
-    /// Pull: CA that signs the queue's server certificate.
-    pub queue_ca: Option<PathBuf>,
-    /// Client certificate (pull) or server certificate (push), PEM.
-    pub cert: PathBuf,
-    /// Key for `cert`.
-    pub key: PathBuf,
-    /// Push: listen address for the queue's posts.
-    pub push_listen: Option<SocketAddr>,
-    /// Push: CA that signs the queue's client certificate.
-    pub push_client_ca: Option<PathBuf>,
+    /// The link to the relay.
+    pub link: DrainLink,
     /// File(s) holding the age identities that open messages (`AGE-SECRET-KEY-PQ-1…`).
     pub identities: Vec<PathBuf>,
     /// How many recipient stanzas a message must carry, normally 2 (drain + recovery). A message
-    /// sealed to more is refused and alerted on: the queue may be sealing to an extra key.
+    /// sealed to more is refused and alerted on: the relay may be sealing to an extra key.
     pub expect_stanzas: usize,
     /// Downstream delivery.
     pub deliver: Deliver,
-    /// Pull: wait this long between empty polls.
-    #[serde(default = "default_poll")]
-    pub poll_interval: Span,
-    /// Pull: messages leased at once.
-    #[serde(default = "default_batch")]
-    pub batch: u32,
+    /// Messages handled at once.
+    #[serde(default = "default_concurrency")]
+    pub concurrency: u32,
     /// Header added to messages for `disabled` aliases, so the mail server files them as junk.
     #[serde(default = "default_junk_header")]
     pub junk_header: String,
 }
 
-fn default_poll() -> Span {
-    Span(std::time::Duration::from_secs(5))
+fn default_concurrency() -> u32 {
+    4
 }
-fn default_batch() -> u32 {
-    8
+
+/// `[drain.link]`: how the drain reaches the relay.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrainLink {
+    /// The relay's link address, `host:port` (UDP).
+    pub relay: String,
+    /// The drain's link key (PKCS#8 PEM). `hopmail-drain link-key --out FILE` creates one.
+    pub key: PathBuf,
+    /// The relay's link public key, `ed25519:…`, as `hopmail-relay link-key` prints it.
+    pub relay_key: crate::link::PublicKey,
+    /// See `relay.link.initial_mtu`.
+    pub initial_mtu: Option<u16>,
 }
 fn default_junk_header() -> String {
     "X-Spam-Flag: YES".into()

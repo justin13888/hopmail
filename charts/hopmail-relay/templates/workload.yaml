@@ -33,7 +33,7 @@ spec:
             {{- range $name, $port := .Values.ports }}
             - name: {{ $name }}
               containerPort: {{ $port }}
-              protocol: TCP
+              protocol: {{ if eq $name "link" }}UDP{{ else }}TCP{{ end }}
             {{- end }}
           {{- if .Values.probes.enabled }}
           startupProbe:

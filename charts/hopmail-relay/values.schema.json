@@ -38,6 +38,10 @@
         "externalTrafficPolicy": { "enum": ["Local", "Cluster"] }
       }
     },
+    "linkService": {
+      "type": "object",
+      "properties": { "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] } }
+    },
     "volumes": { "type": "array" },
     "volumeMounts": { "type": "array" },
     "networkPolicy": {
@@ -48,7 +52,8 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
-        "spoolAgeSeconds": { "type": "integer", "minimum": 60 }
+        "spoolAgeSeconds": { "type": "integer", "minimum": 60 },
+        "noDrainFor": { "type": "string" }
       }
     }
   }

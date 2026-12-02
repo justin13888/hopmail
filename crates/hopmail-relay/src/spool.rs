@@ -1,6 +1,6 @@
 //! The spool: one sealed file per message, plus its row in the state index.
 //!
-//! A message becomes durable in this order, and the queue answers 250 only after the last step:
+//! A message becomes durable in this order, and the relay answers 250 only after the last step:
 //!
 //! 1. ciphertext streams into `spool/tmp/<id>`;
 //! 2. the file is fsynced, renamed to `spool/<id>.hop`, and the directory fsynced;
@@ -112,6 +112,7 @@ pub struct Spool {
     store: Store,
     limits: Arc<Limits>,
     stats: Arc<Mutex<Stats>>,
+    added: Arc<tokio::sync::Notify>,
 }
 
 /// A message being written.
@@ -144,18 +145,6 @@ impl Draft {
     /// True if nothing was written.
     pub fn is_empty(&self) -> bool {
         self.written == 0
-    }
-
-    /// Path of the temporary file, for the proxy path to stream from.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Flushes and fsyncs the temporary file, for the proxy path to read it back.
-    pub async fn sync(&mut self) -> Result<(), SpoolError> {
-        self.file.flush().await?;
-        self.file.sync_all().await?;
-        Ok(())
     }
 
     /// Deletes the temporary file.
@@ -206,6 +195,7 @@ impl Spool {
             store,
             limits,
             stats: Arc::new(Mutex::new(stats)),
+            added: Arc::new(tokio::sync::Notify::new()),
         };
         this.update_refusing();
         Ok(this)
@@ -237,7 +227,7 @@ impl Spool {
         })
     }
 
-    /// Makes a draft durable and indexes it. On success the queue may answer 250.
+    /// Makes a draft durable and indexes it. On success the relay may answer 250.
     pub async fn commit(
         &self,
         mut draft: Draft,
@@ -269,7 +259,14 @@ impl Spool {
             .expect("stats lock is never poisoned")
             .add(&q);
         self.update_refusing();
+        self.added.notify_one();
         Ok(id)
+    }
+
+    /// Returns once a message has been committed since the last call returned (at once if one
+    /// was committed in between).
+    pub async fn added(&self) {
+        self.added.notified().await;
     }
 
     /// Deletes a delivered message: file, then index row.

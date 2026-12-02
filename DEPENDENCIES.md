@@ -21,10 +21,10 @@ Web packages install through pnpm, which refuses releases younger than a week
 |---|---|---|---|
 | age | Sealing every message | The age format with post-quantum hybrid recipients; streaming, so a message is never whole in memory. By str4d, who co-designed age | trusted |
 | age-core | The age stanza type, for key pinning | Comes with age; the drain reads stanzas to refuse unexpected recipients | trusted |
+| aws-lc-rs | Generating link keys (Ed25519) | The crypto library rustls already runs on; nothing new in the build | exempt |
 | base64 | Tokens and ids, JWT segments, sealed alias notes | The ecosystem's standard | exempt |
 | bytes | Zero-copy buffers through SMTP and HTTP | tokio's buffer type; what kynos and reqwest take | exempt |
 | clap | The command line | Derive API, help text from doc comments, env fallbacks | exempt |
-| futures | Stream combinators for spool and push bodies | The ecosystem's standard | trusted |
 | hex | Hash and id rendering | Small, no dependencies | audited |
 | hmac | Keyed hashes of addresses for logs and indexes | RustCrypto | exempt |
 | kynos | Every HTTP server and its OpenAPI 3.1 document; conformance tests | The owner's framework: one place for routes, schemas and the spec, which CI diffs | trusted |
@@ -34,11 +34,11 @@ Web packages install through pnpm, which refuses releases younger than a week
 | opentelemetry-otlp | OTLP export | The reference exporter | exempt |
 | opentelemetry_sdk | Span processing and sampling | The reference SDK | exempt |
 | prometheus-client | `/metrics` | The Prometheus project's own Rust client: typed families, OpenMetrics text | exempt |
+| quinn | The relay–drain link (QUIC) | The mature Rust QUIC stack, on rustls; streams per message, path MTU discovery, keep-alives | trusted |
 | rand | Tokens, session ids, PKCE verifiers, alias names | The ecosystem's standard, OS randomness | exempt |
-| rcgen | Test PKI for the end-to-end tests (dev) | rustls's; no OpenSSL at test time | audited |
 | rustix | Turning off core dumps and making the process undumpable (Linux) | Safe wrappers for `prctl` and `setrlimit`, so `unsafe_code` stays forbidden; already in the graph | trusted |
-| redb | The queue's state: aliases, users, tokens, spool index | Pure Rust, ACID, single file, no C; one writer, which the queue is | exempt |
-| reqwest | The drain's pull client, push client, OIDC | rustls-only, mutual TLS, streaming bodies | trusted |
+| redb | The relay's state: aliases, users, tokens, spool index | Pure Rust, ACID, single file, no C; one writer, which the relay is | exempt |
+| reqwest | OIDC discovery and token exchange | rustls-only; follows the platform verifier | trusted |
 | rustls | Every TLS connection | Memory-safe, aws-lc-rs provider with X25519MLKEM768 key exchange | trusted |
 | rustls-platform-verifier | Verifying public servers (OIDC, SMTP STARTTLS) against the system's roots | rustls's own; follows the OS trust store and its revocations | exempt |
 | secrecy | Keys and passwords in memory: zeroed on drop, no `Debug` | The type age itself returns secrets in; already in the graph | exempt |
@@ -52,7 +52,6 @@ Web packages install through pnpm, which refuses releases younger than a week
 | time | RFC 5322 dates in `Received:` | Formats and parses without a time zone database | exempt |
 | tokio | The runtime | The standard; everything else here is built on it | trusted |
 | tokio-rustls | STARTTLS on the SMTP session | rustls's | trusted |
-| tokio-util | Streaming a spool file as an HTTP body | tokio's | trusted |
 | toml | The config file | The standard; `deny_unknown_fields` catches typos | exempt |
 | tracing | Structured logs and spans | The standard; spans carry session and message ids | trusted |
 | tracing-opentelemetry | Spans to OTLP, behind the `otlp` feature | The bridge the tracing project lists | exempt |
@@ -73,6 +72,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | openidconnect | Sign-in | Large graph for one flow; the code flow with PKCE is ~500 lines, with ID token checks per OIDC Core §3.1.3.7 (SECURITY.md) |
 | figment | Config | Unmaintained |
 | rustls-pemfile | PEM | Unmaintained (RUSTSEC-2025-0134); rustls-pki-types parses PEM |
+| s2n-quic, quiche | The link | s2n-quic brings its own TLS stack or OpenSSL; quiche is C-shaped (BoringSSL, callbacks). quinn runs on the rustls already here |
 | mimalloc, jemallocator | Allocator | Not needed on glibc at this scale (Containerfile) |
 
 ## Web UI

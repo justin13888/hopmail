@@ -1,17 +1,16 @@
-//! The public role of hopmail: SMTP in, policy, sealing, the spool, and the APIs.
+//! The relay: SMTP in, policy, sealing, the spool, the link to the drain, and the APIs.
 //!
-//! This crate is an implementation detail of the `hopmail` binary and has no stable API.
+//! This crate is an implementation detail of the `hopmail-relay` binary and has no stable API.
 
 pub mod aliases;
 pub mod api;
 pub mod auth;
 pub mod control;
-pub mod drain_api;
 pub mod limits;
+pub mod link;
 pub mod metrics;
 pub mod model;
 pub mod proxy_protocol;
-pub mod push;
 pub mod run;
 pub mod smtp;
 pub mod spool;

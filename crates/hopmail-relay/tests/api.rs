@@ -33,7 +33,7 @@ listen = "127.0.0.1:1"
 data_dir = "{data}"
 default_target = "me@mail.internal"
 seal = {{ recipients = ["{rcpt}"] }}
-drain_api = {{ listen = "127.0.0.1:1", cert = "x", key = "x", client_ca = "x" }}
+link = {{ listen = "127.0.0.1:0", key = "unused", drain_key = "ed25519:s8M0iVVph97jCFtITCw3iC8NefAFb+J256Wun2D3NWU=" }}
 [relay.api]
 listen = "127.0.0.1:1"
 public_url = "https://hop.example.org"

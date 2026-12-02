@@ -21,7 +21,7 @@ services:
     network_mode: host
     user: "0:0"
     volumes:
-      - ./dev/relay.toml:/etc/hopmail/relay.toml:ro,z
+      - ./.dev/relay.toml:/etc/hopmail/relay.toml:ro,z
       - ./.dev:/state:z
     depends_on: [dex]
 
@@ -31,7 +31,7 @@ services:
     network_mode: host
     user: "0:0"
     volumes:
-      - ./dev/drain.toml:/etc/hopmail/drain.toml:ro,z
+      - ./.dev/drain.toml:/etc/hopmail/drain.toml:ro,z
       - ./.dev:/state:z
     depends_on: [relay, mailpit]
 

@@ -36,8 +36,8 @@ LABEL org.opencontainers.image.title="hopmail-drain" \
       org.opencontainers.image.description="The private side of hopmail: opens sealed mail from the relay and delivers it to your mail server"
 COPY --from=build /hopmail-drain /usr/local/bin/hopmail-drain
 ENV HOPMAIL_CONFIG=/etc/hopmail/drain.toml
-# Push listener, metrics.
-EXPOSE 8443 9091
+# Metrics. The drain dials out; it listens for nothing else.
+EXPOSE 9091
 ENTRYPOINT ["/usr/local/bin/hopmail-drain"]
 CMD ["run"]
 
@@ -47,7 +47,7 @@ LABEL org.opencontainers.image.title="hopmail-relay" \
       org.opencontainers.image.description="The public side of hopmail: an inbound MX that seals every message to a key the public host doesn't hold"
 COPY --from=build /hopmail-relay /usr/local/bin/hopmail-relay
 ENV HOPMAIL_CONFIG=/etc/hopmail/relay.toml
-# SMTP, public API, drain API, metrics.
-EXPOSE 2525 8080 8443 9090
+# SMTP, public API, metrics, and the link (UDP).
+EXPOSE 2525 8080 9090 4433/udp
 ENTRYPOINT ["/usr/local/bin/hopmail-relay"]
 CMD ["run"]

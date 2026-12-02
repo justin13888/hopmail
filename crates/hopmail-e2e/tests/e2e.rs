@@ -1,6 +1,5 @@
-//! The whole path in one process: SMTP into the queue, sealed, handed to a drain over mutual TLS,
-//! opened, and delivered to an LMTP sink. One test per handoff: pull, push, proxy, and
-//! proxy-then-queue.
+//! The whole path in one process: SMTP into the relay, sealed, offered to a drain over the QUIC
+//! link, opened, and delivered to an LMTP sink.
 
 #![allow(clippy::unwrap_used, reason = "test code")]
 
@@ -9,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hopmail_core::config::{DrainConfig, DrainFile, RelayConfig, RelayFile};
+use hopmail_core::link::{LinkKey, PublicKey};
 use hopmail_core::secret::ExposeSecret as _;
 use hopmail_relay::aliases::NewAlias;
 use hopmail_relay::model::{AliasState, User};
@@ -25,25 +25,16 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// A CA, a server certificate for 127.0.0.1, and a client certificate, as files in `dir`.
-fn pki(dir: &Path) {
-    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
-    let ca_key = KeyPair::generate().unwrap();
-    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca.distinguished_name
-        .push(DnType::CommonName, "hopmail test CA");
-    let ca_cert = ca.self_signed(&ca_key).unwrap();
-    let issuer = rcgen::Issuer::new(ca, ca_key);
-    std::fs::write(dir.join("ca.crt"), ca_cert.pem()).unwrap();
-    for (name, san) in [("server", "127.0.0.1"), ("client", "peer")] {
-        let key = KeyPair::generate().unwrap();
-        let params = CertificateParams::new(vec![san.to_owned()]).unwrap();
-        let cert = params.signed_by(&key, &issuer).unwrap();
-        std::fs::write(dir.join(format!("{name}.crt")), cert.pem()).unwrap();
-        std::fs::write(dir.join(format!("{name}.key")), key.serialize_pem()).unwrap();
-    }
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn link_key(path: &Path) -> PublicKey {
+    LinkKey::create(path).unwrap().0.public()
 }
 
 /// Accepts LMTP sessions, answers the final DATA with `reply`, and sends what it accepted
@@ -164,12 +155,14 @@ async fn wait_until(what: &str, f: impl Fn() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
-/// Keys, certificates, an LMTP sink and free ports, shared by both roles' configs.
+/// Keys, an LMTP sink and free ports, shared by both sides' configs.
 struct World {
     dir: tempfile::TempDir,
     recipient: String,
     smtp: u16,
     link: u16,
+    relay_key: PublicKey,
+    drain_key: PublicKey,
     sink: std::net::SocketAddr,
     sink_reply: Arc<Mutex<&'static str>>,
     delivered: mpsc::UnboundedReceiver<(String, String)>,
@@ -179,7 +172,6 @@ struct World {
 impl World {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        pki(dir.path());
         let kp = hopmail_core::seal::generate();
         std::fs::write(
             dir.path().join("drain.key"),
@@ -192,11 +184,15 @@ impl World {
         let sink_reply = Arc::new(Mutex::new("250 2.0.0 delivered"));
         tokio::spawn(lmtp_sink(sink, Arc::clone(&sink_reply), tx));
         let (stop, _) = watch::channel(false);
+        let relay_key = link_key(&dir.path().join("relay-link.key"));
+        let drain_key = link_key(&dir.path().join("drain-link.key"));
         Self {
             dir,
             recipient: kp.recipient,
             smtp: free_port(),
-            link: free_port(),
+            link: free_udp_port(),
+            relay_key,
+            drain_key,
             sink: sink_addr,
             sink_reply,
             delivered,
@@ -208,8 +204,8 @@ impl World {
         self.dir.path().join(f)
     }
 
-    /// The queue's config; `extra` goes into `[relay]`.
-    fn queue(&self, extra: &str) -> RelayConfig {
+    /// The relay's config; `extra` goes into `[relay.link]`.
+    fn relay(&self, extra: &str) -> RelayConfig {
         let toml = format!(
             r#"
 [relay]
@@ -219,49 +215,48 @@ listen = "127.0.0.1:{smtp}"
 data_dir = "{data}"
 default_target = "me@mail.internal"
 seal = {{ recipients = ["{rcpt}"] }}
+
+[relay.link]
+listen = "127.0.0.1:{link}"
+key = "{key}"
+drain_key = "{drain}"
 {extra}
 "#,
             smtp = self.smtp,
             data = self.p("data").display(),
             rcpt = self.recipient,
+            link = self.link,
+            key = self.p("relay-link.key").display(),
+            drain = self.drain_key,
         );
         RelayFile::parse(&toml).unwrap().relay
     }
 
-    /// `[relay.push]`, posting to the drain's push listener.
-    fn push_target(&self) -> String {
-        format!(
-            r#"push = {{ url = "https://127.0.0.1:{link}", ca = "{ca}", cert = "{cert}", key = "{key}", timeout = "5s", retry_interval = "200ms" }}"#,
-            link = self.link,
-            ca = self.p("ca.crt").display(),
-            cert = self.p("client.crt").display(),
-            key = self.p("client.key").display(),
-        )
-    }
-
-    /// The drain's config, presenting certificate `cert` (`client` to pull, `server` to be
-    /// pushed to); `extra` goes into `[drain]`.
-    fn drain(&self, cert: &str, extra: &str) -> DrainConfig {
+    /// The drain's config, connecting with the link key in `key`.
+    fn drain(&self, key: &str) -> DrainConfig {
         let toml = format!(
             r#"
 [drain]
-cert = "{cert}"
-key = "{key}"
 identities = ["{id}"]
 expect_stanzas = 1
 deliver = {{ lmtp = "{sink}", timeout = "5s" }}
-{extra}
+
+[drain.link]
+relay = "127.0.0.1:{link}"
+key = "{key}"
+relay_key = "{relay}"
 "#,
-            cert = self.p(&format!("{cert}.crt")).display(),
-            key = self.p(&format!("{cert}.key")).display(),
             id = self.p("drain.key").display(),
             sink = self.sink,
+            link = self.link,
+            key = self.p(key).display(),
+            relay = self.relay_key,
         );
         DrainFile::parse(&toml).unwrap().drain
     }
 
-    /// Starts the queue with an `enabled` alias `shop@example.org`.
-    async fn start_queue(&self, q: RelayConfig) -> Spool {
+    /// Starts the relay with an `enabled` alias `shop@example.org`.
+    async fn start_relay(&self, q: RelayConfig) -> Spool {
         let mut reg = prometheus_client::registry::Registry::default();
         let parts = hopmail_relay::run::open(&q, &mut reg).unwrap();
         let user = User {
@@ -295,11 +290,10 @@ deliver = {{ lmtp = "{sink}", timeout = "5s" }}
 
     fn start_drain(&self, d: DrainConfig) {
         let mut reg = prometheus_client::registry::Registry::default();
-        let (proc, metrics) = hopmail_drain::run::prepare(&d, &mut reg).unwrap();
+        let prepared = hopmail_drain::run::prepare(&d, &mut reg).unwrap();
         tokio::spawn(hopmail_drain::run::run(
             d,
-            proc,
-            metrics,
+            prepared,
             reg,
             None,
             self.stop.subscribe(),
@@ -315,16 +309,9 @@ deliver = {{ lmtp = "{sink}", timeout = "5s" }}
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pull() {
+async fn handoff_over_the_link() {
     let mut w = World::new().await;
-    let drain_api = format!(
-        r#"drain_api = {{ listen = "127.0.0.1:{link}", cert = "{cert}", key = "{key}", client_ca = "{ca}", lease_ttl = "1m" }}"#,
-        link = w.link,
-        cert = w.p("server.crt").display(),
-        key = w.p("server.key").display(),
-        ca = w.p("ca.crt").display(),
-    );
-    let spool = w.start_queue(w.queue(&drain_api)).await;
+    let spool = w.start_relay(w.relay("")).await;
 
     let reply = send(
         w.smtp,
@@ -333,14 +320,9 @@ async fn pull() {
     )
     .await;
     assert!(reply.starts_with("250"), "{reply}");
-    assert_eq!(spool.usage().messages, 1, "queued before the drain runs");
+    assert_eq!(spool.usage().messages, 1, "spooled before the drain runs");
 
-    let pull = format!(
-        "transport = \"pull\"\nqueue = \"https://127.0.0.1:{}\"\nqueue_ca = \"{}\"\npoll_interval = \"100ms\"",
-        w.link,
-        w.p("ca.crt").display()
-    );
-    w.start_drain(w.drain("client", &pull));
+    w.start_drain(w.drain("drain-link.key"));
     let (to, msg) = w.delivered().await;
     assert_eq!(to, "me@mail.internal");
     assert!(msg.starts_with("Received: from client.test"), "{msg}");
@@ -354,60 +336,46 @@ async fn pull() {
         "{msg}"
     );
     wait_until("the spool is empty", || spool.usage().messages == 0).await;
-    assert!(w.delivered.try_recv().is_err(), "delivered once");
-    w.stop.send(true).unwrap();
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn proxy_relays_downstream_replies() {
-    let mut w = World::new().await;
-    let spool = w
-        .start_queue(w.queue(&format!("mode = \"proxy\"\n{}", w.push_target())))
-        .await;
-    let push = format!(
-        "transport = \"push\"\npush_listen = \"127.0.0.1:{}\"\npush_client_ca = \"{}\"",
-        w.link,
-        w.p("ca.crt").display()
-    );
-    w.start_drain(w.drain("server", &push));
-    wait_for_port(w.link).await;
-
-    let reply = send(w.smtp, "shop@example.org", "Subject: live\r\n\r\nbody").await;
+    // With the link up, a new message goes straight through.
+    let reply = send(w.smtp, "shop@example.org", "Subject: next\r\n\r\nbody").await;
     assert!(reply.starts_with("250"), "{reply}");
     let (_, msg) = w.delivered().await;
-    assert!(msg.contains("Subject: live"), "{msg}");
-
-    // Downstream's refusal reaches the sender, and nothing stays behind.
-    *w.sink_reply.lock().unwrap() = "552 5.2.2 mailbox full";
-    let reply = send(w.smtp, "shop@example.org", "Subject: refused\r\n\r\nbody").await;
-    assert!(reply.starts_with("552"), "{reply}");
-    assert_eq!(spool.usage().messages, 0);
+    assert!(msg.contains("Subject: next"), "{msg}");
+    wait_until("the spool is empty", || spool.usage().messages == 0).await;
+    assert!(w.delivered.try_recv().is_err(), "each delivered once");
     w.stop.send(true).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn proxy_then_queue_falls_back_and_pushes_later() {
+async fn deferred_by_downstream_then_delivered() {
     let mut w = World::new().await;
-    let q = w.queue(&format!(
-        "mode = \"proxy-then-queue\"\ntransport = \"push\"\n{}",
-        w.push_target()
-    ));
-    let spool = w.start_queue(q).await;
-
-    // No drain yet: the message is queued instead of refused.
+    *w.sink_reply.lock().unwrap() = "451 4.3.0 try later";
+    let spool = w.start_relay(w.relay("retry_interval = \"300ms\"")).await;
+    w.start_drain(w.drain("drain-link.key"));
     let reply = send(w.smtp, "shop@example.org", "Subject: later\r\n\r\nbody").await;
     assert!(reply.starts_with("250"), "{reply}");
-    assert_eq!(spool.usage().messages, 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(spool.usage().messages, 1, "kept while downstream defers");
 
-    // Once the drain is up, the push loop delivers it and the queue deletes it.
-    let push = format!(
-        "transport = \"push\"\npush_listen = \"127.0.0.1:{}\"\npush_client_ca = \"{}\"",
-        w.link,
-        w.p("ca.crt").display()
-    );
-    w.start_drain(w.drain("server", &push));
+    *w.sink_reply.lock().unwrap() = "250 2.0.0 delivered";
     let (_, msg) = w.delivered().await;
     assert!(msg.contains("Subject: later"), "{msg}");
     wait_until("the spool is empty", || spool.usage().messages == 0).await;
+    w.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_with_another_key_gets_nothing() {
+    let mut w = World::new().await;
+    let spool = w.start_relay(w.relay("")).await;
+    let reply = send(w.smtp, "shop@example.org", "Subject: mine\r\n\r\nbody").await;
+    assert!(reply.starts_with("250"), "{reply}");
+
+    link_key(&w.p("impostor.key"));
+    w.start_drain(w.drain("impostor.key"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(w.delivered.try_recv().is_err(), "nothing delivered");
+    assert_eq!(spool.usage().messages, 1, "still spooled");
     w.stop.send(true).unwrap();
 }

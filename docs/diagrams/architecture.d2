@@ -38,5 +38,5 @@ senders -> public.queue: "SMTP :25, STARTTLS" {style: {stroke: "#475569"}}
 forwarders -> public.queue: "SMTP :25" {style: {stroke: "#475569"}}
 generator -> public.queue: "HTTPS alias API" {style: {stroke: "#7c3aed"; stroke-dash: 3}}
 browser -> public.queue: "OIDC session" {style: {stroke: "#7c3aed"; stroke-dash: 3}}
-public.queue -> private.drain: "sealed messages over mutual TLS\n(the drain connects out and pulls)" {style: {stroke: "#059669"; stroke-width: 2}}
+private.drain -> public.queue: "QUIC link, pinned keys both ways\n(the drain dials; sealed messages come back)" {style: {stroke: "#059669"; stroke-width: 2}}
 private.mail -> clients {style: {stroke: "#475569"}}

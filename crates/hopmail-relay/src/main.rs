@@ -44,11 +44,14 @@ enum Cmd {
     /// Config commands.
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// Print an OpenAPI 3.1 document.
-    Openapi {
-        /// Which API.
-        #[arg(value_enum, default_value_t = Api::Public)]
-        api: Api,
+    /// Print the OpenAPI 3.1 document of the public API.
+    Openapi,
+    /// Create the link key (Ed25519) at `--out` unless it exists, and print its public key for
+    /// the drain's `link.relay_key`.
+    LinkKey {
+        /// The key file. Created with mode 0600 if missing; an existing key is kept.
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// Manage users on the running relay.
     #[command(subcommand)]
@@ -67,14 +70,6 @@ enum Cmd {
 enum ConfigCmd {
     /// Parse and validate the config file, and load the keys and certificates it names.
     Check,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Api {
-    /// MaskedEmail, the addy.io shim and the web UI's endpoints.
-    Public,
-    /// The relay's lease API, used by pull drains.
-    Drain,
 }
 
 #[derive(Subcommand)]
@@ -198,12 +193,13 @@ fn load(path: &Path) -> Result<RelayFile, String> {
 
 fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
     match cli.cmd {
-        Cmd::Openapi { api } => {
-            let doc = match api {
-                Api::Public => hopmail_relay::api::openapi()?,
-                Api::Drain => hopmail_relay::drain_api::openapi()?,
-            };
-            out(&doc);
+        Cmd::Openapi => {
+            out(&hopmail_relay::api::openapi()?);
+            Ok(())
+        }
+        Cmd::LinkKey { out: path } => {
+            let (key, _) = hopmail_core::link::LinkKey::create(&path).map_err(|e| e.to_string())?;
+            out(&key.public().to_string());
             Ok(())
         }
         Cmd::Config(ConfigCmd::Check) => check(&load(&cli.config)?),
@@ -299,6 +295,7 @@ fn check(cfg: &RelayFile) -> Result<(), String> {
         hopmail_core::tls::ReloadingCert::new(&t.cert, &t.key)
             .map_err(|e| format!("relay.tls: {e}"))?;
     }
+    hopmail_relay::link::prepare(&q.link)?;
     out("relay: ok");
     Ok(())
 }

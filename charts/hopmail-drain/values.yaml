@@ -16,6 +16,7 @@ config: ""
 args: []
 
 # Ports the config listens on, by name. Each becomes a container port, exposed by `service`.
+# The drain dials the relay; it needs no inbound port for mail.
 ports:
   metrics: 9091
 
@@ -36,7 +37,7 @@ service:
   type: ClusterIP
   annotations: {}
 
-# Secrets and config files: keys, certificates, the OIDC client secret. For example:
+# Secrets and config files: the sealing identity, the link key, downstream's CA. For example:
 #   volumes:
 #     - name: keys
 #       secret: {secretName: hopmail-keys}

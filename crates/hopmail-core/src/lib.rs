@@ -1,5 +1,5 @@
 //! Shared pieces of hopmail: configuration, sealing, secrets in memory, process hardening, ids,
-//! keyed hashes, TLS loading and telemetry.
+//! keyed hashes, TLS loading, the relay–drain link and telemetry.
 //!
 //! This crate is an implementation detail of `hopmail-relay` and `hopmail-drain` and has no stable
 //! API.
@@ -10,6 +10,7 @@ pub mod harden;
 pub mod hash;
 pub mod http;
 pub mod id;
+pub mod link;
 pub mod ops;
 pub mod seal;
 pub mod secret;

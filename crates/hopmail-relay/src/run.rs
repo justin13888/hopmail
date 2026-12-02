@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hopmail_core::config::{Mode, RelayConfig, Transport};
+use hopmail_core::config::RelayConfig;
 use hopmail_core::hash::HashKey;
 use hopmail_core::seal::Recipients;
 use hopmail_core::telemetry::kind;
@@ -17,7 +17,7 @@ use crate::aliases::Aliases;
 use crate::limits::{Limiter, check_networks};
 use crate::metrics::RelayMetrics;
 use crate::model::now_ms;
-use crate::smtp::{Context, Forward};
+use crate::smtp::Context;
 use crate::spool::Spool;
 use crate::store::Store;
 
@@ -37,14 +37,14 @@ pub fn load_hash_key(data_dir: &Path) -> Result<HashKey, String> {
     }
 }
 
-/// What the queue's parts need from outside: how to check mail authentication. The real thing is
+/// What the relay's parts need from outside: how to check mail authentication. The real thing is
 /// [`crate::auth::Dns`]; tests pass [`crate::auth::Offline`].
 pub struct Deps {
     /// SPF/DKIM/DMARC/ARC.
     pub verify: Arc<dyn crate::auth::Verify>,
 }
 
-/// The pieces of a running queue, for the API and tests.
+/// The pieces of a running relay, for the API and tests.
 #[derive(Clone, Debug)]
 pub struct Parts {
     /// Config.
@@ -90,7 +90,7 @@ pub fn open(cfg: &RelayConfig, registry: &mut Registry) -> Result<Parts, String>
     })
 }
 
-/// Runs the queue until SIGTERM/SIGINT (or `shutdown` turns true).
+/// Runs the relay until SIGTERM/SIGINT (or `shutdown` turns true).
 pub async fn run(
     parts: Parts,
     deps: Deps,
@@ -109,23 +109,7 @@ pub async fn run(
         warn!("relay.tls is unset: STARTTLS isn't offered and mail arrives in the clear");
         None
     };
-    let push_client = match &cfg.push {
-        Some(p) => Some(crate::push::PushClient::new(
-            hopmail_core::tls::mtls_http_client(&p.ca, &p.cert, &p.key, p.timeout.get() * 2)
-                .map_err(|e| format!("relay.push: {e}"))?,
-            &p.url,
-        )),
-        None => None,
-    };
-    let forward: Option<Arc<dyn Forward>> = match (cfg.mode, &push_client, &cfg.push) {
-        (Mode::Proxy | Mode::ProxyThenQueue, Some(c), Some(p)) => {
-            Some(Arc::new(crate::push::Proxy {
-                client: c.clone(),
-                timeout: p.timeout.get(),
-            }))
-        }
-        _ => None,
-    };
+    let link = crate::link::prepare(&cfg.link)?;
     let ctx = Arc::new(Context {
         cfg: Arc::clone(&cfg),
         spool: parts.spool.clone(),
@@ -136,14 +120,13 @@ pub async fn run(
         hash,
         seal: parts.seal.clone(),
         tls,
-        forward,
     });
 
     let mut tasks = tokio::task::JoinSet::new();
     let smtp = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .map_err(|e| format!("SMTP listener {}: {e}", cfg.listen))?;
-    info!(addr = %cfg.listen, hostname = %cfg.hostname, mode = ?cfg.mode, "SMTP listening");
+    info!(addr = %cfg.listen, hostname = %cfg.hostname, "SMTP listening");
     {
         let (ctx, stop) = (Arc::clone(&ctx), shutdown.clone());
         tasks.spawn(async move {
@@ -151,43 +134,14 @@ pub async fn run(
             Ok(())
         });
     }
-    if let Some(d) = &cfg.drain_api {
-        let tls = hopmail_core::http::TlsFiles {
-            cert: d.cert.clone(),
-            key: d.key.clone(),
-            client_ca: Some(d.client_ca.clone()),
-        };
-        let (spool, metrics, ttl, stop, listen) = (
-            parts.spool.clone(),
-            parts.metrics.clone(),
-            d.lease_ttl.get(),
-            shutdown.clone(),
-            d.listen,
-        );
-        tasks.spawn(async move {
-            hopmail_core::http::serve(
-                "drain-api",
-                hopmail_core::http::Listen::Addr(listen),
-                Some(tls),
-                || crate::drain_api::service(spool.clone(), metrics.clone(), ttl),
-                stop,
-            )
-            .await
-        });
-    }
-    if cfg.transport == Transport::Push
-        && let (Some(c), Some(p)) = (push_client, &cfg.push)
     {
-        let (spool, metrics, every, stop) = (
+        let (spool, metrics, stop, lc) = (
             parts.spool.clone(),
             parts.metrics.clone(),
-            p.retry_interval.get(),
             shutdown.clone(),
+            cfg.link.clone(),
         );
-        tasks.spawn(async move {
-            crate::push::run(spool, c, every, metrics, stop).await;
-            Ok(())
-        });
+        tasks.spawn(async move { crate::link::serve(link, lc, spool, metrics, stop).await });
     }
     if let Some(api) = &cfg.api {
         let (parts, stop, api) = (parts.clone(), shutdown.clone(), api.clone());
@@ -218,8 +172,8 @@ pub async fn run(
     }
     if let Some(addr) = ops {
         // Ready means able to serve. Not "below high water": that's answered in-session with
-        // 452, and an unready pod leaves its Service, which would also cut off the drain API,
-        // the one thing that empties a full queue.
+        // 452, and an unready pod leaves its Service, which would also cut off the link, the one
+        // thing that empties a full spool.
         let healthy = Arc::clone(&healthy);
         let ready: hopmail_core::ops::ReadyCheck = Arc::new(move || {
             if healthy.load(Ordering::Relaxed) {

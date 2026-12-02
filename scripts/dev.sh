@@ -1,25 +1,19 @@
 #!/usr/bin/env bash
-# Prepares .dev/ for compose.dev.yaml, once: a test PKI, the drain's key, the OIDC secret.
-# Delete .dev/ to start over.
+# Prepares .dev/ for compose.dev.yaml, once: the sealing key, both link keys, the OIDC secret,
+# and the two configs, from dev/*.toml with the link keys filled in. Delete .dev/ to start over.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 state=.dev
 [[ -f $state/drain.pub ]] && exit 0
-mkdir -p "$state/pki" "$state/relay"
-
-pki=$state/pki
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
-  -subj "/CN=hopmail dev CA" -keyout "$pki/ca.key" -out "$pki/ca.crt" 2>/dev/null
-for name in relay drain; do
-  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -subj "/CN=$name" -keyout "$pki/$name.key" -out "$pki/$name.csr" 2>/dev/null
-  openssl x509 -req -in "$pki/$name.csr" -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -days 365 \
-    -extfile <(printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth') \
-    -out "$pki/$name.crt" 2>/dev/null
-  rm "$pki/$name.csr"
-done
+mkdir -p "$state/relay"
 
 printf 'dev-secret\n' >"$state/oidc-secret"
+relay_key=$(cargo run -q -p hopmail-relay -- link-key --out "$state/relay-link.key")
+drain_key=$(cargo run -q -p hopmail-drain -- link-key --out "$state/drain-link.key")
+for side in relay drain; do
+  sed -e "s|@RELAY_LINK_KEY@|$relay_key|" -e "s|@DRAIN_LINK_KEY@|$drain_key|" \
+    "dev/$side.toml" >"$state/$side.toml"
+done
 cargo run -q -p hopmail-drain -- keygen --out "$state/drain.key" >"$state/drain.pub"
 echo "dev: wrote $state/ (delete it to regenerate)"

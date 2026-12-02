@@ -8,24 +8,20 @@ config: |
   data_dir = "/var/lib/hopmail"
   default_target = "me@mail.example.org"
   seal = { recipients = ["/etc/hopmail/keys/drain.pub"] }
-  [relay.drain_api]
-  listen = "0.0.0.0:8443"
-  cert = "/etc/hopmail/tls/tls.crt"
-  key = "/etc/hopmail/tls/tls.key"
-  client_ca = "/etc/hopmail/tls/ca.crt"
-ports: {smtp: 2525, drain-api: 8443, metrics: 9090}
+  [relay.link]
+  listen = "0.0.0.0:4433"
+  key = "/etc/hopmail/keys/link.key"
+  drain_key = "ed25519:o3+X1vBKQzYz8m8T9JY0n2bq8fQ0tWkqv4W2e5JqZVk="
+ports: {smtp: 2525, link: 4433, metrics: 9090}
 volumes:
   - name: keys
     secret: {secretName: hopmail-keys}
-  - name: tls
-    secret: {secretName: hopmail-drain-api-tls}
 volumeMounts:
   - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
-  - {name: tls, mountPath: /etc/hopmail/tls, readOnly: true}
 networkPolicy:
   enabled: true
   ingress:
-    drain-api:
+    link:
       - ipBlock: {cidr: 192.0.2.0/24}
 serviceMonitor: {enabled: true}
 prometheusRule: {enabled: true}

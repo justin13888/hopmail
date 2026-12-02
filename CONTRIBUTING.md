@@ -7,7 +7,7 @@
 ```sh
 mise install
 mise run setup      # toolchain, git hooks, the web UI's packages
-mise run dev        # queue, drain, Dex and Mailpit on loopback
+mise run dev        # relay, drain, Dex and Mailpit on loopback
 ```
 
 ## Checks
