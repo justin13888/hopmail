@@ -70,7 +70,7 @@ There is no catch-all and no subaddressing. An address exists only if it's in th
   - `paused` (hopmail only): refused with `450`, so senders keep the mail and retry.
 - **Limits:** optional expiry (`550` after), maximum messages (`550` once reached) and rate (`450` over it).
 - **Owner and target:** every alias belongs to a user. Mail goes to the alias's target, else its owner's, else `default_target`. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
-- **Note:** `forDomain`, `description` and `url` say what the alias is for. They're sealed to the drain's key when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For`.
+- **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. They're sealed to the drain's key when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
 
 Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-relay user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the spool and all users in the web UI.
 

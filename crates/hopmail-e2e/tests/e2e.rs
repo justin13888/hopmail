@@ -12,7 +12,7 @@ use hopmail_core::link::{LinkKey, PublicKey};
 use hopmail_core::secret::ExposeSecret as _;
 use hopmail_drain::custody::Custody;
 use hopmail_drain::metrics::DrainMetrics;
-use hopmail_relay::aliases::NewAlias;
+use hopmail_relay::aliases::{NewAlias, Note};
 use hopmail_relay::model::{AliasState, User};
 use hopmail_relay::spool::Spool;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -286,6 +286,11 @@ relay_key = "{relay}"
         let alias = NewAlias {
             email: Some("shop@example.org".into()),
             state: Some(AliasState::Enabled),
+            note: Note {
+                for_domain: Some("shop.example".into()),
+                tag: Some("shopping".into()),
+                ..Note::default()
+            },
             ..NewAlias::default()
         };
         parts.aliases.create("local:me", alias).await.unwrap();
@@ -349,6 +354,11 @@ async fn handoff_over_the_link() {
         "{msg}"
     );
     assert!(msg.contains("X-Hopmail-Id: "), "{msg}");
+    assert!(
+        msg.contains("X-Hopmail-Alias-For: shop.example\r\n"),
+        "{msg}"
+    );
+    assert!(msg.contains("X-Hopmail-Tag: shopping\r\n"), "{msg}");
     assert!(
         msg.contains("Subject: hi\r\n\r\n.leading dot\r\nbody"),
         "{msg}"

@@ -4,8 +4,9 @@
 //!
 //! Departures from Fastmail's, all forced by sealing or by hopmail's extra features:
 //!
-//! - `forDomain`, `description` and `url` are write-only. They're sealed to the drain's keys as
-//!   they're written, so `get` returns them empty. Setting any of them replaces all three.
+//! - `forDomain`, `description`, `url` and hopmail's `tag` are write-only. They're sealed to the
+//!   drain's keys as they're written, so `get` returns them empty. Setting any of them replaces
+//!   all four.
 //! - State `paused` (refused with 450) exists besides the four standard ones.
 //! - Extra properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email`
 //!   on create (a chosen address instead of a generated one). `target` is admin-only.
@@ -214,7 +215,7 @@ fn note_of(args: &Map<String, Value>) -> Result<Option<Note>, String> {
             Some(_) => Err(format!("`{k}` must be a string")),
         }
     };
-    if !["forDomain", "description", "url"]
+    if !["forDomain", "description", "url", "tag"]
         .iter()
         .any(|k| args.contains_key(*k))
     {
@@ -224,6 +225,7 @@ fn note_of(args: &Map<String, Value>) -> Result<Option<Note>, String> {
         for_domain: field("forDomain")?,
         description: field("description")?,
         url: field("url")?,
+        tag: field("tag")?,
     }))
 }
 
@@ -264,7 +266,7 @@ fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, Str
                 }
                 req.state = Some(s);
             }
-            "forDomain" | "description" | "url" | "emailPrefix" => {}
+            "forDomain" | "description" | "url" | "tag" | "emailPrefix" => {}
             "email" if who.scope == Scope::Manage => req.email = opt_string(v, k)?,
             "domain" => req.domain = opt_string(v, k)?,
             "class" if who.scope == Scope::Manage => req.class = opt_string(v, k)?,
@@ -297,7 +299,7 @@ fn patch_of(args: &Map<String, Value>, who: &Principal) -> Result<AliasPatch, St
     for (k, v) in args {
         match k.as_str() {
             "state" => p.state = Some(state_of(v)?),
-            "forDomain" | "description" | "url" => {}
+            "forDomain" | "description" | "url" | "tag" => {}
             "expiresAt" => p.expires_at = Some(date_of(v, k)?),
             "maxMessages" => {
                 p.max_messages = Some(

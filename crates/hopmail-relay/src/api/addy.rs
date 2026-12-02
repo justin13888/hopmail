@@ -89,6 +89,7 @@ pub(super) async fn create(
         for_domain: description.as_deref().and_then(site_of),
         description,
         url: None,
+        tag: None,
     };
     let new = NewAlias {
         domain: req.domain,

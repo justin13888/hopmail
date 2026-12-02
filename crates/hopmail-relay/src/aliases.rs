@@ -35,11 +35,33 @@ pub struct Note {
     pub description: Option<String>,
     /// The sign-up page.
     pub url: Option<String>,
+    /// A label the drain adds as `X-Hopmail-Tag`, for filing rules (Sieve) downstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
 }
 
 impl Note {
     fn is_empty(&self) -> bool {
-        self.for_domain.is_none() && self.description.is_none() && self.url.is_none()
+        self.for_domain.is_none()
+            && self.description.is_none()
+            && self.url.is_none()
+            && self.tag.is_none()
+    }
+
+    /// A tag is 1 to 64 of `A-Z a-z 0-9 . _ -`: safe in a header and in a Sieve rule.
+    fn check(&self) -> Result<(), AliasError> {
+        if let Some(t) = &self.tag
+            && (t.is_empty()
+                || t.len() > 64
+                || !t
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+        {
+            return Err(AliasError::Invalid(format!(
+                "tag `{t}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -162,6 +184,7 @@ impl Aliases {
     }
 
     fn seal_note(&self, note: &Note) -> Result<Option<String>, AliasError> {
+        note.check()?;
         if note.is_empty() {
             return Ok(None);
         }
@@ -521,6 +544,28 @@ mod tests {
             listed.iter().filter(|x| x.sealed_email.is_some()).count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn tags_are_header_safe() {
+        let (_d, al) = setup();
+        let with = |t: &str| NewAlias {
+            note: Note {
+                tag: Some(t.into()),
+                ..Note::default()
+            },
+            ..NewAlias::default()
+        };
+        al.create("local:me", with("shop.ping_2-x")).await.unwrap();
+        for bad in ["", "two words", "a\r\nBcc: x", &"x".repeat(65)] {
+            assert!(
+                matches!(
+                    al.create("local:me", with(bad)).await,
+                    Err(AliasError::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[tokio::test]

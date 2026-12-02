@@ -81,13 +81,18 @@ impl Processor {
         }
     }
 
-    fn note_for_domain(&self, sealed_note: Option<&str>) -> Option<String> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(sealed_note?)
-            .ok()?;
-        let opened = self.opener.open(&bytes).ok()?;
-        let v: serde_json::Value = serde_json::from_slice(&opened.message).ok()?;
-        v.get("forDomain").and_then(|d| d.as_str()).map(one_line)
+    /// The note's `forDomain` and `tag`, if it opens.
+    fn note(&self, sealed_note: &str) -> (Option<String>, Option<String>) {
+        let Some(v) = base64::engine::general_purpose::STANDARD
+            .decode(sealed_note)
+            .ok()
+            .and_then(|b| self.opener.open(&b).ok())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.message).ok())
+        else {
+            return (None, None);
+        };
+        let get = |k: &str| v.get(k).and_then(|d| d.as_str()).map(one_line);
+        (get("forDomain"), get("tag"))
     }
 
     fn headers(&self, meta: &Meta, original: &str, note: Option<&str>, junk: bool) -> SecretVec {
@@ -122,8 +127,12 @@ impl Processor {
         }
         let _ = write!(h, "X-Hopmail-Id: {}\r\n", meta.id);
         let _ = write!(h, "X-Hopmail-Original-To: {}\r\n", one_line(original));
-        if let Some(d) = note.and_then(|n| self.note_for_domain(Some(n))) {
+        let (for_domain, tag) = note.map(|n| self.note(n)).unwrap_or_default();
+        if let Some(d) = for_domain {
             let _ = write!(h, "X-Hopmail-Alias-For: {d}\r\n");
+        }
+        if let Some(t) = tag {
+            let _ = write!(h, "X-Hopmail-Tag: {t}\r\n");
         }
         if let Some(hand) = &meta.handoff {
             let _ = write!(h, "X-Hopmail-Handoff: {}\r\n", one_line(hand));

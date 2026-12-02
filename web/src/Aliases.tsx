@@ -228,7 +228,7 @@ function CreateAlias(props: { me: Me; onCreate: (a: MaskedEmail) => void }) {
     e.preventDefault();
     const f = new FormData(e.currentTarget as HTMLFormElement);
     const fields: Record<string, unknown> = { state: "enabled" };
-    for (const k of ["domain", "class", "forDomain", "description"]) {
+    for (const k of ["domain", "class", "forDomain", "description", "tag"]) {
       const v = String(f.get(k) ?? "").trim();
       if (v && !(k === "class" && v === "direct")) fields[k] = v;
     }
@@ -277,8 +277,18 @@ function CreateAlias(props: { me: Me; onCreate: (a: MaskedEmail) => void }) {
           Note
           <input name="description" placeholder="optional" autocomplete="off" />
         </label>
+        <label>
+          Tag
+          <input
+            name="tag"
+            placeholder="for filing, e.g. shopping"
+            pattern="[A-Za-z0-9._\-]{1,64}"
+            autocomplete="off"
+          />
+        </label>
         <p class="muted small">
-          The site and note are sealed to your drain's key: this server can't read them back.
+          The site, note and tag are sealed to your drain's key: this server can't read them back.
+          The tag arrives as an <code>X-Hopmail-Tag</code> header.
         </p>
         <Show when={error()}>
           <p class="error">{error()}</p>
