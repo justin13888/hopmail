@@ -18,7 +18,7 @@ use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition}
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{Alias, Millis, PendingLogin, Queued, Session, Token, User};
+use crate::model::{AccountKey, Alias, Millis, PendingLogin, Queued, Session, Token, User};
 
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 /// Directory key (see [`Store::key_of`]) → alias.
@@ -26,6 +26,8 @@ const ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");
 /// Alias id → directory key.
 const ALIAS_IDS: TableDefinition<&str, &str> = TableDefinition::new("alias_ids");
 const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
+/// User id → [`AccountKey`].
+const ACCOUNT_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("account_keys");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const LOGINS: TableDefinition<&str, &[u8]> = TableDefinition::new("logins");
 const SPOOL: TableDefinition<u128, &[u8]> = TableDefinition::new("spool");
@@ -73,6 +75,17 @@ db_err!(
 
 type Result<T> = std::result::Result<T, StoreError>;
 
+/// What [`Store::put_account_key`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutKey {
+    /// Stored.
+    Stored,
+    /// No such user.
+    NoUser,
+    /// The user already has a key with a different public half.
+    Different,
+}
+
 /// The open state database.
 #[derive(Clone)]
 pub struct Store {
@@ -107,6 +120,7 @@ impl Store {
         tx.open_table(ALIASES)?;
         tx.open_table(ALIAS_IDS)?;
         tx.open_table(TOKENS)?;
+        tx.open_table(ACCOUNT_KEYS)?;
         tx.open_table(SESSIONS)?;
         tx.open_table(LOGINS)?;
         tx.open_table(SPOOL)?;
@@ -181,6 +195,7 @@ impl Store {
     pub fn delete_user(&self, id: &str) -> Result<bool> {
         let tx = self.db.begin_write()?;
         let existed = tx.open_table(USERS)?.remove(id)?.is_some();
+        tx.open_table(ACCOUNT_KEYS)?.remove(id)?;
         {
             let mut tokens = tx.open_table(TOKENS)?;
             let doomed: Vec<String> = tokens
@@ -216,6 +231,48 @@ impl Store {
         }
         tx.commit()?;
         Ok(existed)
+    }
+
+    /// A user's account key.
+    pub fn account_key(&self, user: &str) -> Result<Option<AccountKey>> {
+        let tx = self.db.begin_read()?;
+        tx.open_table(ACCOUNT_KEYS)?
+            .get(user)?
+            .map(|v| dec(v.value()))
+            .transpose()
+    }
+
+    /// Stores a user's account key, and its public half on the user. A key with a different
+    /// public half than the stored one is refused: what was sealed to the old one would be lost.
+    pub fn put_account_key(&self, user: &str, key: &AccountKey) -> Result<PutKey> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut users = tx.open_table(USERS)?;
+            let Some(mut u) = users
+                .get(user)?
+                .map(|v| dec::<User>(v.value()))
+                .transpose()?
+            else {
+                return Ok(PutKey::NoUser);
+            };
+            let mut keys = tx.open_table(ACCOUNT_KEYS)?;
+            let mut key = key.clone();
+            if let Some(old) = keys
+                .get(user)?
+                .map(|v| dec::<AccountKey>(v.value()))
+                .transpose()?
+            {
+                if old.public != key.public {
+                    return Ok(PutKey::Different);
+                }
+                key.created_at = old.created_at;
+            }
+            keys.insert(user, enc(&key)?.as_slice())?;
+            u.account_public = Some(key.public.clone());
+            users.insert(user, enc(&u)?.as_slice())?;
+        }
+        tx.commit()?;
+        Ok(PutKey::Stored)
     }
 
     // --- aliases -------------------------------------------------------------------------------

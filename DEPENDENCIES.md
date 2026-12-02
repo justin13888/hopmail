@@ -80,7 +80,10 @@ Web packages install through pnpm, which refuses releases younger than a week
 
 | Package | Used for | Why this one |
 |---|---|---|
-| solid-js | The UI | Fine-grained reactivity, ~7 KB; the whole UI ships as 37 KB of script |
+| solid-js | The UI | Fine-grained reactivity, ~7 KB |
+| age-encryption | Account keys: hybrid post-quantum identities, opening what the relay sealed to them | typage, age's own TypeScript implementation by its author; interoperates with the Rust `age` the relay seals with. Most of the UI's 62 KB (gzipped) |
+| @noble/hashes | Argon2id and HKDF for wrapping the account key | Audited, no dependencies; already under age-encryption |
+| @noble/ciphers | XChaCha20-Poly1305 for the wrappings | Audited, no dependencies; already under age-encryption |
 | openapi-fetch | API calls | Types from the committed OpenAPI document; 6 KB, no runtime validation weight |
 | @biomejs/biome | Lint and format (dev) | One fast binary instead of ESLint plus Prettier and their plugins |
 | openapi-typescript | Generating `api.gen.ts` (dev) | The companion to openapi-fetch |

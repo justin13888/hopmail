@@ -7,20 +7,21 @@ import {
   Show,
   Switch,
 } from "solid-js";
+import { Account } from "./Account";
 import { Admin } from "./Admin";
 import { Aliases } from "./Aliases";
 import { api, call, type Me, SignedOut } from "./api";
 import { Tokens } from "./Tokens";
 
-type Page = "aliases" | "tokens" | "admin";
+type Page = "aliases" | "tokens" | "account" | "admin";
 
 function currentPage(): Page {
   const h = location.hash.slice(1);
-  return h === "tokens" || h === "admin" ? h : "aliases";
+  return h === "tokens" || h === "admin" || h === "account" ? h : "aliases";
 }
 
 export function App() {
-  const [me] = createResource(async () => {
+  const [me, { refetch }] = createResource(async () => {
     try {
       return await call(api.GET("/api/ui/me"));
     } catch (e) {
@@ -46,7 +47,9 @@ export function App() {
       <Match when={me() === null}>
         <SignIn />
       </Match>
-      <Match when={me()}>{(m) => <Shell me={m()} page={page()} />}</Match>
+      <Match when={me()}>
+        {(m) => <Shell me={m()} page={page()} onChange={() => refetch()} />}
+      </Match>
     </Switch>
   );
 }
@@ -65,7 +68,7 @@ function SignIn() {
   );
 }
 
-function Shell(props: { me: Me; page: Page }) {
+function Shell(props: { me: Me; page: Page; onChange: () => void }) {
   const link = (p: Page, label: string) => (
     <a href={`#${p}`} classList={{ active: props.page === p }}>
       {label}
@@ -78,6 +81,7 @@ function Shell(props: { me: Me; page: Page }) {
         <nav>
           {link("aliases", "Aliases")}
           {link("tokens", "Tokens")}
+          {link("account", "Account")}
           <Show when={props.me.admin}>{link("admin", "Admin")}</Show>
         </nav>
         <form method="post" action="/auth/logout" class="who">
@@ -101,6 +105,9 @@ function Shell(props: { me: Me; page: Page }) {
             </Match>
             <Match when={props.page === "tokens"}>
               <Tokens me={props.me} />
+            </Match>
+            <Match when={props.page === "account"}>
+              <Account me={props.me} onChange={props.onChange} />
             </Match>
             <Match when={props.page === "admin" && props.me.admin}>
               <Admin />

@@ -1,4 +1,5 @@
-import { createMemo, createResource, createSignal, For, Show } from "solid-js";
+import { createMemo, createResource, createSignal, For, Match, Show, Switch } from "solid-js";
+import { Unlock } from "./Account";
 import {
   type AliasState,
   createAlias,
@@ -7,6 +8,7 @@ import {
   type Me,
   updateAlias,
 } from "./api";
+import { identity, openSealed } from "./keys";
 
 const STATES: AliasState[] = ["enabled", "pending", "paused", "disabled", "deleted"];
 
@@ -31,13 +33,29 @@ export function Aliases(props: { me: Me }) {
   const [query, setQuery] = createSignal("");
   const [error, setError] = createSignal("");
   const [copied, setCopied] = createSignal("");
+  // Addresses the relay holds only sealed to the account key, opened here once unlocked.
+  const [opened] = createResource(
+    () => ({ list: aliases(), id: identity() }),
+    async ({ list, id }) => {
+      const m = new Map<string, string>();
+      if (!id || !list) return m;
+      await Promise.all(
+        list.map(async (a) => {
+          const e = a.sealedEmail ? await openSealed(a.sealedEmail) : null;
+          if (e) m.set(a.id, e);
+        }),
+      );
+      return m;
+    },
+  );
+  const address = (a: MaskedEmail) => a.email ?? opened()?.get(a.id) ?? null;
 
   const shown = createMemo(() => {
     const q = query().trim().toLowerCase();
     return (aliases() ?? []).filter(
       (a) =>
         (filter() === "all" ? a.state !== "deleted" : a.state === filter()) &&
-        (!q || (a.email ?? "").includes(q)),
+        (!q || (address(a) ?? "").includes(q)),
     );
   });
 
@@ -54,7 +72,7 @@ export function Aliases(props: { me: Me }) {
   const setState = (a: MaskedEmail, state: AliasState) => {
     if (
       state === "deleted" &&
-      !confirm(`Delete ${a.email ?? "this alias"} for good? Mail to it will bounce.`)
+      !confirm(`Delete ${address(a) ?? "this alias"} for good? Mail to it will bounce.`)
     ) {
       return;
     }
@@ -75,6 +93,17 @@ export function Aliases(props: { me: Me }) {
         <h2>Aliases</h2>
         <CreateAlias me={props.me} onCreate={(a) => act(async () => a.email && copy(a.email))} />
       </div>
+      <Switch>
+        <Match when={!props.me.hasAccountKey}>
+          <p class="card notice small">
+            Addresses aren't kept unless they're sealed to your key:{" "}
+            <a href="#account">set up your account key</a> so you can see them later.
+          </p>
+        </Match>
+        <Match when={!identity()}>
+          <Unlock compact />
+        </Match>
+      </Switch>
       <Show when={error()}>
         <p class="error">{error()}</p>
       </Show>
@@ -118,10 +147,17 @@ export function Aliases(props: { me: Me }) {
                   <tr classList={{ dim: a.state === "deleted" }}>
                     <td>
                       <Show
-                        when={a.email}
+                        when={address(a)}
                         fallback={
-                          <span class="muted" title="Sealed to your account key">
-                            sealed address
+                          <span
+                            class="muted"
+                            title={
+                              a.sealedEmail
+                                ? "Sealed to your account key: unlock to see it"
+                                : "Made before your account key, so not kept"
+                            }
+                          >
+                            {a.sealedEmail ? "sealed address" : "address not kept"}
                           </span>
                         }
                       >

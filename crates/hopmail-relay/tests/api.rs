@@ -385,3 +385,62 @@ async fn tokens_from_the_ui() {
         .assert_status(StatusCode::OK);
     a.client.assert_conformance();
 }
+
+#[tokio::test]
+async fn the_account_key_is_set_once_and_then_only_rewrapped() {
+    let a = api(false).await;
+    let put = |body: Value| {
+        a.client
+            .put("/api/ui/account-key")
+            .cookie(SESSION_COOKIE, &a.cookie)
+            .json(&body)
+            .send()
+    };
+    a.client
+        .get("/api/ui/account-key")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .send()
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    let kp = hopmail_core::seal::generate();
+    let key = json!({"public": kp.recipient, "passphrase": "wrapped-1", "recovery": "wrapped-r"});
+    put(json!({"public": "age1notpq", "passphrase": "x", "recovery": "y"}))
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    put(key.clone()).await.assert_status(StatusCode::NO_CONTENT);
+    // A new passphrase rewraps the same key.
+    let mut rewrapped = key.clone();
+    rewrapped["passphrase"] = json!("wrapped-2");
+    put(rewrapped).await.assert_status(StatusCode::NO_CONTENT);
+    let other = hopmail_core::seal::generate();
+    put(json!({"public": other.recipient, "passphrase": "x", "recovery": "y"}))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    let r = a
+        .client
+        .get("/api/ui/account-key")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .send()
+        .await;
+    r.assert_status(StatusCode::OK);
+    let got: Value = r.json();
+    assert_eq!(got["public"], key["public"]);
+    assert_eq!(got["passphrase"], "wrapped-2");
+
+    // New aliases are now sealed to it.
+    a.client
+        .post("/api/v1/aliases")
+        .bearer(&a.create)
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(StatusCode::CREATED);
+    let got = a
+        .jmap(
+            &a.manage,
+            json!([["MaskedEmail/get", {"accountId": a.account, "ids": null}, "0"]]),
+        )
+        .await;
+    assert!(got[0][1]["list"][0]["sealedEmail"].is_string());
+    a.client.assert_conformance();
+}

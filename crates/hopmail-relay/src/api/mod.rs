@@ -161,6 +161,8 @@ macro_rules! router {
                 jmap_api,
                 addy::create,
                 ui::me,
+                ui::get_account_key,
+                ui::put_account_key,
                 ui::list_tokens,
                 ui::create_token,
                 ui::revoke_token,

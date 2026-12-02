@@ -21,6 +21,10 @@ pub enum UiError {
     #[error("not found")]
     #[problem(status = 404, title = "Not found")]
     NotFound,
+    /// The account key exists and can only be rewrapped, not replaced.
+    #[error("an account key with a different public key exists; it can be rewrapped, not replaced")]
+    #[problem(status = 409, title = "Conflict")]
+    KeyExists,
     /// Malformed.
     #[error("{0}")]
     #[problem(status = 422, title = "Invalid request")]
@@ -56,7 +60,26 @@ pub struct Me {
     pub bitwarden_addy: bool,
     /// `api.public_url`, for the Bitwarden server URL.
     pub public_url: String,
+    /// The user has an account key (see `/api/ui/account-key`).
+    pub has_account_key: bool,
 }
+
+/// The account key: an age hybrid keypair made in the browser. The relay keeps the public half
+/// and two wrappings of the private half it can't open.
+#[derive(Debug, Schema, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountKeyBody {
+    /// `age1pq1…`: addresses and history are sealed to it.
+    pub public: String,
+    /// The private key wrapped under the passphrase (the browser's format, opaque here).
+    pub passphrase: String,
+    /// The private key wrapped under the recovery key.
+    pub recovery: String,
+}
+
+/// The largest wrapping accepted: a hybrid identity is under 100 characters, so this leaves room
+/// for the format's growth without letting the row become storage.
+const MAX_WRAPPED: usize = 4096;
 
 /// An API token, without its secret.
 #[derive(Debug, Schema, Serialize)]
@@ -174,7 +197,80 @@ pub(super) async fn me(
             .collect(),
         bitwarden_addy: ctx.api.bitwarden_addy,
         public_url: ctx.api.public_url.clone(),
+        has_account_key: user.account_public.is_some(),
     }))
+}
+
+/// The signed-in user's account key, still wrapped: the browser unwraps it with the passphrase
+/// or the recovery key.
+#[kynos::get("/api/ui/account-key", operation_id = "getAccountKey")]
+pub(super) async fn get_account_key(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+) -> Result<Json<AccountKeyBody>, UiError> {
+    let user = who.into_inner().user;
+    let k = ctx
+        .parts
+        .aliases
+        .store()
+        .run(move |s| s.account_key(&user))
+        .await
+        .map_err(|e| storage(&e))?
+        .ok_or(UiError::NotFound)?;
+    Ok(Json(AccountKeyBody {
+        public: k.public,
+        passphrase: k.passphrase,
+        recovery: k.recovery,
+    }))
+}
+
+/// Sets the account key, or rewraps it (a new passphrase or recovery key). The public half can't
+/// change once set: what was sealed to it would become unreadable.
+#[kynos::put("/api/ui/account-key", operation_id = "putAccountKey")]
+pub(super) async fn put_account_key(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+    Json(req): Json<AccountKeyBody>,
+) -> Result<NoContent, UiError> {
+    let user = who.into_inner().user;
+    if !req.public.starts_with("age1pq1")
+        || hopmail_core::seal::Recipients::load(std::slice::from_ref(&req.public)).is_err()
+    {
+        return Err(UiError::Invalid(
+            "public must be an age1pq1… recipient".into(),
+        ));
+    }
+    for (name, v) in [("passphrase", &req.passphrase), ("recovery", &req.recovery)] {
+        if v.is_empty() || v.len() > MAX_WRAPPED {
+            return Err(UiError::Invalid(format!(
+                "{name} must be 1 to {MAX_WRAPPED} characters"
+            )));
+        }
+    }
+    let now = crate::model::now_ms();
+    let key = crate::model::AccountKey {
+        public: req.public,
+        passphrase: req.passphrase,
+        recovery: req.recovery,
+        created_at: now,
+        updated_at: now,
+    };
+    let u = user.clone();
+    let r = ctx
+        .parts
+        .aliases
+        .store()
+        .run(move |s| s.put_account_key(&u, &key))
+        .await
+        .map_err(|e| storage(&e))?;
+    match r {
+        crate::store::PutKey::Stored => {
+            tracing::info!("account key stored");
+            Ok(NoContent)
+        }
+        crate::store::PutKey::NoUser => Err(UiError::NotFound),
+        crate::store::PutKey::Different => Err(UiError::KeyExists),
+    }
 }
 
 /// The user's API tokens.

@@ -20,6 +20,17 @@ Messages are sealed with age to post-quantum hybrid recipients before any byte r
 - **The ID token's signature isn't verified.** [OIDC Core §3.1.3.7](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation) allows this when the token comes straight from the token endpoint over TLS the client verified, with client authentication, which is the only way hopmail receives one. hopmail still checks `iss`, `aud`, `exp` and `nonce`. Skipping JWKS removes key fetching, caching, rotation and algorithm handling, the parts where ID token bugs usually are. The issuer must be `https` (loopback excepted, for development); certificates are checked against the system roots, and redirects aren't followed.
 - **The server holds the session.** The browser gets an opaque 256-bit session id in an HttpOnly, Secure, `SameSite=Strict`, `__Host-` cookie; only its SHA-256 is stored. No provider tokens are kept after sign-in.
 
+### Account keys
+
+Each user's account key is an age hybrid identity (ML-KEM-768 + X25519) made in the browser with [typage](https://github.com/FiloSottile/typage). The relay stores its public half and two wrappings of the private half, and opens neither:
+
+- under the passphrase: Argon2id (64 MiB, 3 passes, a 16-byte salt; the parameters are stored with it so they can rise), then XChaCha20-Poly1305;
+- under the recovery key: 256 random bits shown once as Crockford base32, through HKDF-SHA256, then XChaCha20-Poly1305.
+
+Both bind the public key as associated data. The unwrapped key lives in the page's memory only; a reload locks it. The public half can't be replaced once set (`409`), since what was sealed to it would become unreadable; the wrappings can, to change the passphrase or the recovery key.
+
+A session thief can't read sealed addresses, but can replace both wrappings with ones it made, locking the owner out of what's already sealed. The relay serves the script that unwraps the key, so a compromised relay can also serve a script that sends the key away the next time it's unlocked. The account key protects against the disk being copied and the relay's operator browsing it, not against a relay that is compromised while the owner keeps using it.
+
 ### Cross-site requests without CSRF tokens
 
 Cookie-authenticated requests are refused unless `Sec-Fetch-Site` is `same-origin` or `none` and `Origin`, when present, is exactly `public_url`'s origin. Every browser that supports `SameSite=Strict` sends Fetch Metadata, so the header check is the primary defence and the cookie attribute the backstop. A request carrying neither header (an old browser, or not a browser) passes this check, and then has no cookie to send cross-site anyway. Bearer tokens aren't affected: browsers don't attach them on their own.

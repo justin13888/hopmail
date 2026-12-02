@@ -96,7 +96,9 @@ The OpenAPI 3.1 document is [`openapi/public.openapi.json`](openapi/public.opena
 
 ### Web UI
 
-Set `api.web_ui = true` and configure `api.oidc` to serve a small UI at `/` (37 KB of script, compiled into the binary): your aliases with search, state changes and creation; your API tokens and the Bitwarden settings; and for admins, the spool's fill and the users. Sign-in is OpenID Connect with PKCE, handled by the server: the browser holds only an HttpOnly, `SameSite=Strict` session cookie. Register `{public_url}/auth/callback` as the redirect URI.
+Set `api.web_ui = true` and configure `api.oidc` to serve a small UI at `/` (62 KB of script gzipped, compiled into the binary): your aliases with search, state changes and creation; your API tokens and the Bitwarden settings; your account key; and for admins, the spool's fill and the users.
+
+The relay keeps an alias's address only sealed to its owner's **account key**, a post-quantum age key the browser makes and unlocks with a passphrase, or with a recovery key shown once. The relay can't open it and can't reset it. Aliases made before the key exists keep no address: it's shown once, on creation. API clients get `sealedEmail` rather than `email` for existing aliases. Sign-in is OpenID Connect with PKCE, handled by the server: the browser holds only an HttpOnly, `SameSite=Strict` session cookie. Register `{public_url}/auth/callback` as the redirect URI.
 
 ### Forwarding services (e.g. DuckDuckGo Email Protection)
 

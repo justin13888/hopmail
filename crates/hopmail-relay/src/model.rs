@@ -52,6 +52,24 @@ pub struct User {
     pub created_at: Millis,
 }
 
+/// A user's account key: an age hybrid (post-quantum) keypair made in their browser. The relay
+/// keeps the public half, which addresses and history are sealed to, and the private half twice
+/// wrapped by the browser: under the passphrase (Argon2id) and under the recovery key. Both
+/// wrappings are opaque here; the relay can't open them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountKey {
+    /// `age1pq1…`.
+    pub public: String,
+    /// The private key wrapped under the passphrase.
+    pub passphrase: String,
+    /// The private key wrapped under the recovery key.
+    pub recovery: String,
+    /// When the key was made.
+    pub created_at: Millis,
+    /// When a wrapping last changed.
+    pub updated_at: Millis,
+}
+
 /// The JMAP MaskedEmail lifecycle, plus `paused`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

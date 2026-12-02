@@ -13,6 +13,9 @@
     "format": "biome check --write ."
   },
   "dependencies": {
+    "@noble/ciphers": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
+    "age-encryption": "^0.3.1",
     "openapi-fetch": "^0.17.0",
     "solid-js": "^1.9.0"
   },

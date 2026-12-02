@@ -301,11 +301,20 @@ form.create {
   width: min(720px, 100%);
 }
 
+form.create h3,
 form.create .small,
+form.create .muted,
 form.create .error,
+form.create .check,
 form.create .row {
   grid-column: 1 / -1;
   margin: 0;
+}
+
+label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 form.inline {
