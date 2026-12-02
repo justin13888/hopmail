@@ -401,10 +401,12 @@ pub(super) async fn callback(
         != Some(false);
     let target = claim_str(&claims, &o.cfg.target_claim)
         .filter(|_| verified || o.cfg.target_claim != "email");
+    // Sealed to the drain like every target; one that isn't an address is dropped.
+    let sealed_target = target.and_then(|t| ctx.parts.aliases.seal_target(&t).ok());
     let user = User {
         id: format!("oidc:{}", claims.sub),
         name,
-        target,
+        sealed_target,
         account_public: None,
         admin,
         created_at: now_ms(),

@@ -4586,12 +4586,9 @@
             "type": "boolean",
             "description": "Admin."
           },
-          "target": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Delivery target override."
+          "hasTarget": {
+            "type": "boolean",
+            "description": "The user has their own delivery target (sealed to the drain, so not shown)."
           },
           "createdAt": {
             "type": "string",
@@ -4603,6 +4600,7 @@
           "id",
           "name",
           "admin",
+          "hasTarget",
           "createdAt"
         ],
         "description": "A user, for admins."

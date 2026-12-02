@@ -75,7 +75,7 @@ export function Admin() {
                   </Show>
                 </td>
                 <td class="muted mono">{u.id}</td>
-                <td class="mono">{u.target ?? "default"}</td>
+                <td>{u.hasTarget ? "own (sealed)" : "default"}</td>
                 <td>{new Date(u.createdAt).toLocaleDateString()}</td>
               </tr>
             )}

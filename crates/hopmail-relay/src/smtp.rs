@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{Instrument as _, debug, info, warn};
 
-use crate::aliases::{Aliases, Resolution, resolve};
+use crate::aliases::{Aliases, Resolution, Target, resolve};
 use crate::auth::{Accumulator, Envelope, Spf, Verify};
 use crate::limits::{Limiter, Source, in_networks};
 use crate::metrics::{RelayMetrics, inc};
@@ -196,7 +196,7 @@ enum Phase {
 
 struct Rcpt {
     original: String,
-    target: String,
+    target: Target,
     alias_email: String,
     alias_id: String,
     owner: String,
@@ -1102,7 +1102,14 @@ impl Session {
                 .iter()
                 .map(|r| SealedRecipient {
                     original: r.original.clone(),
-                    target: r.target.clone(),
+                    target: match &r.target {
+                        Target::Plain(t) => t.clone(),
+                        Target::Sealed(_) => String::new(),
+                    },
+                    sealed_target: match &r.target {
+                        Target::Sealed(s) => Some(s.clone()),
+                        Target::Plain(_) => None,
+                    },
                     state: r.state.as_str().to_owned(),
                     note: r.note.clone(),
                 })

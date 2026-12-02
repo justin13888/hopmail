@@ -228,9 +228,24 @@ impl Aliases {
         if note.is_empty() {
             return Ok(None);
         }
-        // The note travels in a hopmail frame like a message, with an empty message part, so
-        // the drain can open it with the same code and keys.
         let json = serde_json::to_vec(note).map_err(|e| AliasError::Seal(e.to_string()))?;
+        self.seal_for_drain(&json).map(Some)
+    }
+
+    /// Seals a delivery target to the drain's keys, after checking it looks like an address.
+    pub fn seal_target(&self, target: &str) -> Result<String, AliasError> {
+        let t = target.trim();
+        match t.rsplit_once('@') {
+            Some((l, d)) if !l.is_empty() && !d.is_empty() && !t.contains(char::is_whitespace) => {
+                self.seal_for_drain(t.as_bytes())
+            }
+            _ => Err(AliasError::Invalid(target.to_owned())),
+        }
+    }
+
+    /// Seals `data` in a hopmail frame like a message (with empty metadata), so the drain opens
+    /// it with the same code and keys.
+    fn seal_for_drain(&self, data: &[u8]) -> Result<String, AliasError> {
         let meta = Meta {
             id: hopmail_core::id::MessageId::new(),
             received_at: String::new(),
@@ -243,11 +258,9 @@ impl Aliases {
             authentication_results: String::new(),
             handoff: None,
         };
-        let sealed = hopmail_core::seal::seal_all(&self.seal, &json, &meta)
+        let sealed = hopmail_core::seal::seal_all(&self.seal, data, &meta)
             .map_err(|e| AliasError::Seal(e.to_string()))?;
-        Ok(Some(
-            base64::engine::general_purpose::STANDARD.encode(sealed),
-        ))
+        Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
     }
 
     /// Creates an alias owned by `owner`.
@@ -261,6 +274,11 @@ impl Aliases {
                 .map_err(AliasError::Rate)?;
         }
         let sealed_note = self.seal_note(&req.note)?;
+        let sealed_target = req
+            .target
+            .as_deref()
+            .map(|t| self.seal_target(t))
+            .transpose()?;
         let explicit = req.email.is_some();
         let o = owner.to_owned();
         let account = self
@@ -317,7 +335,7 @@ impl Aliases {
                 max_messages: req.max_messages,
                 message_count: 0,
                 rate: req.rate.clone(),
-                target: req.target.clone(),
+                sealed_target: sealed_target.clone(),
                 sealed_note: sealed_note.clone(),
                 modseq: 0,
                 created_seq: 0,
@@ -383,6 +401,11 @@ impl Aliases {
             Some(n) => Some(self.seal_note(n)?),
             None => None,
         };
+        let sealed_target = match &patch.target {
+            Some(Some(t)) => Some(Some(self.seal_target(t)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
         let id = existing.id.clone();
         let changes = patch.changes();
         let by = patch.by.clone();
@@ -405,8 +428,8 @@ impl Aliases {
                     if let Some(v) = patch.rate {
                         a.rate = v;
                     }
-                    if let Some(v) = patch.target {
-                        a.target = v;
+                    if let Some(v) = sealed_target {
+                        a.sealed_target = v;
                     }
                     true
                 })
@@ -467,6 +490,15 @@ impl Aliases {
     }
 }
 
+/// Where an accepted recipient's mail goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// `default_target`, from the config.
+    Plain(String),
+    /// The alias's or owner's own, sealed to the drain.
+    Sealed(String),
+}
+
 /// What RCPT TO resolves to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolution {
@@ -475,7 +507,7 @@ pub enum Resolution {
         /// The alias (a synthetic one for `system` addresses).
         alias: Box<Alias>,
         /// Where the drain delivers it.
-        target: String,
+        target: Target,
     },
     /// 450: paused or over its rate.
     TryLater(&'static str),
@@ -516,12 +548,12 @@ pub fn resolve(
                     max_messages: None,
                     message_count: 0,
                     rate: None,
-                    target: None,
+                    sealed_target: None,
                     sealed_note: None,
                     modseq: 0,
                     created_seq: 0,
                 }),
-                target: t.to_owned(),
+                target: Target::Plain(t.to_owned()),
             },
             None => Resolution::TryLater("no default_target for postmaster"),
         });
@@ -540,16 +572,17 @@ pub fn resolve(
     if alias.max_messages.is_some_and(|m| alias.message_count >= m) {
         return Ok(Resolution::Refuse("max_messages"));
     }
-    let owner_target = if alias.target.is_none() {
-        store.user(&alias.owner)?.and_then(|u| u.target)
+    let owner_target = if alias.sealed_target.is_none() {
+        store.user(&alias.owner)?.and_then(|u| u.sealed_target)
     } else {
         None
     };
     let Some(target) = alias
-        .target
+        .sealed_target
         .clone()
         .or(owner_target)
-        .or_else(|| default_target.map(str::to_owned))
+        .map(Target::Sealed)
+        .or_else(|| default_target.map(|t| Target::Plain(t.to_owned())))
     else {
         return Ok(Resolution::Refuse("no_target"));
     };
@@ -595,7 +628,7 @@ mod tests {
         let user = |account_public| User {
             id: "local:me".into(),
             name: "me".into(),
-            target: None,
+            sealed_target: None,
             account_public,
             admin: false,
             created_at: 0,
@@ -672,7 +705,10 @@ mod tests {
             now_ms(),
         )
         .unwrap();
-        assert!(matches!(r, Resolution::Accept { ref target, .. } if target == "me@mail"));
+        // The target is stored and passed on sealed: the relay can't read it back.
+        assert!(
+            matches!(r, Resolution::Accept { target: Target::Sealed(ref t), .. } if !t.contains("me@mail"))
+        );
         al.record_delivery(&a.email).await.unwrap();
         assert_eq!(
             al.store().alias(&a.email).unwrap().unwrap().state,

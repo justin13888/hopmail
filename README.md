@@ -69,7 +69,7 @@ There is no catch-all and no subaddressing. An address exists only if it's in th
   - `deleted`: refused with `550`;
   - `paused` (hopmail only): refused with `450`, so senders keep the mail and retry.
 - **Limits:** optional expiry (`550` after), maximum messages (`550` once reached) and rate (`450` over it).
-- **Owner and target:** every alias belongs to a user. Mail goes to the alias's target, else its owner's, else `default_target`. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
+- **Owner and target:** every alias belongs to a user. Mail goes to the alias's target, else its owner's, else `default_target`. Targets are sealed to the drain's key when set, like notes: the relay passes them on but can't read them back, and the API shows only whether there is one. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
 - **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. They're sealed to the drain's key when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
 
 Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-relay user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the spool and all users in the web UI.
@@ -154,7 +154,7 @@ The relay host is semi-trusted: assume its provider can read its disk and memory
 
 | Who | Can | Can't |
 | --- | --- | --- |
-| Someone who copies the disk or backups | See how many aliases each user has, in which states; with the directory key too, test whether a guessed address is an alias. Sizes and counts of spooled messages, and when they arrived (to the minute in hopmail's records, exactly in the files' inode ctime, which no filesystem lets a process set: put `data_dir` on an encrypted filesystem) | Read any message, header or alias note; tell who a spooled message is for |
+| Someone who copies the disk or backups | See how many aliases each user has, in which states; with the directory key too, test whether a guessed address is an alias. Sizes and counts of spooled messages, and when they arrived (to the minute in hopmail's records, exactly in the files' inode ctime, which no filesystem lets a process set: put `data_dir` on an encrypted filesystem) | Read any message, header, alias note or target; tell who a spooled message is for |
 | Root on the running relay host | Read mail as it arrives; drop, delay or forge mail; add aliases | Read mail already spooled; seal to an extra key unnoticed; reach the private site through the drain |
 | A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused with `530`); see that mail flows | Read or alter mail sent with TLS |
 | A forwarding service | Read the mail it forwards | Inject mail to `direct` aliases as anyone but itself |

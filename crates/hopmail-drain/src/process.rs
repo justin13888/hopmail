@@ -81,6 +81,23 @@ impl Processor {
         }
     }
 
+    /// Where a recipient's mail goes: its sealed target, opened, or the plain one.
+    fn target_of(&self, r: &hopmail_core::seal::SealedRecipient) -> Result<String, String> {
+        let Some(sealed) = &r.sealed_target else {
+            return Ok(r.target.clone());
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(sealed)
+            .map_err(|e| format!("sealed target: {e}"))?;
+        let opened = self
+            .opener
+            .open(&bytes)
+            .map_err(|e| format!("sealed target: {e}"))?;
+        let t = std::str::from_utf8(&opened.message)
+            .map_err(|_| "sealed target isn't text".to_owned())?;
+        Ok(one_line(t))
+    }
+
     /// The note's `forDomain` and `tag`, if it opens.
     fn note(&self, sealed_note: &str) -> (Option<String>, Option<String>) {
         let Some(v) = base64::engine::general_purpose::STANDARD
@@ -181,14 +198,22 @@ impl Processor {
         let mut worst: Option<Handled> = None;
         let mut last_ok = None;
         for r in &meta.recipients {
-            let who = format!("{}\0{}", r.original, r.target);
+            let target = match self.target_of(r) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.metrics.error(kind::OPEN);
+                    error!(kind = kind::OPEN, error = %e, "a recipient's target can't be opened; the message stays in custody");
+                    return Handled::Unopenable(e);
+                }
+            };
+            let who = format!("{}\0{}", r.original, target);
             if already.contains(&Custody::recipient_key(id, &who)) {
                 continue;
             }
             let headers = self.headers(meta, &r.original, r.note.as_deref(), r.state == "disabled");
             let outcome = self
                 .downstream
-                .deliver(&meta.mail_from, &r.target, &headers, &opened.message)
+                .deliver(&meta.mail_from, &target, &headers, &opened.message)
                 .await;
             match &outcome {
                 Outcome::Delivered(reply) => {

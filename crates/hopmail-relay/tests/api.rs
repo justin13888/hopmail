@@ -55,7 +55,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
     let user = User {
         id: "local:me".into(),
         name: "Me".into(),
-        target: None,
+        sealed_target: None,
         account_public: None,
         admin,
         created_at: 0,

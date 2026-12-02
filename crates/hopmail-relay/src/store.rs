@@ -938,7 +938,7 @@ mod tests {
             max_messages: None,
             message_count: 0,
             rate: None,
-            target: None,
+            sealed_target: None,
             sealed_note: None,
             modseq: 0,
             created_seq: 0,

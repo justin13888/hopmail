@@ -277,7 +277,7 @@ relay_key = "{relay}"
         let user = User {
             id: "local:me".into(),
             name: "me".into(),
-            target: None,
+            sealed_target: None,
             account_public: None,
             admin: true,
             created_at: 0,
@@ -286,6 +286,8 @@ relay_key = "{relay}"
         let alias = NewAlias {
             email: Some("shop@example.org".into()),
             state: Some(AliasState::Enabled),
+            // Its own target, so it travels sealed to the drain (not `default_target`).
+            target: Some("shop-box@mail.internal".into()),
             note: Note {
                 for_domain: Some("shop.example".into()),
                 tag: Some("shopping".into()),
@@ -347,7 +349,7 @@ async fn handoff_over_the_link() {
 
     let (custody, metrics) = w.start_drain(w.drain("drain-link.key"));
     let (to, msg) = w.delivered().await;
-    assert_eq!(to, "me@mail.internal");
+    assert_eq!(to, "shop-box@mail.internal");
     assert!(msg.starts_with("Received: from client.test"), "{msg}");
     assert!(
         msg.contains("X-Hopmail-Original-To: shop@example.org\r\n"),

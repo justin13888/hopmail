@@ -9,7 +9,8 @@
 //!   all four.
 //! - State `paused` (refused with 450) exists besides the four standard ones.
 //! - Extra properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email`
-//!   on create (a chosen address instead of a generated one). `target` is admin-only.
+//!   on create (a chosen address instead of a generated one). `target` is admin-only and
+//!   write-only (it's sealed to the drain); `get` says only `hasTarget`.
 //! - `/set` `destroy` moves an alias to `deleted`; it's never removed, so the address is never
 //!   handed out again.
 //! - Result references (`#ids`) aren't supported.
@@ -181,7 +182,8 @@ fn masked(a: &Alias, admin: bool) -> Value {
         "rate": a.rate,
     });
     if admin {
-        v["target"] = json!(a.target);
+        // Sealed to the drain, so only whether there is one.
+        v["hasTarget"] = json!(a.sealed_target.is_some());
     }
     v
 }

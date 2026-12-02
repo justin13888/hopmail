@@ -468,8 +468,8 @@ export interface components {
             name: string;
             /** @description Admin. */
             admin: boolean;
-            /** @description Delivery target override. */
-            target?: string | null;
+            /** @description The user has their own delivery target (sealed to the drain, so not shown). */
+            hasTarget: boolean;
             /** @description RFC 3339. */
             createdAt: string;
         };

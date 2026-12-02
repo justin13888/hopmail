@@ -69,8 +69,12 @@ impl std::fmt::Debug for Meta {
 pub struct SealedRecipient {
     /// The address the sender used.
     pub original: String,
-    /// The downstream mailbox to deliver to.
+    /// The downstream mailbox to deliver to, when it's `default_target` (empty otherwise).
     pub target: String,
+    /// The alias's or owner's target, sealed to the drain's keys (base64 of a hopmail frame whose
+    /// message is the address). Takes precedence over `target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_target: Option<String>,
     /// The alias's state at acceptance; `disabled` means deliver as junk.
     pub state: String,
     /// The alias's site note, if any.
@@ -540,6 +544,7 @@ mod tests {
             recipients: vec![SealedRecipient {
                 original: "quiet-otter@example.org".into(),
                 target: "me@mail.internal".into(),
+                sealed_target: None,
                 state: "enabled".into(),
                 note: None,
             }],

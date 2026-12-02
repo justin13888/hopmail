@@ -276,7 +276,7 @@ mod tests {
         let user = |account_public| User {
             id: "local:me".into(),
             name: "me".into(),
-            target: None,
+            sealed_target: None,
             account_public,
             admin: false,
             created_at: 0,

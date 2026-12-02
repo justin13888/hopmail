@@ -156,10 +156,18 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
             target,
             admin,
         } => {
+            let sealed = match target
+                .as_deref()
+                .map(|t| aliases.seal_target(t))
+                .transpose()
+            {
+                Ok(s) => s,
+                Err(e) => return err(&e),
+            };
             let user = User {
                 id: format!("local:{name}"),
                 name,
-                target: target.clone(),
+                sealed_target: sealed.clone(),
                 account_public: None,
                 admin,
                 created_at: now_ms(),
@@ -167,7 +175,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
             match store
                 .run(move |s| {
                     let mut u = s.user(&user.id)?.unwrap_or(user.clone());
-                    u.target = target.or(u.target);
+                    u.sealed_target = sealed.or(u.sealed_target);
                     u.admin = admin;
                     s.put_user(&u)?;
                     Ok(u)

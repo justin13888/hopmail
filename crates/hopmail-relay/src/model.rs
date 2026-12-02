@@ -39,8 +39,10 @@ pub struct User {
     pub id: String,
     /// Shown in the UI: the OIDC `name` or `email`, or the CLI name.
     pub name: String,
-    /// Default downstream mailbox for this user's aliases.
-    pub target: Option<String>,
+    /// Default downstream mailbox for this user's aliases, sealed to the drain's keys (base64):
+    /// the relay can't read it back.
+    #[serde(default)]
+    pub sealed_target: Option<String>,
     /// The public half of the user's account key (`age1pq1…`), which alias addresses and
     /// history are sealed to. Set once the user creates the key in the web UI.
     #[serde(default)]
@@ -152,8 +154,9 @@ pub struct Alias {
     pub message_count: u64,
     /// Per-alias rate, e.g. `10/h`; over it, 450.
     pub rate: Option<String>,
-    /// Overrides the owner's target.
-    pub target: Option<String>,
+    /// Overrides the owner's target; sealed to the drain's keys, like the note.
+    #[serde(default)]
+    pub sealed_target: Option<String>,
     /// `forDomain`, `description` and `url`, sealed to the drain's keys (base64 of the sealed
     /// JSON). The queue can't read it back.
     pub sealed_note: Option<String>,

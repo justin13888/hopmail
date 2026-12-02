@@ -180,8 +180,8 @@ pub struct UserInfo {
     pub name: String,
     /// Admin.
     pub admin: bool,
-    /// Delivery target override.
-    pub target: Option<String>,
+    /// The user has their own delivery target (sealed to the drain, so not shown).
+    pub has_target: bool,
     /// RFC 3339.
     pub created_at: String,
 }
@@ -458,7 +458,7 @@ pub(super) async fn list_users(
                 id: u.id,
                 name: u.name,
                 admin: u.admin,
-                target: u.target,
+                has_target: u.sealed_target.is_some(),
                 created_at: rfc3339(u.created_at),
             })
             .collect(),
