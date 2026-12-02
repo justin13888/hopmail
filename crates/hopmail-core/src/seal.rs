@@ -10,6 +10,10 @@
 //! whole message), and the message streams in first. The drain reads the frame whole: it runs on
 //! the private site, and a message is bounded by `max_message_size`.
 //!
+//! Fields added to the metadata keep the magic: readers ignore what they don't know. Anything an
+//! older drain would misread gets a new magic, and drains keep reading the old ones
+//! ([`crate::schema`]).
+//!
 //! The seal is an [age](https://age-encryption.org) file to post-quantum hybrid recipients
 //! (ML-KEM-768 + X25519, stanza tag `mlkem768x25519`). With `[queue.seal] none = true` the frame
 //! is stored as-is.
@@ -530,6 +534,24 @@ mod tests {
             .unwrap();
         assert_eq!(out, b"quiet-otter@example.org");
         assert!(seal_to("age1notakey", b"x").is_err());
+    }
+
+    #[test]
+    fn frames_from_a_newer_relay_still_open() {
+        // A newer relay may add metadata fields; this reader ignores them.
+        let mut v = serde_json::to_value(meta()).unwrap();
+        v["added_later"] = serde_json::json!({"x": 1});
+        v["recipients"][0]["also_new"] = serde_json::json!(true);
+        let json = serde_json::to_vec(&v).unwrap();
+        let mut frame = SecretVec::with_capacity(64 + json.len());
+        frame.extend_from_slice(HEAD);
+        frame.extend_from_slice(b"body");
+        frame.extend_from_slice(&json);
+        frame.extend_from_slice(&u32::try_from(json.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(TAIL);
+        let opened = parse_frame(&frame).unwrap();
+        assert_eq!(&opened.message[..], b"body");
+        assert_eq!(opened.meta.recipients[0].target, "me@mail.internal");
     }
 
     fn meta() -> Meta {

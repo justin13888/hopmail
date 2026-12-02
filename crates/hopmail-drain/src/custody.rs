@@ -28,6 +28,14 @@ use tokio::io::AsyncWriteExt as _;
 const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
 /// `id` + `/` + hex SHA-256 of a recipient → nothing: recipients already delivered.
 const DONE: TableDefinition<&str, ()> = TableDefinition::new("done");
+/// `schema_version`.
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+
+/// This code's `custody.redb` schema version: 1 plus the number of [`MIGRATIONS`].
+pub const SCHEMA_VERSION: u64 = 1 + MIGRATIONS.len() as u64;
+
+/// Migration `i` takes the database from version `i + 1` to `i + 2`. Append only.
+const MIGRATIONS: &[fn(&redb::WriteTransaction) -> Result<()>] = &[];
 
 /// Milliseconds since the Unix epoch.
 pub type Millis = i64;
@@ -165,6 +173,20 @@ impl Custody {
         tx.open_table(MESSAGES)?;
         tx.open_table(DONE)?;
         ledger::create(&tx)?;
+        {
+            let meta = tx.open_table(META)?;
+            let stored = meta.get("schema_version")?.map(|v| v.value());
+            let steps = hopmail_core::schema::steps(stored, SCHEMA_VERSION, "custody.redb")
+                .map_err(CustodyError::Db)?;
+            drop(meta);
+            for v in steps {
+                let i = usize::try_from(v - 2).expect("small");
+                MIGRATIONS[i](&tx)?;
+                tracing::info!(version = v, "migrated custody.redb");
+            }
+            tx.open_table(META)?
+                .insert("schema_version", SCHEMA_VERSION)?;
+        }
         tx.commit()?;
         let this = Self {
             dir,

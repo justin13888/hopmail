@@ -41,6 +41,12 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Ledger numbers voided and not yet acknowledged by the drain: `(epoch, n)`.
 const VOIDS: TableDefinition<(u64, u64), ()> = TableDefinition::new("voids");
 
+/// This code's `state.redb` schema version: 1 plus the number of [`MIGRATIONS`].
+pub const SCHEMA_VERSION: u64 = 1 + MIGRATIONS.len() as u64;
+
+/// Migration `i` takes the database from version `i + 1` to `i + 2`. Append only.
+const MIGRATIONS: &[fn(&redb::WriteTransaction) -> Result<()>] = &[];
+
 /// Why a state operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -50,6 +56,9 @@ pub enum StoreError {
     /// A record didn't decode.
     #[error("state record: {0}")]
     Decode(#[from] serde_json::Error),
+    /// The database is from a newer hopmail.
+    #[error("{0}")]
+    Schema(String),
     /// The directory key isn't the one the database was made with.
     #[error(
         "relay.directory_key_file isn't the key this state database was made with; every alias would be unknown"
@@ -144,6 +153,20 @@ impl Store {
         tx.open_table(SPOOL_ORDER)?;
         tx.open_table(META)?;
         tx.open_table(VOIDS)?;
+        {
+            let meta = tx.open_table(META)?;
+            let stored = meta.get("schema_version")?.map(|v| v.value());
+            let steps = hopmail_core::schema::steps(stored, SCHEMA_VERSION, "state.redb")
+                .map_err(StoreError::Schema)?;
+            drop(meta);
+            for v in steps {
+                let i = usize::try_from(v - 2).expect("small");
+                MIGRATIONS[i](&tx)?;
+                tracing::info!(version = v, "migrated state.redb");
+            }
+            tx.open_table(META)?
+                .insert("schema_version", SCHEMA_VERSION)?;
+        }
         {
             // A different directory key makes every alias unknown, so every message 550s: refuse
             // to start instead.
@@ -970,6 +993,26 @@ mod tests {
             .unwrap();
         assert_eq!(u.modseq, before + 1);
         assert_eq!(s.modseq().unwrap(), before + 1);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_hopmail_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let key = HashKey::generate();
+        {
+            let s = Store::open(&path, HashKey::from_hex(&key.to_hex()).unwrap()).unwrap();
+            let tx = s.db.begin_write().unwrap();
+            tx.open_table(META)
+                .unwrap()
+                .insert("schema_version", SCHEMA_VERSION + 1)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(matches!(
+            Store::open(&path, key),
+            Err(StoreError::Schema(_))
+        ));
     }
 
     #[test]

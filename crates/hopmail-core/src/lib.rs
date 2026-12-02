@@ -14,6 +14,7 @@ pub mod id;
 pub mod link;
 pub mod memory;
 pub mod ops;
+pub mod schema;
 pub mod seal;
 pub mod secret;
 pub mod telemetry;
