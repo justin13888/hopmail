@@ -467,9 +467,6 @@ pub struct ApiConfig {
     pub web_ui: bool,
     /// `OpenID` Connect sign-in for the web UI.
     pub oidc: Option<OidcConfig>,
-    /// Trust `X-Forwarded-For` from this many proxy hops when logging and rate-limiting clients.
-    #[serde(default)]
-    pub trusted_proxy_hops: u8,
 }
 
 /// `[queue.api.oidc]`
