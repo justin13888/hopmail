@@ -397,6 +397,7 @@ impl Spool {
                 + std::time::Duration::from_millis(u64::try_from(arrived_at).unwrap_or(0));
             tokio::task::spawn_blocking(move || {
                 f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))?;
+                hopmail_core::crash::point("relay.spill");
                 f.sync_all()
             })
             .await

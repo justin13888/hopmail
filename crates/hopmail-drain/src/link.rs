@@ -199,6 +199,7 @@ async fn handle(
         metrics.touch();
         match custody.receive(&offer.id, offer.seq, &sealed).await {
             Ok(()) => {
+                hopmail_core::crash::point("drain.custody");
                 debug!(msg = %offer.id, size = offer.size, "in custody");
                 Verdict {
                     outcome: Outcome::Durable,

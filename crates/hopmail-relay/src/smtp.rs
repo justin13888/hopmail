@@ -1118,6 +1118,7 @@ impl Session {
             handoff,
         };
         let size = body.size;
+        hopmail_core::crash::point("relay.data");
         let tail = match body.sealer.finish(&meta) {
             Ok(t) => t,
             Err(e) => {
@@ -1144,6 +1145,7 @@ impl Session {
                 };
                 match handed {
                     Ok(()) => {
+                        hopmail_core::crash::point("relay.durable");
                         self.ctx.spool.ledger().settled(seq);
                         draft.abort().await;
                         self.accepted(&tx, size, dmarc).await;

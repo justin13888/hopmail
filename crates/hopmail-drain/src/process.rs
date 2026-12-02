@@ -217,6 +217,7 @@ impl Processor {
                 .await;
             match &outcome {
                 Outcome::Delivered(reply) => {
+                    hopmail_core::crash::point("drain.delivered");
                     inc(&self.metrics.deliveries, &[("result", "delivered")]);
                     let (c, id2) = (custody.clone(), id.to_owned());
                     let marked =

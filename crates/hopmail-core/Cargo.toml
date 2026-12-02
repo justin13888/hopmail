@@ -17,6 +17,8 @@ workspace = true
 # OTLP trace export. On in the release binaries and image; off by default so a plain
 # `cargo install` pulls no HTTP client.
 otlp = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
+# `crash::point` SIGKILLs the process where `HOPMAIL_CRASH_AT` says. Only for hopmail-e2e's tests.
+crash-points = []
 
 [dependencies]
 secrecy.workspace = true
