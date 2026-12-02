@@ -220,10 +220,13 @@ relay_key = "{relay_key}"
         .await;
     }
 
+    /// Waits for the next delivery. A killed relay doesn't close the link, so a drain that was
+    /// connected to it only notices at the idle timeout; until it reconnects, mail is spooled.
     async fn delivered(&mut self) -> String {
-        tokio::time::timeout(Duration::from_secs(15), self.delivered.recv())
+        let within = hopmail_core::link::IDLE_TIMEOUT + Duration::from_secs(15);
+        tokio::time::timeout(within, self.delivered.recv())
             .await
-            .expect("delivered within 15s")
+            .expect("delivered within the idle timeout and 15s")
             .unwrap()
             .1
     }
