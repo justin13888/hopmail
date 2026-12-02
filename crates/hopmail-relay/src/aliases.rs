@@ -199,6 +199,13 @@ impl Aliases {
         }
     }
 
+    /// Keeps only `days` of each user's history (`relay.history_days`).
+    #[must_use]
+    pub fn keeping_history(mut self, days: u32) -> Self {
+        self.history = self.history.keeping(days);
+        self
+    }
+
     /// The served domains.
     pub fn domains(&self) -> &[String] {
         &self.domains

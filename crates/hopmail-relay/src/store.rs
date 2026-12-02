@@ -328,8 +328,10 @@ impl Store {
 
     // --- history -------------------------------------------------------------------------------
 
-    /// Stores a sealed history key; returns its id.
-    pub fn put_history_key(&self, user: &str, sealed: &[u8]) -> Result<u64> {
+    /// Stores a sealed history key and returns its id. In the same commit it deletes all but the
+    /// user's newest `keep` keys (this one included, and at least one), and the records sealed
+    /// with the deleted keys.
+    pub fn put_history_key(&self, user: &str, sealed: &[u8], keep: u32) -> Result<u64> {
         let tx = self.db.begin_write()?;
         let id = {
             let mut meta = tx.open_table(META)?;
@@ -337,7 +339,40 @@ impl Store {
             meta.insert("history_key", id)?;
             id
         };
-        tx.open_table(HISTORY_KEYS)?.insert((user, id), sealed)?;
+        let oldest_kept = {
+            let mut keys = tx.open_table(HISTORY_KEYS)?;
+            keys.insert((user, id), sealed)?;
+            let keep = usize::try_from(keep.max(1)).unwrap_or(usize::MAX);
+            let doomed: Vec<u64> = keys
+                .range((user, 0)..=(user, u64::MAX))?
+                .rev()
+                .skip(keep)
+                .map(|r| r.map(|(k, _)| k.value().1))
+                .collect::<std::result::Result<_, _>>()?;
+            for k in &doomed {
+                keys.remove((user, *k))?;
+            }
+            doomed.first().map(|newest_doomed| newest_doomed + 1)
+        };
+        if let Some(oldest_kept) = oldest_kept {
+            // Key ids only grow, so a record's key is older than `oldest_kept` exactly when it
+            // was deleted above.
+            let mut t = tx.open_table(HISTORY)?;
+            let mut doomed = Vec::new();
+            for r in t.range((user, 0)..=(user, u64::MAX))? {
+                let (k, v) = r?;
+                let v = v.value();
+                let key = v
+                    .get(..8)
+                    .map_or(0, |b| u64::from_be_bytes(b.try_into().expect("8 bytes")));
+                if key < oldest_kept {
+                    doomed.push(k.value().1);
+                }
+            }
+            for seq in doomed {
+                t.remove((user, seq))?;
+            }
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -1116,5 +1151,39 @@ mod tests {
         assert!(!s.revoke_token("t1", Some("local:you")).unwrap());
         assert!(s.revoke_token("t1", Some("local:me")).unwrap());
         assert!(s.token("digest").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_new_history_key_drops_all_but_the_newest() {
+        let (_d, s) = store();
+        let mut ids = Vec::new();
+        for day in 0..4u8 {
+            let k = s.put_history_key("local:me", &[day], 2).unwrap();
+            s.append_history("local:me", k, &[day, 1]).unwrap();
+            s.append_history("local:me", k, &[day, 2]).unwrap();
+            ids.push(k);
+        }
+        let other = s.put_history_key("local:you", b"y", 2).unwrap();
+        s.append_history("local:you", other, b"yy").unwrap();
+        // A fifth key for me leaves my two newest and someone else's alone.
+        let k = s.put_history_key("local:me", b"5", 2).unwrap();
+
+        assert!(s.history_key("local:me", ids[2]).unwrap().is_none());
+        assert!(s.history_key("local:me", ids[3]).unwrap().is_some());
+        assert!(s.history_key("local:me", k).unwrap().is_some());
+        let left: Vec<u64> = s
+            .history("local:me", None, 100)
+            .unwrap()
+            .iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(left, [ids[3], ids[3]]);
+        assert_eq!(s.history("local:you", None, 100).unwrap().len(), 1);
+        assert!(s.history_key("local:you", other).unwrap().is_some());
+
+        // Zero keeps the newest key, since it's the one being written with.
+        let k = s.put_history_key("local:me", b"6", 0).unwrap();
+        assert_eq!(s.history("local:me", None, 100).unwrap(), []);
+        assert!(s.history_key("local:me", k).unwrap().is_some());
     }
 }

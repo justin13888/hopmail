@@ -95,7 +95,8 @@ pub fn open(cfg: &RelayConfig, registry: &mut Registry) -> Result<Parts, String>
     let limits = Arc::new(cfg.limits.clone());
     let spool = Spool::open(&cfg.data_dir, store.clone(), limits).map_err(|e| e.to_string())?;
     let classes = cfg.classes.iter().map(|c| c.name.clone()).collect();
-    let aliases = Aliases::new(store, cfg.domains.clone(), classes, seal.clone());
+    let aliases = Aliases::new(store, cfg.domains.clone(), classes, seal.clone())
+        .keeping_history(cfg.history_days);
     let metrics = RelayMetrics::new(registry);
     Ok(Parts {
         cfg: Arc::new(cfg.clone()),

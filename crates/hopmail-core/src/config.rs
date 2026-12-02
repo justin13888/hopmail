@@ -319,6 +319,12 @@ pub struct RelayConfig {
     /// Unclaimed `pending` aliases are deleted after this long.
     #[serde(default = "default_pending_ttl")]
     pub pending_ttl: Span,
+    /// How many days of each user's history to keep. A day counts if it had activity, and so
+    /// does each relay restart, since either starts a new history key. Older keys and their
+    /// records are deleted when a new key is made. Counting keys rather than dates keeps dates
+    /// off the disk.
+    #[serde(default = "default_history_days")]
+    pub history_days: u32,
     /// Mailbox used when an alias's owner has none, e.g. `me@mail.internal`. Messages to an alias
     /// with no target and no default are refused with 550.
     pub default_target: Option<String>,
@@ -341,6 +347,9 @@ pub struct RelayConfig {
 
 fn default_smtp_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 25))
+}
+fn default_history_days() -> u32 {
+    365
 }
 fn default_pending_ttl() -> Span {
     Span(std::time::Duration::from_hours(168))

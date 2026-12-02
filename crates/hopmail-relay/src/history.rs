@@ -16,6 +16,10 @@
 //!   memory and written once an hour, so the disk shows at most one row per user per hour. A
 //!   crash loses the uncounted hour, never mail.
 //!
+//! Each new key deletes the user's keys beyond the newest `relay.history_days`, with their
+//! records ([`Store::put_history_key`]). Retention counts keys, not dates, so the disk holds no
+//! dates.
+//!
 //! Users without an account key have no history: there's nothing to seal it to.
 
 use std::collections::{BTreeMap, HashMap};
@@ -117,6 +121,7 @@ pub struct History {
     store: Store,
     keys: Arc<Mutex<HashMap<String, DayKey>>>,
     counts: Arc<Mutex<Counts>>,
+    keep: u32,
 }
 
 impl std::fmt::Debug for History {
@@ -131,7 +136,7 @@ pub fn aad(user: &str, key_id: u64) -> Vec<u8> {
 }
 
 impl History {
-    /// A writer over `store`.
+    /// A writer over `store` that keeps everything.
     pub fn new(store: Store) -> Self {
         Self {
             store,
@@ -140,7 +145,15 @@ impl History {
                 since: now_ms(),
                 per_user: HashMap::new(),
             })),
+            keep: u32::MAX,
         }
+    }
+
+    /// Keeps only each user's newest `keep` keys and their records (`relay.history_days`).
+    #[must_use]
+    pub fn keeping(mut self, keep: u32) -> Self {
+        self.keep = keep;
+        self
     }
 
     /// Records `event` for `user`, if they have an account key. Failures are logged: history
@@ -168,7 +181,7 @@ impl History {
             let key = Zeroizing::new(rand::random::<[u8; 32]>());
             let sealed = hopmail_core::seal::seal_to(&public, key.as_slice())
                 .map_err(|e| StoreError::Db(format!("sealing a history key: {e}")))?;
-            let id = s.put_history_key(user, &sealed)?;
+            let id = s.put_history_key(user, &sealed, self.keep)?;
             keys.insert(user.to_owned(), DayKey { id, day, key });
         }
         let k = keys.get(user).expect("inserted above");

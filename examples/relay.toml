@@ -18,6 +18,7 @@ data_dir = "/var/lib/hopmail"
 # Outside data_dir, on a secret mount; `hopmail-relay directory-key --out FILE` makes one.
 directory_key_file = "/etc/hopmail/keys/directory.key"
 pending_ttl = "7d"
+history_days = 365
 default_target = "me@mail.internal.example.org"
 
 [relay.limits]

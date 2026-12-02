@@ -109,7 +109,7 @@ The OpenAPI 3.1 document is [`openapi/public.openapi.json`](openapi/public.opena
 
 Set `api.web_ui = true` and configure `api.oidc` to serve a small UI at `/` (62 KB of script gzipped, compiled into the binary): your aliases with search, state changes and creation; your API tokens and the Bitwarden settings; your account key; and for admins, the spool's fill and the users.
 
-The relay keeps an alias's address only sealed to its owner's **account key**, a post-quantum age key the browser makes and unlocks with a passphrase, or with a recovery key shown once. The relay can't open it and can't reset it. Aliases made before the key exists keep no address: it's shown once, on creation. API clients get `sealedEmail` rather than `email` for existing aliases. The same key opens your **history**: each alias's creation (how, with which token, for which site), its changes, and hourly counts of the mail it accepted with their DMARC results. The relay writes it sealed, keeping each day's key only in memory. Sign-in is OpenID Connect with PKCE, handled by the server: the browser holds only an HttpOnly, `SameSite=Strict` session cookie. Register `{public_url}/auth/callback` as the redirect URI.
+The relay keeps an alias's address only sealed to its owner's **account key**, a post-quantum age key the browser makes and unlocks with a passphrase, or with a recovery key shown once. The relay can't open it and can't reset it. Aliases made before the key exists keep no address: it's shown once, on creation. API clients get `sealedEmail` rather than `email` for existing aliases. The same key opens your **history**: each alias's creation (how, with which token, for which site), its changes, and hourly counts of the mail it accepted with their DMARC results, for the last `history_days` active days. The relay writes it sealed, keeping each day's key only in memory. Sign-in is OpenID Connect with PKCE, handled by the server: the browser holds only an HttpOnly, `SameSite=Strict` session cookie. Register `{public_url}/auth/callback` as the redirect URI.
 
 ### Forwarding services (e.g. DuckDuckGo Email Protection)
 
@@ -265,6 +265,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `data_dir` | required | `spool/`, `state.redb`, `hash.key`, `control.sock` |
 | `directory_key_file` | required | Key the alias directory is indexed by, so `state.redb` holds no addresses. Outside `data_dir`, on a secret mount; back it up apart from `data_dir`: without it every alias is unknown |
 | `pending_ttl` | `7d` | Unclaimed `pending` aliases are deleted after this |
+| `history_days` | `365` | Days of each user's history kept, counting only days with activity (and relay restarts), so `state.redb` holds no dates |
 | `default_target` | none | Mailbox for aliases whose owner has no target, and for `postmaster@` |
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
 | `seal.none` | `false` | Store plaintext instead |
