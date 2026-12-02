@@ -36,5 +36,8 @@ rand.workspace = true
 base64.workspace = true
 sha2.workspace = true
 
+tokio-util.workspace = true
+
+reqwest.workspace = true
 [dev-dependencies]
 tempfile.workspace = true

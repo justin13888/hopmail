@@ -62,6 +62,9 @@ impl Config {
             if l.max_message_size.bytes() > l.max_bytes.bytes() {
                 return bad("queue.limits.max_message_size can't exceed max_bytes".into());
             }
+            if q.domains.is_empty() {
+                return bad("queue.domains is empty; list the domains hopmail answers for".into());
+            }
             if q.seal.recipients.is_empty() && !q.seal.none {
                 return bad("queue.seal.recipients is empty; add a key, or set `none = true` to store plaintext".into());
             }
@@ -202,6 +205,9 @@ pub struct QueueConfig {
     /// The name in the greeting and EHLO reply, and in `Received` headers. Should match the MX
     /// record and the certificate.
     pub hostname: String,
+    /// Domains hopmail answers for. Aliases live in these; the first is the default for
+    /// generated ones. `postmaster@` each of them (and `hostname`) is always accepted.
+    pub domains: Vec<String>,
     /// SMTP listen address.
     #[serde(default = "default_smtp_listen")]
     pub listen: SocketAddr,
@@ -444,8 +450,6 @@ pub struct ApiConfig {
     /// The public base URL, e.g. `https://hopmail.example.org`. Used in the JMAP session, OIDC
     /// redirects and cookie scoping.
     pub public_url: String,
-    /// Domains aliases may be created in. The first is the default.
-    pub domains: Vec<String>,
     /// Serve the addy.io-compatible endpoint for Bitwarden's generator.
     #[serde(default = "yes")]
     pub bitwarden_addy: bool,
@@ -593,22 +597,31 @@ fn default_junk_header() -> String {
 }
 
 /// `drain.deliver`: exactly one of `lmtp` or `smtp`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deliver {
     /// `host:port` of an LMTP server.
     pub lmtp: Option<String>,
     /// `host:port` of an SMTP server.
     pub smtp: Option<String>,
-    /// Use STARTTLS to downstream (required if offered when `auto`).
+    /// STARTTLS to downstream.
     #[serde(default)]
     pub starttls: StartTls,
+    /// CA for downstream's certificate (PEM). The system roots if unset.
+    pub ca: Option<PathBuf>,
+    /// How long downstream may take per command before the delivery counts as failed.
+    #[serde(default = "default_deliver_timeout")]
+    pub timeout: Span,
     /// Name in LHLO/EHLO.
     #[serde(default = "default_helo")]
     pub helo: String,
     /// Extra headers to add to every message, `Name: value`.
     #[serde(default)]
     pub add_headers: BTreeMap<String, String>,
+}
+
+fn default_deliver_timeout() -> Span {
+    Span(std::time::Duration::from_secs(120))
 }
 
 fn default_helo() -> String {
@@ -622,7 +635,7 @@ pub enum StartTls {
     /// Never.
     #[default]
     Off,
-    /// Always; fail if not offered. Verified against the system roots.
+    /// Always; fail if not offered. Verified against `ca`, or the system roots.
     Require,
 }
 

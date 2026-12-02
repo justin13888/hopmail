@@ -1,0 +1,653 @@
+//! Creating, changing and resolving aliases. The JMAP API, the addy.io shim, the web UI and the
+//! control socket all go through [`Aliases`], so they share one set of rules.
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use hopmail_core::seal::{Meta, Recipients};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Alias, AliasState, Millis, User, now_ms};
+use crate::store::{Store, StoreError};
+
+const WORDS: &str = include_str!("words.txt");
+
+/// A fresh address in `domain`: three words and two digits, never derived from anything about
+/// the site it's for. About 30 bits of randomness; collisions are retried.
+pub fn generate_address(domain: &str) -> String {
+    use rand::seq::IndexedRandom as _;
+    let words: Vec<&str> = WORDS.lines().filter(|w| !w.is_empty()).collect();
+    let mut rng = rand::rng();
+    let pick =
+        |rng: &mut rand::rngs::ThreadRng| *words.choose(rng).expect("the word list isn't empty");
+    let (a, b, c) = (pick(&mut rng), pick(&mut rng), pick(&mut rng));
+    let n: u8 = rand::Rng::random_range(&mut rng, 10..100);
+    format!("{a}-{b}-{c}-{n}@{domain}")
+}
+
+/// What an alias is for. Sealed to the drain's keys when stored; the queue never reads it back.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    /// The site, e.g. `shop.example`.
+    pub for_domain: Option<String>,
+    /// Free text.
+    pub description: Option<String>,
+    /// The sign-up page.
+    pub url: Option<String>,
+}
+
+impl Note {
+    fn is_empty(&self) -> bool {
+        self.for_domain.is_none() && self.description.is_none() && self.url.is_none()
+    }
+}
+
+/// A request to create an alias.
+#[derive(Clone, Debug, Default)]
+pub struct NewAlias {
+    /// A specific address, or `None` to generate one.
+    pub email: Option<String>,
+    /// The domain to generate in; defaults to the first configured.
+    pub domain: Option<String>,
+    /// Initial state; defaults to `pending`.
+    pub state: Option<AliasState>,
+    /// `direct` (default) or a handoff class name.
+    pub class: Option<String>,
+    /// What it's for.
+    pub note: Note,
+    /// `bitwarden`, `jmap`, `web` or `cli`.
+    pub created_by: String,
+    /// Optional limits.
+    pub expires_at: Option<Millis>,
+    /// Optional limits.
+    pub max_messages: Option<u64>,
+    /// Optional limits.
+    pub rate: Option<String>,
+    /// Optional target override.
+    pub target: Option<String>,
+}
+
+/// A change to an alias. `None` leaves a field as it is.
+#[derive(Clone, Debug, Default)]
+pub struct AliasPatch {
+    /// New state.
+    pub state: Option<AliasState>,
+    /// Replaces the sealed note.
+    pub note: Option<Note>,
+    /// `Some(None)` clears.
+    pub expires_at: Option<Option<Millis>>,
+    /// `Some(None)` clears.
+    pub max_messages: Option<Option<u64>>,
+    /// `Some(None)` clears.
+    pub rate: Option<Option<String>>,
+    /// `Some(None)` clears.
+    pub target: Option<Option<String>>,
+}
+
+/// Why an alias operation was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum AliasError {
+    /// The address's domain isn't one hopmail serves.
+    #[error("domain `{0}` isn't served here")]
+    Domain(String),
+    /// The address exists (in any state, including deleted).
+    #[error("`{0}` already exists")]
+    Exists(String),
+    /// Not a valid address.
+    #[error("`{0}` isn't a valid address")]
+    Invalid(String),
+    /// No such alias for this owner.
+    #[error("no such alias")]
+    NotFound,
+    /// Unknown class.
+    #[error("unknown class `{0}`")]
+    Class(String),
+    /// A rate didn't parse.
+    #[error("{0}")]
+    Rate(String),
+    /// A deleted alias can't come back: the address may have been given out and abandoned.
+    #[error("a deleted alias can't be restored")]
+    Deleted,
+    /// Sealing the note failed.
+    #[error("sealing the note: {0}")]
+    Seal(String),
+    /// State trouble.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Alias rules, over the store.
+#[derive(Clone, Debug)]
+pub struct Aliases {
+    store: Store,
+    domains: Arc<Vec<String>>,
+    classes: Arc<Vec<String>>,
+    seal: Recipients,
+}
+
+impl Aliases {
+    /// `domains` are the served domains (first is the default); `classes` the configured
+    /// handoff class names; `seal` the keys notes are sealed to.
+    pub fn new(store: Store, domains: Vec<String>, classes: Vec<String>, seal: Recipients) -> Self {
+        let domains = domains
+            .into_iter()
+            .map(|d| d.to_ascii_lowercase())
+            .collect();
+        Self {
+            store,
+            domains: Arc::new(domains),
+            classes: Arc::new(classes),
+            seal,
+        }
+    }
+
+    /// The served domains.
+    pub fn domains(&self) -> &[String] {
+        &self.domains
+    }
+
+    /// The store.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    fn check_domain(&self, domain: &str) -> Result<String, AliasError> {
+        let d = domain.to_ascii_lowercase();
+        if self.domains.contains(&d) {
+            Ok(d)
+        } else {
+            Err(AliasError::Domain(domain.to_owned()))
+        }
+    }
+
+    fn seal_note(&self, note: &Note) -> Result<Option<String>, AliasError> {
+        if note.is_empty() {
+            return Ok(None);
+        }
+        // The note travels in a hopmail frame like a message, with an empty message part, so
+        // the drain can open it with the same code and keys.
+        let json = serde_json::to_vec(note).map_err(|e| AliasError::Seal(e.to_string()))?;
+        let meta = Meta {
+            id: hopmail_core::id::MessageId::new(),
+            received_at: String::new(),
+            received_by: String::new(),
+            client_ip: String::new(),
+            helo: String::new(),
+            tls: None,
+            mail_from: String::new(),
+            recipients: vec![],
+            authentication_results: String::new(),
+            handoff: None,
+        };
+        let sealed = hopmail_core::seal::seal_all(&self.seal, &json, &meta)
+            .map_err(|e| AliasError::Seal(e.to_string()))?;
+        Ok(Some(
+            base64::engine::general_purpose::STANDARD.encode(sealed),
+        ))
+    }
+
+    /// Creates an alias owned by `owner`.
+    pub async fn create(&self, owner: &str, req: NewAlias) -> Result<Alias, AliasError> {
+        let class = req.class.unwrap_or_else(|| "direct".into());
+        if class != "direct" && !self.classes.contains(&class) {
+            return Err(AliasError::Class(class));
+        }
+        if let Some(r) = &req.rate {
+            r.parse::<hopmail_core::units::Rate>()
+                .map_err(AliasError::Rate)?;
+        }
+        let sealed_note = self.seal_note(&req.note)?;
+        let explicit = req.email.is_some();
+        for _ in 0..8 {
+            let email = if let Some(e) = &req.email {
+                let (local, domain) = e
+                    .rsplit_once('@')
+                    .ok_or_else(|| AliasError::Invalid(e.clone()))?;
+                if local.is_empty()
+                    || local.len() > 64
+                    || local.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
+                {
+                    return Err(AliasError::Invalid(e.clone()));
+                }
+                format!(
+                    "{}@{}",
+                    local.to_ascii_lowercase(),
+                    self.check_domain(domain)?
+                )
+            } else {
+                let domain = match &req.domain {
+                    Some(d) => self.check_domain(d)?,
+                    None => self
+                        .domains
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| AliasError::Domain(String::new()))?,
+                };
+                generate_address(&domain)
+            };
+            let mut alias = Alias {
+                id: ulid::Ulid::new().to_string(),
+                email,
+                owner: owner.to_owned(),
+                class: class.clone(),
+                state: req.state.unwrap_or(AliasState::Pending),
+                created_at: now_ms(),
+                created_by: req.created_by.clone(),
+                last_message_at: None,
+                expires_at: req.expires_at,
+                max_messages: req.max_messages,
+                message_count: 0,
+                rate: req.rate.clone(),
+                target: req.target.clone(),
+                sealed_note: sealed_note.clone(),
+                modseq: 0,
+                created_seq: 0,
+            };
+            let inserted = self
+                .store
+                .run(move |s| Ok(s.insert_alias(&mut alias)?.then_some(alias)))
+                .await?;
+            if let Some(a) = inserted {
+                tracing::info!(alias = %a.id, created_by = %a.created_by, "alias created");
+                return Ok(a);
+            }
+            if explicit {
+                return Err(AliasError::Exists(req.email.unwrap_or_default()));
+            }
+        }
+        Err(AliasError::Exists("generated address".into()))
+    }
+
+    /// Applies a patch to an alias `owner` owns (any owner when `owner` is `None`).
+    pub async fn update(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        patch: AliasPatch,
+    ) -> Result<Alias, AliasError> {
+        let id = id.to_owned();
+        let existing = self
+            .store
+            .run(move |s| s.alias_by_id(&id))
+            .await?
+            .ok_or(AliasError::NotFound)?;
+        if owner.is_some_and(|o| o != existing.owner) {
+            return Err(AliasError::NotFound);
+        }
+        if existing.state == AliasState::Deleted
+            && patch.state.is_some_and(|s| s != AliasState::Deleted)
+        {
+            return Err(AliasError::Deleted);
+        }
+        if let Some(Some(r)) = &patch.rate {
+            r.parse::<hopmail_core::units::Rate>()
+                .map_err(AliasError::Rate)?;
+        }
+        let sealed = match &patch.note {
+            Some(n) => Some(self.seal_note(n)?),
+            None => None,
+        };
+        let email = existing.email.clone();
+        let updated = self
+            .store
+            .run(move |s| {
+                s.update_alias(&email, |a| {
+                    if let Some(st) = patch.state {
+                        a.state = st;
+                    }
+                    if let Some(n) = sealed {
+                        a.sealed_note = n;
+                    }
+                    if let Some(v) = patch.expires_at {
+                        a.expires_at = v;
+                    }
+                    if let Some(v) = patch.max_messages {
+                        a.max_messages = v;
+                    }
+                    if let Some(v) = patch.rate {
+                        a.rate = v;
+                    }
+                    if let Some(v) = patch.target {
+                        a.target = v;
+                    }
+                    true
+                })
+            })
+            .await?
+            .ok_or(AliasError::NotFound)?;
+        tracing::info!(alias = %updated.id, state = updated.state.as_str(), "alias updated");
+        Ok(updated)
+    }
+
+    /// Records an accepted message: `pending` becomes `enabled`, the count and time move.
+    pub async fn record_delivery(&self, email: &str) -> Result<(), AliasError> {
+        let email = email.to_owned();
+        self.store
+            .run(move |s| {
+                s.update_alias(&email, |a| {
+                    if a.state == AliasState::Pending {
+                        a.state = AliasState::Enabled;
+                    }
+                    a.message_count += 1;
+                    a.last_message_at = Some(now_ms());
+                    true
+                })
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Finds or creates the user for a CLI name or OIDC subject.
+    pub async fn ensure_user(&self, user: User) -> Result<User, AliasError> {
+        Ok(self
+            .store
+            .run(move |s| {
+                if let Some(mut existing) = s.user(&user.id)? {
+                    if existing.admin != user.admin || existing.name != user.name {
+                        existing.admin = user.admin;
+                        existing.name = user.name;
+                        s.put_user(&existing)?;
+                    }
+                    return Ok(existing);
+                }
+                s.put_user(&user)?;
+                Ok(user)
+            })
+            .await?)
+    }
+}
+
+/// What RCPT TO resolves to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// Accept.
+    Accept {
+        /// The alias (a synthetic one for `system` addresses).
+        alias: Box<Alias>,
+        /// Where the drain delivers it.
+        target: String,
+    },
+    /// 450: paused or over its rate.
+    TryLater(&'static str),
+    /// 550, with the reason (internal only; the reply text is the same for all, so addresses
+    /// can't be probed for state).
+    Refuse(&'static str),
+}
+
+/// Resolves a recipient. `system_target` is where `postmaster@` goes.
+pub fn resolve(
+    store: &Store,
+    rcpt: &str,
+    domains: &[String],
+    hostname: &str,
+    default_target: Option<&str>,
+    now: Millis,
+) -> Result<Resolution, StoreError> {
+    let rcpt = rcpt.to_ascii_lowercase();
+    let Some((local, domain)) = rcpt.rsplit_once('@') else {
+        return Ok(Resolution::Refuse("syntax"));
+    };
+    if local == "postmaster"
+        && (domains.iter().any(|d| d == domain) || domain == hostname.to_ascii_lowercase())
+    {
+        return Ok(match default_target {
+            Some(t) => Resolution::Accept {
+                alias: Box::new(Alias {
+                    id: "system".into(),
+                    email: rcpt.clone(),
+                    owner: String::new(),
+                    class: "system".into(),
+                    state: AliasState::Enabled,
+                    created_at: 0,
+                    created_by: "system".into(),
+                    last_message_at: None,
+                    expires_at: None,
+                    max_messages: None,
+                    message_count: 0,
+                    rate: None,
+                    target: None,
+                    sealed_note: None,
+                    modseq: 0,
+                    created_seq: 0,
+                }),
+                target: t.to_owned(),
+            },
+            None => Resolution::TryLater("no default_target for postmaster"),
+        });
+    }
+    let Some(alias) = store.alias(&rcpt)? else {
+        return Ok(Resolution::Refuse("unknown"));
+    };
+    match alias.state {
+        AliasState::Deleted => return Ok(Resolution::Refuse("deleted")),
+        AliasState::Paused => return Ok(Resolution::TryLater("paused")),
+        AliasState::Pending | AliasState::Enabled | AliasState::Disabled => {}
+    }
+    if alias.expires_at.is_some_and(|e| e <= now) {
+        return Ok(Resolution::Refuse("expired"));
+    }
+    if alias.max_messages.is_some_and(|m| alias.message_count >= m) {
+        return Ok(Resolution::Refuse("max_messages"));
+    }
+    let owner_target = if alias.target.is_none() {
+        store.user(&alias.owner)?.and_then(|u| u.target)
+    } else {
+        None
+    };
+    let Some(target) = alias
+        .target
+        .clone()
+        .or(owner_target)
+        .or_else(|| default_target.map(str::to_owned))
+    else {
+        return Ok(Resolution::Refuse("no_target"));
+    };
+    Ok(Resolution::Accept {
+        alias: Box::new(alias),
+        target,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, Aliases) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.redb")).unwrap();
+        let kp = hopmail_core::seal::generate();
+        let seal = Recipients::load(&[kp.recipient]).unwrap();
+        (
+            dir,
+            Aliases::new(store, vec!["Example.org".into()], vec!["duck".into()], seal),
+        )
+    }
+
+    #[test]
+    fn generated_addresses_look_right() {
+        let a = generate_address("example.org");
+        let (local, domain) = a.split_once('@').unwrap();
+        assert_eq!(domain, "example.org");
+        let parts: Vec<_> = local.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert!(parts[3].parse::<u8>().unwrap() >= 10);
+    }
+
+    #[tokio::test]
+    async fn create_seals_the_note_and_resolves() {
+        let (_d, al) = setup();
+        let note = Note {
+            for_domain: Some("shop.example".into()),
+            ..Note::default()
+        };
+        let a = al
+            .create(
+                "local:me",
+                NewAlias {
+                    note,
+                    created_by: "cli".into(),
+                    target: Some("me@mail".into()),
+                    ..NewAlias::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(a.email.ends_with("@example.org"));
+        assert_eq!(a.state, AliasState::Pending);
+        let sealed = a.sealed_note.clone().unwrap();
+        assert!(!sealed.contains("shop.example"));
+
+        let r = resolve(
+            al.store(),
+            &a.email.to_uppercase(),
+            al.domains(),
+            "mx.example.org",
+            None,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(matches!(r, Resolution::Accept { ref target, .. } if target == "me@mail"));
+        al.record_delivery(&a.email).await.unwrap();
+        assert_eq!(
+            al.store().alias(&a.email).unwrap().unwrap().state,
+            AliasState::Enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_addresses_domains_and_classes_are_checked() {
+        let (_d, al) = setup();
+        let mk = |email: &str, class: Option<&str>| NewAlias {
+            email: Some(email.into()),
+            class: class.map(Into::into),
+            created_by: "cli".into(),
+            ..NewAlias::default()
+        };
+        al.create("u", mk("Shop@example.org", None)).await.unwrap();
+        assert!(matches!(
+            al.create("u", mk("shop@example.org", None)).await,
+            Err(AliasError::Exists(_))
+        ));
+        assert!(matches!(
+            al.create("u", mk("a@other.org", None)).await,
+            Err(AliasError::Domain(_))
+        ));
+        assert!(matches!(
+            al.create("u", mk("b@example.org", Some("nope"))).await,
+            Err(AliasError::Class(_))
+        ));
+        assert!(
+            al.create("u", mk("duck@example.org", Some("duck")))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn states_limits_and_ownership() {
+        let (_d, al) = setup();
+        let a = al
+            .create(
+                "u",
+                NewAlias {
+                    created_by: "cli".into(),
+                    target: Some("t@x".into()),
+                    max_messages: Some(1),
+                    ..NewAlias::default()
+                },
+            )
+            .await
+            .unwrap();
+        let res = |al: &Aliases| {
+            resolve(al.store(), &a.email, al.domains(), "mx", None, now_ms()).unwrap()
+        };
+        assert!(matches!(
+            al.update(Some("other"), &a.id, AliasPatch::default()).await,
+            Err(AliasError::NotFound)
+        ));
+        al.update(
+            Some("u"),
+            &a.id,
+            AliasPatch {
+                state: Some(AliasState::Paused),
+                ..AliasPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res(&al), Resolution::TryLater("paused"));
+        al.update(
+            None,
+            &a.id,
+            AliasPatch {
+                state: Some(AliasState::Enabled),
+                ..AliasPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        al.record_delivery(&a.email).await.unwrap();
+        assert_eq!(res(&al), Resolution::Refuse("max_messages"));
+        al.update(
+            None,
+            &a.id,
+            AliasPatch {
+                state: Some(AliasState::Deleted),
+                ..AliasPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res(&al), Resolution::Refuse("deleted"));
+        assert!(matches!(
+            al.update(
+                None,
+                &a.id,
+                AliasPatch {
+                    state: Some(AliasState::Enabled),
+                    ..AliasPatch::default()
+                }
+            )
+            .await,
+            Err(AliasError::Deleted)
+        ));
+    }
+
+    #[test]
+    fn postmaster_is_built_in() {
+        let (_d, al) = setup();
+        let r = resolve(
+            al.store(),
+            "PostMaster@example.org",
+            al.domains(),
+            "mx.example.org",
+            Some("admin@mail"),
+            0,
+        )
+        .unwrap();
+        assert!(matches!(r, Resolution::Accept { ref alias, .. } if alias.class == "system"));
+        let r = resolve(
+            al.store(),
+            "postmaster@mx.example.org",
+            al.domains(),
+            "mx.example.org",
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(r, Resolution::TryLater("no default_target for postmaster"));
+        assert_eq!(
+            resolve(
+                al.store(),
+                "nobody@example.org",
+                al.domains(),
+                "mx",
+                None,
+                0
+            )
+            .unwrap(),
+            Resolution::Refuse("unknown")
+        );
+    }
+}

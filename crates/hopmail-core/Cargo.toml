@@ -45,3 +45,5 @@ opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 reqwest.workspace = true
+kynos.workspace = true
+prometheus-client.workspace = true

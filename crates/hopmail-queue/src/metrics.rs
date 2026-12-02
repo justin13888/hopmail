@@ -1,0 +1,174 @@
+//! The queue's Prometheus metrics. Every name here is listed in the README's "What to watch".
+
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::Histogram;
+use prometheus_client::registry::Registry;
+
+type Labels = Vec<(&'static str, String)>;
+
+/// A counter family with free-form labels.
+pub type Counters = Family<Labels, Counter>;
+
+/// Counts one event with these labels.
+pub fn inc(f: &Counters, labels: &[(&'static str, &str)]) {
+    f.get_or_create(&labels.iter().map(|(k, v)| (*k, (*v).to_owned())).collect())
+        .inc();
+}
+
+/// The queue's metrics.
+#[derive(Clone, Debug)]
+pub struct QueueMetrics {
+    /// `hopmail_smtp_connections_total{result}`: `accepted` or a refusal reason.
+    pub connections: Counters,
+    /// `hopmail_smtp_sessions_active`.
+    pub sessions_active: Gauge,
+    /// `hopmail_smtp_refusals_total{stage,code,reason}`.
+    pub refusals: Counters,
+    /// `hopmail_messages_accepted_total{mode}`: `queue` or `proxy`.
+    pub accepted: Counters,
+    /// `hopmail_message_size_bytes`.
+    pub message_size: Histogram,
+    /// `hopmail_auth_results_total{method,result}`.
+    pub auth: Counters,
+    /// `hopmail_smtp_tls_total{version}`: `none` for sessions that never started TLS.
+    pub tls: Counters,
+    /// `hopmail_queue_bytes`.
+    pub queue_bytes: Gauge,
+    /// `hopmail_queue_messages`.
+    pub queue_messages: Gauge,
+    /// `hopmail_queue_max_bytes`.
+    pub queue_max_bytes: Gauge,
+    /// `hopmail_queue_max_messages`.
+    pub queue_max_messages: Gauge,
+    /// `hopmail_queue_refusing`: 1 while above high water.
+    pub queue_refusing: Gauge,
+    /// `hopmail_queue_oldest_seconds`: age of the oldest queued message.
+    pub queue_oldest_seconds: Gauge,
+    /// `hopmail_handoff_total{op}`: `lease`, `ack`, `release`, `push_ok`, `push_fail`,
+    /// `proxy_ok`, `proxy_fallback`, `proxy_fail`.
+    pub handoff: Counters,
+    /// `hopmail_errors_total{kind}`: the `kind` of every logged error.
+    pub errors: Counters,
+    /// `hopmail_aliases_created_total{via}`.
+    pub aliases_created: Counters,
+}
+
+impl QueueMetrics {
+    /// Creates and registers the metrics.
+    pub fn new(r: &mut Registry) -> Self {
+        let m = Self {
+            connections: Counters::default(),
+            sessions_active: Gauge::default(),
+            refusals: Counters::default(),
+            accepted: Counters::default(),
+            message_size: Histogram::new([4e3, 16e3, 64e3, 256e3, 1e6, 4e6, 16e6, 64e6]),
+            auth: Counters::default(),
+            tls: Counters::default(),
+            queue_bytes: Gauge::default(),
+            queue_messages: Gauge::default(),
+            queue_max_bytes: Gauge::default(),
+            queue_max_messages: Gauge::default(),
+            queue_refusing: Gauge::default(),
+            queue_oldest_seconds: Gauge::default(),
+            handoff: Counters::default(),
+            errors: Counters::default(),
+            aliases_created: Counters::default(),
+        };
+        r.register(
+            "hopmail_smtp_connections",
+            "SMTP connections, by outcome",
+            m.connections.clone(),
+        );
+        r.register(
+            "hopmail_smtp_sessions_active",
+            "SMTP sessions open now",
+            m.sessions_active.clone(),
+        );
+        r.register(
+            "hopmail_smtp_refusals",
+            "Refused SMTP commands, by stage, reply code and reason",
+            m.refusals.clone(),
+        );
+        r.register(
+            "hopmail_messages_accepted",
+            "Messages answered with 250, by mode",
+            m.accepted.clone(),
+        );
+        r.register(
+            "hopmail_message_size_bytes",
+            "Size of accepted messages",
+            m.message_size.clone(),
+        );
+        r.register(
+            "hopmail_auth_results",
+            "SPF, DKIM, DMARC and ARC results",
+            m.auth.clone(),
+        );
+        r.register(
+            "hopmail_smtp_tls",
+            "SMTP sessions by TLS version",
+            m.tls.clone(),
+        );
+        r.register(
+            "hopmail_queue_bytes",
+            "Sealed bytes queued",
+            m.queue_bytes.clone(),
+        );
+        r.register(
+            "hopmail_queue_messages",
+            "Messages queued",
+            m.queue_messages.clone(),
+        );
+        r.register(
+            "hopmail_queue_max_bytes",
+            "Configured max_bytes",
+            m.queue_max_bytes.clone(),
+        );
+        r.register(
+            "hopmail_queue_max_messages",
+            "Configured max_messages",
+            m.queue_max_messages.clone(),
+        );
+        r.register(
+            "hopmail_queue_refusing",
+            "1 while above the high-water mark",
+            m.queue_refusing.clone(),
+        );
+        r.register(
+            "hopmail_queue_oldest_seconds",
+            "Age of the oldest queued message",
+            m.queue_oldest_seconds.clone(),
+        );
+        r.register(
+            "hopmail_handoff",
+            "Queue-to-drain handoff operations",
+            m.handoff.clone(),
+        );
+        r.register("hopmail_errors", "Logged errors, by kind", m.errors.clone());
+        r.register(
+            "hopmail_aliases_created",
+            "Aliases created, by interface",
+            m.aliases_created.clone(),
+        );
+        m
+    }
+
+    /// Copies spool usage into the gauges.
+    pub fn observe_usage(&self, u: &crate::spool::Usage, now_ms: i64) {
+        let g = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        self.queue_bytes.set(g(u.bytes));
+        self.queue_messages.set(g(u.messages));
+        self.queue_max_bytes.set(g(u.max_bytes));
+        self.queue_max_messages.set(g(u.max_messages));
+        self.queue_refusing.set(i64::from(u.refusing));
+        self.queue_oldest_seconds
+            .set(u.oldest_arrival.map_or(0, |a| (now_ms - a).max(0) / 1000));
+    }
+
+    /// Counts an error by kind.
+    pub fn error(&self, kind: &str) {
+        inc(&self.errors, &[("kind", kind)]);
+    }
+}

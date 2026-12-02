@@ -11,6 +11,7 @@ listen = "[::]:9090"
 
 [queue]
 hostname = "mx.example.org"
+domains = ["example.org"]
 listen = "[::]:2525"
 proxy_protocol = { trusted = ["10.0.0.0/8"] }
 tls = { cert = "/run/tls/tls.crt", key = "/run/tls/tls.key", require = true }
@@ -46,7 +47,6 @@ require = { spf_domain = "duck.com", dkim_domain = "duck.com" }
 [queue.api]
 listen = "[::]:8080"
 public_url = "https://hopmail.example.org"
-domains = ["example.org"]
 bitwarden_addy = true
 web_ui = true
 

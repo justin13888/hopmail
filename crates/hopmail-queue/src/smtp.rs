@@ -1,0 +1,1197 @@
+//! The SMTP server on port 25: one task per session, a state machine over smtp-proto's parser.
+//!
+//! Every check runs at the earliest command that has the information (README, "Policy"), and
+//! every refusal happens inside the session, so the sender's own server reports it: hopmail never
+//! bounces. A message streams through the bare-CR/LF guard, the DKIM body hasher and the sealer
+//! into the spool; nothing readable is written and memory per session stays bounded.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hopmail_core::config::{ClassConfig, ClassKind, Mode, QueueConfig};
+use hopmail_core::hash::HashKey;
+use hopmail_core::id::MessageId;
+use hopmail_core::seal::{Meta, Recipients, SealedRecipient, Sealer};
+use hopmail_core::telemetry::kind;
+use smtp_proto::request::receiver::{BdatReceiver, DataReceiver, RequestReceiver};
+use smtp_proto::{Error as ProtoError, Request};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{Instrument as _, debug, info, warn};
+
+use crate::aliases::{Aliases, Resolution, resolve};
+use crate::auth::{Accumulator, Envelope, Spf, Verify};
+use crate::limits::{Limiter, Source, in_networks};
+use crate::metrics::{QueueMetrics, inc};
+use crate::model::{AliasState, now_ms, rfc3339};
+use crate::spool::{Admission, Draft, Spool};
+
+/// The header section must end within this many bytes; DKIM needs it in memory.
+const MAX_HEADER_BYTES: usize = 1 << 20;
+/// Protocol errors tolerated before the session is closed.
+const MAX_ERRORS: u32 = 10;
+
+/// What downstream answered in proxy mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForwardOutcome {
+    /// Downstream's final reply, relayed to the sender as-is.
+    Reply {
+        /// SMTP code.
+        code: u16,
+        /// Enhanced status, e.g. `2.0.0`.
+        enhanced: String,
+        /// Reply text.
+        text: String,
+    },
+    /// Downstream couldn't be reached or didn't answer in time.
+    Unavailable(String),
+}
+
+/// Hands a sealed message to the drain during the session (modes `proxy`, `proxy-then-queue`).
+pub trait Forward: Send + Sync + 'static {
+    /// Sends the sealed file at `path` and returns downstream's verdict.
+    fn forward<'a>(
+        &'a self,
+        id: MessageId,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = ForwardOutcome> + Send + 'a>>;
+}
+
+/// Everything sessions share.
+pub struct Context {
+    /// The `[queue]` config.
+    pub cfg: Arc<QueueConfig>,
+    /// The spool.
+    pub spool: Spool,
+    /// Alias rules.
+    pub aliases: Aliases,
+    /// In-memory limits.
+    pub limiter: Limiter,
+    /// SPF/DKIM/DMARC/ARC.
+    pub verify: Arc<dyn Verify>,
+    /// Metrics.
+    pub metrics: QueueMetrics,
+    /// Keys addresses are hashed under.
+    pub hash: HashKey,
+    /// Keys messages are sealed to.
+    pub seal: Recipients,
+    /// STARTTLS, if configured.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// The drain, for proxy modes.
+    pub forward: Option<Arc<dyn Forward>>,
+}
+
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("smtp::Context")
+            .field("hostname", &self.cfg.hostname)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Context {
+    fn class(&self, name: &str) -> Option<&ClassConfig> {
+        self.cfg
+            .classes
+            .iter()
+            .find(|c| c.name == name && c.kind == ClassKind::Handoff)
+    }
+}
+
+/// Accepts connections until `shutdown` fires, then waits for open sessions to end (each is
+/// bounded by the idle timeout).
+pub async fn serve(
+    ctx: Arc<Context>,
+    listener: TcpListener,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    let ctx = Arc::clone(&ctx);
+                    let span = tracing::info_span!("session", session = %ulid::Ulid::new(), peer = %peer.ip());
+                    let stop = shutdown.clone();
+                    tasks.spawn(async move { connection(ctx, stream, peer, stop).await }.instrument(span));
+                }
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+    info!(
+        open = tasks.len(),
+        "SMTP listener stopped; waiting for open sessions"
+    );
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn connection(
+    ctx: Arc<Context>,
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let mut ip = peer.ip();
+    if let Some(pp) = &ctx.cfg.proxy_protocol {
+        if !in_networks(peer.ip(), &pp.trusted) {
+            inc(&ctx.metrics.connections, &[("result", "untrusted_proxy")]);
+            warn!("connection from outside proxy_protocol.trusted; closing");
+            return;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::proxy_protocol::read_header(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(Some(client))) => ip = client,
+            Ok(Ok(None)) => return, // a proxy health check
+            Ok(Err(e)) => {
+                inc(&ctx.metrics.connections, &[("result", "bad_proxy_header")]);
+                warn!(error = %e, "bad PROXY header; closing");
+                return;
+            }
+            Err(_) => return,
+        }
+        tracing::Span::current().record("peer", tracing::field::display(ip));
+    }
+    let slot = match ctx.limiter.connect(Source::of(ip)) {
+        Ok(slot) => slot,
+        Err(why) => {
+            inc(&ctx.metrics.connections, &[("result", why.as_str())]);
+            debug!(reason = why.as_str(), "connection refused");
+            let _ = stream
+                .write_all(
+                    format!(
+                        "421 4.7.0 {} Too many connections, try again later\r\n",
+                        ctx.cfg.hostname
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            return;
+        }
+    };
+    inc(&ctx.metrics.connections, &[("result", "accepted")]);
+    ctx.metrics.sessions_active.inc();
+    let mut session = Session::new(Arc::clone(&ctx), ip);
+    let outcome = session.run(Box::new(stream), shutdown).await;
+    inc(
+        &ctx.metrics.tls,
+        &[("version", session.tls_version.as_deref().unwrap_or("none"))],
+    );
+    if let Some(draft) = session.draft.take() {
+        draft.abort().await;
+    }
+    ctx.metrics.sessions_active.dec();
+    drop(slot);
+    debug!(?outcome, "session ended");
+}
+
+/// A byte stream: plain TCP before STARTTLS, TLS after.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+#[derive(Debug)]
+enum Ended {
+    Quit,
+    Closed,
+    Idle,
+    Errors,
+    Shutdown,
+    Io(#[expect(dead_code, reason = "read through Debug in the session-end log")] String),
+}
+
+enum Phase {
+    Command,
+    Data(DataReceiver),
+    Bdat(BdatReceiver),
+    /// BDAT after a refused transaction: discard the chunk.
+    BdatDiscard(BdatReceiver),
+}
+
+struct Rcpt {
+    original: String,
+    target: String,
+    alias_email: String,
+    state: AliasState,
+    note: Option<String>,
+    system: bool,
+    hash: String,
+}
+
+struct Tx {
+    from: String,
+    sender_domain_hash: String,
+    spf: Spf,
+    rcpts: Vec<Rcpt>,
+    /// `direct`, or a handoff class name: one kind per message.
+    class: Option<String>,
+    /// Handoff recipients whose sender proof must come from DKIM at end of DATA.
+    needs_dkim: Option<String>,
+}
+
+/// The stream state of one message body.
+struct Body {
+    sealer: Sealer,
+    auth: Accumulator,
+    size: u64,
+    oversize: bool,
+    bare_eol: bool,
+    last: u8,
+    header_end: bool,
+    header_tail: Vec<u8>,
+    header_overflow: bool,
+    io_error: Option<String>,
+}
+
+struct Session {
+    ctx: Arc<Context>,
+    ip: IpAddr,
+    helo: Option<String>,
+    tls_version: Option<String>,
+    tx: Option<Tx>,
+    body: Option<Body>,
+    draft: Option<Draft>,
+    out: Vec<u8>,
+    errors: u32,
+    /// Set when the reply to STARTTLS has been queued; the upgrade happens after it's flushed.
+    starttls: bool,
+    quit: bool,
+    /// The tarpit delay to apply before the next flush (unknown recipients).
+    delay: Duration,
+    disconnect: bool,
+}
+
+fn reply(out: &mut Vec<u8>, code: u16, enhanced: &str, text: &str) {
+    out.extend_from_slice(format!("{code} {enhanced} {text}\r\n").as_bytes());
+}
+
+impl Session {
+    fn new(ctx: Arc<Context>, ip: IpAddr) -> Self {
+        Self {
+            ctx,
+            ip,
+            helo: None,
+            tls_version: None,
+            tx: None,
+            body: None,
+            draft: None,
+            out: Vec::with_capacity(512),
+            errors: 0,
+            starttls: false,
+            quit: false,
+            delay: Duration::ZERO,
+            disconnect: false,
+        }
+    }
+
+    fn refuse(
+        &mut self,
+        stage: &'static str,
+        code: u16,
+        enhanced: &str,
+        text: &str,
+        reason: &'static str,
+    ) {
+        inc(
+            &self.ctx.metrics.refusals,
+            &[
+                ("stage", stage),
+                ("code", &code.to_string()),
+                ("reason", reason),
+            ],
+        );
+        debug!(stage, code, reason, "refused");
+        reply(&mut self.out, code, enhanced, text);
+    }
+
+    async fn run(
+        &mut self,
+        mut stream: Box<dyn Io>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Ended {
+        let host = self.ctx.cfg.hostname.clone();
+        self.out
+            .extend_from_slice(format!("220 {host} ESMTP hopmail\r\n").as_bytes());
+        let mut rx = RequestReceiver::default();
+        let mut phase = Phase::Command;
+        let mut buf = vec![0u8; 16 * 1024];
+        let idle = self.ctx.cfg.limits.idle_timeout.get();
+        loop {
+            if let Err(e) = self.flush(&mut stream).await {
+                return Ended::Io(e.to_string());
+            }
+            if self.quit {
+                return Ended::Quit;
+            }
+            if self.disconnect {
+                return Ended::Errors;
+            }
+            if self.starttls {
+                self.starttls = false;
+                let Some(cfg) = self.ctx.tls.clone() else {
+                    return Ended::Io("no TLS config".into());
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
+                    tokio_rustls::TlsAcceptor::from(cfg).accept(stream),
+                )
+                .await
+                {
+                    Ok(Ok(tls)) => {
+                        let (_, conn) = tls.get_ref();
+                        let version = conn
+                            .protocol_version()
+                            .map_or_else(|| "unknown".into(), |v| format!("{v:?}"));
+                        let suite = conn
+                            .negotiated_cipher_suite()
+                            .map(|s| format!("{:?}", s.suite()))
+                            .unwrap_or_default();
+                        let group = conn
+                            .negotiated_key_exchange_group()
+                            .map(|g| format!("{:?}", g.name()))
+                            .unwrap_or_default();
+                        debug!(%version, %suite, %group, "STARTTLS done");
+                        self.tls_version =
+                            Some(format!("{version} {suite} {group}").trim().to_owned());
+                        stream = Box::new(tls);
+                    }
+                    Ok(Err(e)) => {
+                        debug!(error = %e, "TLS handshake failed");
+                        inc(
+                            &self.ctx.metrics.refusals,
+                            &[
+                                ("stage", "starttls"),
+                                ("code", "0"),
+                                ("reason", "handshake"),
+                            ],
+                        );
+                        return Ended::Io(e.to_string());
+                    }
+                    Err(_) => return Ended::Idle,
+                }
+                // RFC 3207: forget everything learned before TLS, and anything pipelined after
+                // STARTTLS (that's the command-injection attack); `rx` is rebuilt for the same reason.
+                self.helo = None;
+                self.tx = None;
+                rx = RequestReceiver::default();
+                phase = Phase::Command;
+                continue;
+            }
+            let between_messages = matches!(phase, Phase::Command) && self.body.is_none();
+            let read = tokio::select! {
+                r = tokio::time::timeout(idle, stream.read(&mut buf)) => r,
+                _ = shutdown.changed(), if between_messages => {
+                    reply(&mut self.out, 421, "4.3.2", &format!("{host} Shutting down, try again later"));
+                    let _ = self.flush(&mut stream).await;
+                    return Ended::Shutdown;
+                }
+            };
+            let n = match read {
+                Ok(Ok(0)) => return Ended::Closed,
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Ended::Io(e.to_string()),
+                Err(_) => {
+                    reply(
+                        &mut self.out,
+                        421,
+                        "4.4.2",
+                        &format!("{host} Idle timeout, closing"),
+                    );
+                    let _ = self.flush(&mut stream).await;
+                    return Ended::Idle;
+                }
+            };
+            let mut it = buf[..n].iter();
+            loop {
+                match &mut phase {
+                    Phase::Command => match rx.ingest(&mut it) {
+                        Ok(req) => {
+                            let req = req.into_owned();
+                            if let Some(next) = self.command(req).await {
+                                phase = next;
+                            }
+                            if self.starttls || self.quit || self.disconnect {
+                                break; // anything after these is discarded
+                            }
+                        }
+                        Err(ProtoError::NeedsMoreData { .. }) => break,
+                        Err(e) => {
+                            self.protocol_error(&e);
+                            if self.disconnect {
+                                break;
+                            }
+                        }
+                    },
+                    Phase::Data(dr) => {
+                        let mut chunk = Vec::with_capacity(it.len());
+                        let done = dr.ingest(&mut it, &mut chunk);
+                        self.consume(&chunk).await;
+                        if done {
+                            phase = Phase::Command;
+                            self.end_of_data().await;
+                        } else {
+                            break;
+                        }
+                    }
+                    Phase::Bdat(br) => {
+                        let mut chunk = Vec::with_capacity(it.len());
+                        let done = br.ingest(&mut it, &mut chunk);
+                        self.consume(&chunk).await;
+                        if done {
+                            let last = br.is_last;
+                            phase = Phase::Command;
+                            if last {
+                                self.end_of_data().await;
+                            } else {
+                                let size = self.body.as_ref().map_or(0, |b| b.size);
+                                reply(
+                                    &mut self.out,
+                                    250,
+                                    "2.0.0",
+                                    &format!("{size} octets received"),
+                                );
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    Phase::BdatDiscard(br) => {
+                        let mut sink = Vec::new();
+                        if br.ingest(&mut it, &mut sink) {
+                            phase = Phase::Command;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush(&mut self, stream: &mut Box<dyn Io>) -> std::io::Result<()> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(std::mem::take(&mut self.delay)).await;
+        }
+        if !self.out.is_empty() {
+            stream.write_all(&self.out).await?;
+            stream.flush().await?;
+            self.out.clear();
+        }
+        Ok(())
+    }
+
+    fn protocol_error(&mut self, e: &ProtoError) {
+        self.errors += 1;
+        let (code, enh, text, reason) = match e {
+            ProtoError::UnknownCommand => (
+                500,
+                "5.5.1",
+                "Command unrecognized".to_owned(),
+                "unknown_command",
+            ),
+            ProtoError::InvalidSenderAddress => (
+                501,
+                "5.1.7",
+                "Bad sender address syntax".to_owned(),
+                "bad_sender",
+            ),
+            ProtoError::InvalidRecipientAddress => (
+                501,
+                "5.1.3",
+                "Bad recipient address syntax".to_owned(),
+                "bad_recipient",
+            ),
+            ProtoError::SyntaxError { syntax } => {
+                (501, "5.5.2", format!("Syntax: {syntax}"), "syntax")
+            }
+            ProtoError::InvalidParameter { param } => (
+                501,
+                "5.5.4",
+                format!("Invalid parameter {param}"),
+                "bad_param",
+            ),
+            ProtoError::UnsupportedParameter { .. } => (
+                504,
+                "5.5.4",
+                "Unsupported parameter".to_owned(),
+                "unsupported_param",
+            ),
+            ProtoError::ResponseTooLong => {
+                (500, "5.5.6", "Line too long".to_owned(), "line_too_long")
+            }
+            ProtoError::NeedsMoreData { .. } | ProtoError::InvalidResponse { .. } => {
+                (500, "5.5.1", "Syntax error".to_owned(), "syntax")
+            }
+        };
+        self.refuse("command", code, enh, &text, reason);
+        if self.errors >= MAX_ERRORS {
+            reply(
+                &mut self.out,
+                421,
+                "4.7.0",
+                &format!("{} Too many errors, closing", self.ctx.cfg.hostname),
+            );
+            self.disconnect = true;
+        }
+    }
+
+    async fn command(&mut self, req: Request<String>) -> Option<Phase> {
+        let host = self.ctx.cfg.hostname.clone();
+        match req {
+            Request::Ehlo { host: client } => {
+                self.helo = Some(client);
+                self.tx = None;
+                let l = &self.ctx.cfg.limits;
+                let mut caps = vec![
+                    host.clone(),
+                    format!("SIZE {}", l.max_message_size.bytes()),
+                    "PIPELINING".into(),
+                    "8BITMIME".into(),
+                    "SMTPUTF8".into(),
+                    "ENHANCEDSTATUSCODES".into(),
+                    "CHUNKING".into(),
+                ];
+                if self.ctx.tls.is_some() && self.tls_version.is_none() {
+                    caps.push("STARTTLS".into());
+                }
+                let last = caps.len() - 1;
+                for (i, c) in caps.iter().enumerate() {
+                    let sep = if i == last { ' ' } else { '-' };
+                    self.out
+                        .extend_from_slice(format!("250{sep}{c}\r\n").as_bytes());
+                }
+            }
+            Request::Helo { host: client } => {
+                self.helo = Some(client);
+                self.tx = None;
+                reply(&mut self.out, 250, "2.0.0", &host);
+            }
+            Request::Lhlo { .. } => {
+                self.refuse("ehlo", 500, "5.5.1", "This is SMTP, not LMTP", "lhlo");
+            }
+            Request::StartTls => {
+                if self.ctx.tls.is_none() || self.tls_version.is_some() {
+                    self.refuse(
+                        "starttls",
+                        454,
+                        "4.7.0",
+                        "TLS not available",
+                        "tls_unavailable",
+                    );
+                } else {
+                    reply(&mut self.out, 220, "2.0.0", "Ready to start TLS");
+                    self.starttls = true;
+                }
+            }
+            Request::Mail { from } => self.mail(from).await,
+            Request::Rcpt { to } => self.rcpt(&to.address).await,
+            Request::Data => return self.data(false, 0, false).await,
+            Request::Bdat {
+                chunk_size,
+                is_last,
+            } => return self.data(true, chunk_size, is_last).await,
+            Request::Rset => {
+                self.reset().await;
+                reply(&mut self.out, 250, "2.0.0", "Reset");
+            }
+            Request::Noop { .. } => reply(&mut self.out, 250, "2.0.0", "OK"),
+            Request::Quit => {
+                reply(&mut self.out, 221, "2.0.0", &format!("{host} Bye"));
+                self.quit = true;
+            }
+            Request::Vrfy { .. } => reply(&mut self.out, 252, "2.5.0", "Cannot verify"),
+            Request::Expn { .. }
+            | Request::Help { .. }
+            | Request::Etrn { .. }
+            | Request::Atrn { .. }
+            | Request::Burl { .. } => {
+                self.refuse(
+                    "command",
+                    502,
+                    "5.5.1",
+                    "Command not implemented",
+                    "not_implemented",
+                );
+            }
+            Request::Auth { .. } => self.refuse(
+                "command",
+                503,
+                "5.5.1",
+                "AUTH not available: this server only receives",
+                "auth",
+            ),
+        }
+        None
+    }
+
+    async fn reset(&mut self) {
+        self.tx = None;
+        self.body = None;
+        if let Some(d) = self.draft.take() {
+            d.abort().await;
+        }
+    }
+
+    async fn mail(&mut self, from: smtp_proto::MailFrom<String>) {
+        if self.helo.is_none() {
+            return self.refuse("mail", 503, "5.5.1", "Send EHLO first", "no_helo");
+        }
+        if self.tx.is_some() {
+            return self.refuse("mail", 503, "5.5.1", "Nested MAIL command", "nested_mail");
+        }
+        let cfg = &self.ctx.cfg;
+        if let Some(tls) = &cfg.tls
+            && tls.require
+            && self.tls_version.is_none()
+            && !in_networks(self.ip, &tls.exempt)
+        {
+            return self.refuse(
+                "mail",
+                530,
+                "5.7.0",
+                "Must issue a STARTTLS command first",
+                "tls_required",
+            );
+        }
+        let declared = from.size as u64;
+        if declared > cfg.limits.max_message_size.bytes() {
+            return self.refuse("mail", 552, "5.3.4", "Message too big", "declared_size");
+        }
+        let sender_domain = from.address.rsplit_once('@').map_or_else(
+            || self.helo.clone().unwrap_or_default(),
+            |(_, d)| d.to_owned(),
+        );
+        let sender_domain_hash = self.ctx.hash.domain(&sender_domain);
+        match self.ctx.spool.admit(&[], &sender_domain_hash, declared) {
+            Admission::Ok => {}
+            Admission::Full => {
+                return self.refuse(
+                    "mail",
+                    452,
+                    "4.3.1",
+                    "Insufficient system storage, try again later",
+                    "queue_full",
+                );
+            }
+            Admission::SenderShare => {
+                return self.refuse(
+                    "mail",
+                    452,
+                    "4.3.1",
+                    "Too much queued from your domain, try again later",
+                    "sender_share",
+                );
+            }
+            Admission::RecipientShare => {}
+        }
+        let helo = self.helo.clone().unwrap_or_default();
+        let spf = self
+            .ctx
+            .verify
+            .spf(Envelope {
+                ip: self.ip,
+                helo: &helo,
+                mail_from: &from.address,
+            })
+            .await;
+        inc(
+            &self.ctx.metrics.auth,
+            &[("method", "spf"), ("result", spf.result)],
+        );
+        self.tx = Some(Tx {
+            from: from.address,
+            sender_domain_hash,
+            spf,
+            rcpts: Vec::new(),
+            class: None,
+            needs_dkim: None,
+        });
+        reply(&mut self.out, 250, "2.1.0", "Sender OK");
+    }
+
+    async fn rcpt(&mut self, address: &str) {
+        let Some(tx) = &self.tx else {
+            return self.refuse("rcpt", 503, "5.5.1", "Need MAIL first", "no_mail");
+        };
+        if tx.rcpts.len() >= self.ctx.cfg.limits.max_recipients {
+            return self.refuse(
+                "rcpt",
+                452,
+                "4.5.3",
+                "Too many recipients",
+                "too_many_rcpts",
+            );
+        }
+        let cfg = Arc::clone(&self.ctx.cfg);
+        let store = self.ctx.aliases.store().clone();
+        let addr = address.to_owned();
+        let res = store
+            .run(move |s| {
+                resolve(
+                    s,
+                    &addr,
+                    &cfg.domains,
+                    &cfg.hostname,
+                    cfg.default_target.as_deref(),
+                    now_ms(),
+                )
+            })
+            .await;
+        let (alias, target) = match res {
+            Ok(Resolution::Accept { alias, target }) => (alias, target),
+            Ok(Resolution::TryLater(why)) => {
+                return self.refuse("rcpt", 450, "4.2.1", "Mailbox temporarily unavailable", why);
+            }
+            Ok(Resolution::Refuse(why)) => {
+                // One answer for every refusal, so the reply can't be used to probe alias states.
+                self.refuse("rcpt", 550, "5.1.1", "Recipient address rejected", why);
+                if why == "unknown" || why == "syntax" {
+                    if let Some(d) = self.ctx.limiter.unknown_recipient(Source::of(self.ip)) {
+                        self.delay = d;
+                    } else {
+                        reply(
+                            &mut self.out,
+                            421,
+                            "4.7.0",
+                            &format!(
+                                "{} Too many unknown recipients, closing",
+                                self.ctx.cfg.hostname
+                            ),
+                        );
+                        self.disconnect = true;
+                    }
+                }
+                return;
+            }
+            Err(e) => {
+                self.ctx.metrics.error(kind::STATE_DB);
+                tracing::error!(kind = kind::STATE_DB, error = %e, "recipient lookup failed");
+                return self.refuse("rcpt", 451, "4.3.0", "Temporary lookup failure", "state_db");
+            }
+        };
+        // One class of recipient per message, so a handoff check failing at end of DATA never
+        // takes a `direct` recipient down with it. Senders retry the rest in a new transaction.
+        let class = if alias.class == "system" {
+            "direct".to_owned()
+        } else {
+            alias.class.clone()
+        };
+        let tx = self.tx.as_ref().expect("checked above");
+        if tx.class.as_ref().is_some_and(|c| *c != class) {
+            return self.refuse(
+                "rcpt",
+                452,
+                "4.5.3",
+                "One kind of recipient per message, try this one separately",
+                "mixed_class",
+            );
+        }
+        let mut needs_dkim = None;
+        if class != "direct" {
+            let Some(c) = self.ctx.class(&class) else {
+                tracing::error!(class = %class, "alias names a class that isn't configured; refusing");
+                return self.refuse(
+                    "rcpt",
+                    451,
+                    "4.3.0",
+                    "Temporary configuration problem",
+                    "unknown_class",
+                );
+            };
+            let spf_ok = c
+                .require
+                .spf_domain
+                .as_deref()
+                .is_some_and(|d| tx.spf.passes_for(d));
+            if !spf_ok {
+                match &c.require.dkim_domain {
+                    Some(d) => needs_dkim = Some(d.clone()),
+                    None => {
+                        return self.refuse(
+                            "rcpt",
+                            550,
+                            "5.7.1",
+                            "Sender not authorized for this recipient",
+                            "handoff",
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(rate) = alias.rate.as_deref().and_then(|r| r.parse().ok())
+            && !self.ctx.limiter.alias_rate(&alias.id, rate)
+        {
+            return self.refuse(
+                "rcpt",
+                450,
+                "4.2.1",
+                "Mailbox temporarily unavailable",
+                "alias_rate",
+            );
+        }
+        let hash = self.ctx.hash.address(&alias.email);
+        if self
+            .ctx
+            .spool
+            .admit(std::slice::from_ref(&hash), &tx.sender_domain_hash, 0)
+            == Admission::RecipientShare
+        {
+            return self.refuse(
+                "rcpt",
+                452,
+                "4.2.2",
+                "Mailbox full, try again later",
+                "rcpt_share",
+            );
+        }
+        let tx = self.tx.as_mut().expect("checked above");
+        tx.class = Some(class);
+        if needs_dkim.is_some() {
+            tx.needs_dkim = needs_dkim;
+        }
+        tx.rcpts.push(Rcpt {
+            original: address.to_owned(),
+            target,
+            alias_email: alias.email.clone(),
+            state: alias.state,
+            note: alias.sealed_note.clone(),
+            system: alias.class == "system",
+            hash,
+        });
+        reply(&mut self.out, 250, "2.1.5", "Recipient OK");
+    }
+
+    async fn data(&mut self, bdat: bool, chunk: usize, last: bool) -> Option<Phase> {
+        let ready = self.tx.as_ref().is_some_and(|t| !t.rcpts.is_empty());
+        if !ready {
+            if bdat {
+                self.refuse("data", 503, "5.5.1", "No valid recipients", "no_rcpt");
+                return Some(Phase::BdatDiscard(BdatReceiver::new(chunk, last)));
+            }
+            self.refuse("data", 503, "5.5.1", "No valid recipients", "no_rcpt");
+            return None;
+        }
+        if self.body.is_none() {
+            let sealer = match self.ctx.seal.sealer() {
+                Ok(s) => s,
+                Err(e) => {
+                    self.ctx.metrics.error(kind::SEAL);
+                    tracing::error!(kind = kind::SEAL, error = %e, "can't start sealing");
+                    self.refuse("data", 451, "4.3.0", "Temporary local problem", "seal");
+                    return bdat.then(|| Phase::BdatDiscard(BdatReceiver::new(chunk, last)));
+                }
+            };
+            match self.ctx.spool.begin().await {
+                Ok(d) => self.draft = Some(d),
+                Err(e) => {
+                    self.ctx.metrics.error(kind::SPOOL_IO);
+                    tracing::error!(kind = kind::SPOOL_IO, error = %e, "can't start a spool file");
+                    self.refuse("data", 451, "4.3.0", "Temporary local problem", "spool");
+                    return bdat.then(|| Phase::BdatDiscard(BdatReceiver::new(chunk, last)));
+                }
+            }
+            self.body = Some(Body {
+                sealer,
+                auth: Accumulator::new(),
+                size: 0,
+                oversize: false,
+                bare_eol: false,
+                last: b'\n',
+                header_end: false,
+                header_tail: Vec::new(),
+                header_overflow: false,
+                io_error: None,
+            });
+        }
+        if bdat {
+            Some(Phase::Bdat(BdatReceiver::new(chunk, last)))
+        } else {
+            reply(
+                &mut self.out,
+                354,
+                "2.0.0",
+                "End data with <CR><LF>.<CR><LF>",
+            );
+            Some(Phase::Data(DataReceiver::new()))
+        }
+    }
+
+    /// Feeds message bytes through the checks and the sealer into the draft.
+    async fn consume(&mut self, chunk: &[u8]) {
+        let max = self.ctx.cfg.limits.max_message_size.bytes();
+        let Some(body) = self.body.as_mut() else {
+            return;
+        };
+        if chunk.is_empty() || body.oversize || body.bare_eol || body.io_error.is_some() {
+            body.size += chunk.len() as u64;
+            body.oversize |= body.size > max;
+            return;
+        }
+        // Bare CR or LF: refused, against SMTP smuggling and because downstream would read the
+        // line endings differently from us.
+        let mut prev = body.last;
+        for &b in chunk {
+            if (b == b'\n' && prev != b'\r') || (prev == b'\r' && b != b'\n') {
+                body.bare_eol = true;
+                break;
+            }
+            prev = b;
+        }
+        body.last = prev;
+        body.size += chunk.len() as u64;
+        if body.size > max {
+            body.oversize = true;
+        }
+        if !body.header_end {
+            body.header_tail.extend_from_slice(chunk);
+            if body.header_tail.windows(4).any(|w| w == b"\r\n\r\n") {
+                body.header_end = true;
+                body.header_tail = Vec::new();
+            } else if body.header_tail.len() > MAX_HEADER_BYTES {
+                body.header_overflow = true;
+            } else if body.header_tail.len() > 3 {
+                let keep = body.header_tail.split_off(body.header_tail.len() - 3);
+                // Only the last three bytes matter for spotting a boundary across chunks; the
+                // total length is tracked by `size` while the header hasn't ended.
+                body.header_tail = keep;
+                if body.size > MAX_HEADER_BYTES as u64 {
+                    body.header_overflow = true;
+                }
+            }
+        }
+        if body.bare_eol || body.oversize || body.header_overflow {
+            return;
+        }
+        body.auth.write(chunk);
+        if let Err(e) = body.sealer.write(chunk) {
+            body.io_error = Some(e.to_string());
+            return;
+        }
+        let ct = body.sealer.take();
+        if let Some(d) = self.draft.as_mut()
+            && let Err(e) = d.write(&ct).await
+        {
+            body.io_error = Some(e.to_string());
+        }
+    }
+
+    async fn end_of_data(&mut self) {
+        let Some(body) = self.body.take() else { return };
+        let Some(tx) = self.tx.take() else { return };
+        let Some(mut draft) = self.draft.take() else {
+            return;
+        };
+        let fail = |s: &mut Self, code, enh, text, reason| {
+            s.refuse("data", code, enh, text, reason);
+        };
+        if let Some(e) = &body.io_error {
+            draft.abort().await;
+            self.ctx.metrics.error(kind::SPOOL_IO);
+            tracing::error!(kind = kind::SPOOL_IO, error = %e, "writing the sealed message failed");
+            return fail(self, 451, "4.3.0", "Temporary local problem", "spool");
+        }
+        if body.bare_eol {
+            draft.abort().await;
+            return fail(
+                self,
+                550,
+                "5.6.0",
+                "Bare CR or LF in message; use CRLF line endings",
+                "bare_eol",
+            );
+        }
+        if body.oversize {
+            draft.abort().await;
+            return fail(self, 552, "5.3.4", "Message too big", "size");
+        }
+        if body.header_overflow {
+            draft.abort().await;
+            return fail(self, 552, "5.3.4", "Header section too big", "header_size");
+        }
+        let helo = self.helo.clone().unwrap_or_default();
+        let env = Envelope {
+            ip: self.ip,
+            helo: &helo,
+            mail_from: &tx.from,
+        };
+        let verdict = self.ctx.verify.verify(env, &tx.spf, body.auth).await;
+        for (method, result) in &verdict.results {
+            inc(
+                &self.ctx.metrics.auth,
+                &[("method", method), ("result", result)],
+            );
+        }
+        if verdict.dmarc_reject && self.ctx.cfg.auth.enforce_dmarc_reject {
+            draft.abort().await;
+            return fail(
+                self,
+                550,
+                "5.7.1",
+                "Rejected by the sender domain's DMARC policy",
+                "dmarc",
+            );
+        }
+        let mut handoff = None;
+        if let Some(class) = tx.class.as_deref().filter(|c| *c != "direct") {
+            if let Some(dkim_domain) = &tx.needs_dkim {
+                if !verdict.dkim_passes_for(dkim_domain) {
+                    draft.abort().await;
+                    return fail(
+                        self,
+                        550,
+                        "5.7.1",
+                        "Sender not authorized for this recipient",
+                        "handoff",
+                    );
+                }
+                handoff = Some(format!("class={class}; dkim={dkim_domain}"));
+            } else {
+                handoff = Some(format!("class={class}; spf={}", tx.spf.domain));
+            }
+        }
+        let hashes: Vec<String> = tx.rcpts.iter().map(|r| r.hash.clone()).collect();
+        if self.ctx.cfg.mode != Mode::Proxy
+            && self
+                .ctx
+                .spool
+                .admit(&hashes, &tx.sender_domain_hash, body.size)
+                != Admission::Ok
+        {
+            draft.abort().await;
+            return fail(
+                self,
+                452,
+                "4.3.1",
+                "Insufficient system storage, try again later",
+                "queue_full",
+            );
+        }
+        let meta = Meta {
+            id: draft.id(),
+            received_at: rfc3339(now_ms()),
+            received_by: self.ctx.cfg.hostname.clone(),
+            client_ip: self.ip.to_string(),
+            helo,
+            tls: self.tls_version.clone(),
+            mail_from: tx.from.clone(),
+            recipients: tx
+                .rcpts
+                .iter()
+                .map(|r| SealedRecipient {
+                    original: r.original.clone(),
+                    target: r.target.clone(),
+                    state: r.state.as_str().to_owned(),
+                    note: r.note.clone(),
+                })
+                .collect(),
+            authentication_results: verdict.header.clone(),
+            handoff,
+        };
+        let size = body.size;
+        let tail = match body.sealer.finish(&meta) {
+            Ok(t) => t,
+            Err(e) => {
+                draft.abort().await;
+                self.ctx.metrics.error(kind::SEAL);
+                tracing::error!(kind = kind::SEAL, error = %e, "sealing failed");
+                return fail(self, 451, "4.3.0", "Temporary local problem", "seal");
+            }
+        };
+        if let Err(e) = draft.write(&tail).await {
+            draft.abort().await;
+            self.ctx.metrics.error(kind::SPOOL_IO);
+            tracing::error!(kind = kind::SPOOL_IO, error = %e, "writing the sealed message failed");
+            return fail(self, 451, "4.3.0", "Temporary local problem", "spool");
+        }
+        let id = draft.id();
+        let span = tracing::info_span!("message", msg = %id);
+        async {
+            if matches!(self.ctx.cfg.mode, Mode::Proxy | Mode::ProxyThenQueue) {
+                match self.proxy(&mut draft).await {
+                    Some(r) => {
+                        draft.abort().await;
+                        if let ForwardOutcome::Reply { code, enhanced, text } = r {
+                            if (200..300).contains(&code) {
+                                self.accepted(&tx, size, "proxy").await;
+                            } else {
+                                inc(&self.ctx.metrics.refusals, &[("stage", "data"), ("code", &code.to_string()), ("reason", "downstream")]);
+                            }
+                            reply(&mut self.out, code, &enhanced, &text);
+                        }
+                        return;
+                    }
+                    None if self.ctx.cfg.mode == Mode::Proxy => {
+                        draft.abort().await;
+                        return fail(self, 451, "4.4.1", "Downstream unavailable, try again later", "downstream_unavailable");
+                    }
+                    None => {} // proxy-then-queue: fall through to queueing
+                }
+            }
+            match self.ctx.spool.commit(draft, hashes, tx.sender_domain_hash.clone()).await {
+                Ok(id) => {
+                    self.accepted(&tx, size, "queue").await;
+                    info!(size, rcpts = tx.rcpts.len(), "queued");
+                    reply(&mut self.out, 250, "2.0.0", &format!("Queued as {id}"));
+                }
+                Err(e) => {
+                    self.ctx.metrics.error(kind::SPOOL_IO);
+                    tracing::error!(kind = kind::SPOOL_IO, error = %e, "committing to the spool failed");
+                    fail(self, 451, "4.3.0", "Temporary local problem", "spool");
+                }
+            }
+        }
+        .instrument(span)
+        .await;
+    }
+
+    /// Forwards during the session. `None` means downstream was unavailable.
+    async fn proxy(&mut self, draft: &mut Draft) -> Option<ForwardOutcome> {
+        let fwd = self.ctx.forward.clone()?;
+        if let Err(e) = draft.sync().await {
+            tracing::error!(kind = kind::SPOOL_IO, error = %e, "syncing the proxy draft failed");
+            return None;
+        }
+        match fwd.forward(draft.id(), draft.path()).await {
+            ForwardOutcome::Unavailable(why) => {
+                let op = if self.ctx.cfg.mode == Mode::ProxyThenQueue {
+                    "proxy_fallback"
+                } else {
+                    "proxy_fail"
+                };
+                inc(&self.ctx.metrics.handoff, &[("op", op)]);
+                warn!(kind = kind::HANDOFF, reason = %why, "downstream unavailable in proxy mode");
+                None
+            }
+            r @ ForwardOutcome::Reply { .. } => {
+                inc(&self.ctx.metrics.handoff, &[("op", "proxy_ok")]);
+                Some(r)
+            }
+        }
+    }
+
+    async fn accepted(&mut self, tx: &Tx, size: u64, mode: &'static str) {
+        inc(&self.ctx.metrics.accepted, &[("mode", mode)]);
+        #[allow(clippy::cast_precision_loss)]
+        self.ctx.metrics.message_size.observe(size as f64);
+        let mut seen = std::collections::HashSet::new();
+        for r in tx.rcpts.iter().filter(|r| !r.system) {
+            if seen.insert(r.alias_email.clone())
+                && let Err(e) = self.ctx.aliases.record_delivery(&r.alias_email).await
+            {
+                warn!(kind = kind::STATE_DB, error = %e, "recording delivery on the alias failed");
+            }
+        }
+    }
+}

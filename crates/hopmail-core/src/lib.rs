@@ -4,7 +4,9 @@
 
 pub mod config;
 pub mod hash;
+pub mod http;
 pub mod id;
+pub mod ops;
 pub mod seal;
 pub mod telemetry;
 pub mod tls;
