@@ -120,7 +120,7 @@ Each check runs at the earliest stage that has its information.
 | RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source | `250`, `450`, `452`, `550`, `421` |
 | DATA | Line endings (bare CR or LF refused, against [SMTP smuggling](https://www.postfix.org/smtp-smuggling.html)); size; SPF, DKIM, DMARC and ARC; handoff authentication; spool limits | `250`, `451`, `452`, `550`, `552` |
 
-DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`); every other result goes inside the seal for downstream. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
+DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`); every other result goes inside the seal for downstream, in the `Authentication-Results` header: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
 
 ## Queue limits
 

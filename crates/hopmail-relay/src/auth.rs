@@ -181,6 +181,47 @@ fn arc_name(r: &DkimResult) -> &'static str {
     dkim_name(r)
 }
 
+fn iprev_name(r: &mail_auth::IprevResult) -> &'static str {
+    match r {
+        mail_auth::IprevResult::Pass => "pass",
+        mail_auth::IprevResult::Fail(_) => "fail",
+        mail_auth::IprevResult::TempError(_) => "temperror",
+        mail_auth::IprevResult::PermError(_) => "permerror",
+        mail_auth::IprevResult::None => "none",
+    }
+}
+
+/// Whether the EHLO name resolves to the client: a comment for the Authentication-Results
+/// header, since no registered method covers it. Recorded for downstream, never enforced.
+async fn helo_matches(auth: &MessageAuthenticator, helo: &str, ip: IpAddr) -> String {
+    let literal = helo
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .map(|h| h.strip_prefix("IPv6:").unwrap_or(h));
+    if let Some(lit) = literal {
+        return match lit.parse::<IpAddr>() {
+            Ok(a) if a == ip => "helo is the client's address literal".into(),
+            _ => "helo is another address literal".into(),
+        };
+    }
+    let none = None::<&mail_auth::NoCache>;
+    let found = match ip {
+        IpAddr::V4(v4) => auth
+            .ipv4_lookup(helo, none)
+            .await
+            .map(|r| r.records.contains(&v4)),
+        IpAddr::V6(v6) => auth
+            .ipv6_lookup(helo, none)
+            .await
+            .map(|r| r.records.contains(&v6)),
+    };
+    match found {
+        Ok(true) => "helo name resolves to the client".into(),
+        Ok(false) => "helo name resolves elsewhere".into(),
+        Err(_) => "helo name doesn't resolve".into(),
+    }
+}
+
 impl Verify for Dns {
     fn spf<'a>(
         &'a self,
@@ -222,6 +263,10 @@ impl Verify for Dns {
                 };
             };
             let msg = streamed.message();
+            let (iprev, helo_note) = tokio::join!(
+                self.auth.verify_iprev(env.ip),
+                helo_matches(&self.auth, env.helo, env.ip)
+            );
             let dkim = self.auth.verify_dkim(&msg).await;
             let arc = self.auth.verify_arc(&msg).await;
             let mail_from_domain = env.mail_from.rsplit_once('@').map_or(env.helo, |(_, d)| d);
@@ -251,7 +296,9 @@ impl Verify for Dns {
                 .with_dkim_results(&dkim, msg.first_from_address())
                 .with_arc_result(&arc, env.ip)
                 .with_dmarc_result(&dmarc)
+                .with_iprev_result(&iprev, env.ip)
                 .to_string();
+            let header = format!("{header} ({helo_note})");
             let header = if spf.clause.is_empty() {
                 header
             } else {
@@ -271,6 +318,7 @@ impl Verify for Dns {
             }
             results.push(("dmarc", dmarc_name(&dmarc.result())));
             results.push(("arc", arc_name(arc.result())));
+            results.push(("iprev", iprev_name(&iprev.result)));
             let dmarc_reject = matches!(dmarc.result(), DmarcResult::Fail(_))
                 && dmarc.policy() == mail_auth::dmarc::Policy::Reject;
             Verdict {
