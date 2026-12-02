@@ -1,0 +1,84 @@
+# Dependencies
+
+Every direct dependency, what it's for, and why it was picked over the alternatives.
+`mise run deps:check` fails when a dependency has no row here, or a row has no dependency.
+
+**Vetting.** Rust crates go through [cargo-vet](https://mozilla.github.io/cargo-vet/) (`supply-chain/`)
+and [cargo-deny](https://embarkstudios.github.io/cargo-deny/) (`deny.toml`: licences, RustSec
+advisories, crates.io only). A crate counts as vetted when an audit imported from Mozilla, Google,
+the Bytecode Alliance, ISRG, Zcash or Embark covers it, or its publisher is trusted here. The trust
+rule: at least two of those organisations already trust the publisher, or the publisher maintains
+the crate's project (rustls, tokio, RustCrypto, Stalwart, age, hickory) or is this project's owner
+(kynos). Everything else is listed as an exemption, the review backlog; STABILIZATION.md says when
+it must be empty.
+
+Web packages install through pnpm, which refuses releases younger than a week
+(`minimumReleaseAge`) and runs no install scripts (`onlyBuiltDependencies: []`).
+
+## Rust
+
+| Crate | Used for | Why this one | Vet |
+|---|---|---|---|
+| age | Sealing every message | The age format with post-quantum hybrid recipients; streaming, so a message is never whole in memory. By str4d, who co-designed age | trusted |
+| age-core | The age stanza type, for key pinning | Comes with age; the drain reads stanzas to refuse unexpected recipients | trusted |
+| base64 | Tokens and ids, JWT segments, sealed alias notes | The ecosystem's standard | exempt |
+| bytes | Zero-copy buffers through SMTP and HTTP | tokio's buffer type; what kynos and reqwest take | exempt |
+| clap | The command line | Derive API, help text from doc comments, env fallbacks | exempt |
+| futures | Stream combinators for spool and push bodies | The ecosystem's standard | trusted |
+| hex | Hash and id rendering | Small, no dependencies | audited |
+| hmac | Keyed hashes of addresses for logs and indexes | RustCrypto | exempt |
+| kynos | Every HTTP server and its OpenAPI 3.1 document; conformance tests | The owner's framework: one place for routes, schemas and the spec, which CI diffs | trusted |
+| mail-auth | SPF, DKIM, DMARC, ARC | The only complete Rust implementation; Stalwart's, in production there | trusted |
+| opentelemetry | Traces, behind the `otlp` feature | The reference API | exempt |
+| opentelemetry-otlp | OTLP export | The reference exporter | exempt |
+| opentelemetry_sdk | Span processing and sampling | The reference SDK | exempt |
+| prometheus-client | `/metrics` | The Prometheus project's own Rust client: typed families, OpenMetrics text | exempt |
+| rand | Tokens, session ids, PKCE verifiers, alias names | The ecosystem's standard, OS randomness | exempt |
+| rcgen | Test PKI for the end-to-end tests (dev) | rustls's; no OpenSSL at test time | audited |
+| redb | The queue's state: aliases, users, tokens, spool index | Pure Rust, ACID, single file, no C; one writer, which the queue is | exempt |
+| reqwest | The drain's pull client, push client, OIDC | rustls-only, mutual TLS, streaming bodies | trusted |
+| rustls | Every TLS connection | Memory-safe, aws-lc-rs provider with X25519MLKEM768 key exchange | trusted |
+| rustls-platform-verifier | Verifying public servers (OIDC, SMTP STARTTLS) against the system's roots | rustls's own; follows the OS trust store and its revocations | exempt |
+| serde | Config, API and control-socket types | The standard | trusted |
+| serde_json | JSON APIs, logs, the seal's metadata | The standard | trusted |
+| sha2 | Ids, PKCE challenges, the web UI's account ids | RustCrypto | trusted |
+| smtp-proto | SMTP and LMTP parsing, both directions | Stalwart's; parses without owning the connection, so the session state machine stays ours | trusted |
+| subtle | Constant-time token comparison | The standard for it | audited |
+| tempfile | Tests (dev) | The standard | audited |
+| thiserror | Error enums | The standard | trusted |
+| time | RFC 5322 dates in `Received:` | Formats and parses without a time zone database | exempt |
+| tokio | The runtime | The standard; everything else here is built on it | trusted |
+| tokio-rustls | STARTTLS on the SMTP session | rustls's | trusted |
+| tokio-util | Streaming a spool file as an HTTP body | tokio's | trusted |
+| toml | The config file | The standard; `deny_unknown_fields` catches typos | exempt |
+| tracing | Structured logs and spans | The standard; spans carry session and message ids | trusted |
+| tracing-opentelemetry | Spans to OTLP, behind the `otlp` feature | The bridge the tracing project lists | exempt |
+| tracing-subscriber | JSON and pretty log output, filters | tracing's | trusted |
+| ulid | Message, session and alias ids | Sortable by time, so the spool lists oldest first | exempt |
+
+### Considered and rejected
+
+| Crate | For | Why not |
+|---|---|---|
+| samotop, mailin | SMTP server | Unmaintained; own the connection, so no PROXY protocol or streaming sealing |
+| lettre | Delivery | No LMTP |
+| mail-send | Delivery | Not needed: smtp-proto is already here, and on it LHLO/EHLO, STARTTLS and per-recipient replies take ~350 lines |
+| ring | Crypto provider | No ML-KEM |
+| sequoia-openpgp | Sealing | LGPL; OpenPGP's surface is far larger than needed |
+| hpke | Sealing | No streaming format; age is one |
+| openidconnect | Sign-in | Large graph for one flow; the code flow with PKCE is ~500 lines, with ID token checks per OIDC Core §3.1.3.7 (SECURITY.md) |
+| figment | Config | Unmaintained |
+| rustls-pemfile | PEM | Unmaintained (RUSTSEC-2025-0134); rustls-pki-types parses PEM |
+| mimalloc, jemallocator | Allocator | Not needed on glibc at this scale (Containerfile) |
+
+## Web UI
+
+| Package | Used for | Why this one |
+|---|---|---|
+| solid-js | The UI | Fine-grained reactivity, ~7 KB; the whole UI ships as 37 KB of script |
+| openapi-fetch | API calls | Types from the committed OpenAPI document; 6 KB, no runtime validation weight |
+| @biomejs/biome | Lint and format (dev) | One fast binary instead of ESLint plus Prettier and their plugins |
+| openapi-typescript | Generating `api.gen.ts` (dev) | The companion to openapi-fetch |
+| typescript | Type-checking (dev) | 5.x, which openapi-typescript requires |
+| vite | Dev server and build (dev) | The standard; Solid's plugin targets it |
+| vite-plugin-solid | Solid's JSX compiler (dev) | Solid's own |

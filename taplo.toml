@@ -1,5 +1,6 @@
 include = ["**/*.toml"]
-exclude = ["target/**", "web/node_modules/**"]
+# supply-chain/ is cargo-vet's, rewritten in its own format by every `cargo vet` command.
+exclude = ["target/**", "web/node_modules/**", "supply-chain/**"]
 
 [formatting]
 align_entries = false

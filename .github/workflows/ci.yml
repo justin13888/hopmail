@@ -1,0 +1,123 @@
+# Pull requests get the light tier: linters, licences and advisories, vetting, drift checks.
+# Release pull requests (branch release-plz-*), the nightly run and a manual dispatch get the
+# full tier on top: clippy, tests, docs, the web UI, the chart, MSRV and semver.
+# Branch protection requires only `ci-success`, which passes when every job that ran passed.
+
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: light or full
+        default: full
+        type: choice
+        options: [light, full]
+  workflow_call:
+    inputs:
+      tier:
+        type: string
+        default: full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  tier:
+    runs-on: ubuntu-24.04
+    outputs:
+      full: ${{ steps.pick.outputs.full }}
+    steps:
+      - id: pick
+        env:
+          INPUT: ${{ inputs.tier }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          if [[ "$INPUT" == full || "$HEAD" == release-plz-* ]]; then
+            echo "full=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "full=false" >>"$GITHUB_OUTPUT"
+          fi
+
+  title:
+    # Squash-merge makes the pull request title the commit on master.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install_args: cocogitto
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: cog verify "$TITLE"
+
+  light:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: light
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: pnpm -C web install --frozen-lockfile
+      - run: mise run ci:light
+
+  full:
+    needs: tier
+    if: needs.tier.outputs.full == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        task:
+          - "clippy"
+          - "test"
+          - "doc"
+          - "openapi:check"
+          - "web:check"
+          - "chart"
+          - "msrv"
+          - "semver"
+    name: full (${{ matrix.task }})
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.task }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - env:
+          TASK: ${{ matrix.task }}
+        run: mise run "$TASK"
+
+  ci-success:
+    if: always()
+    needs: [tier, title, light, full]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            if [[ "$r" != success && "$r" != skipped ]]; then
+              echo "a job ended $r"; exit 1
+            fi
+          done

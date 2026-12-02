@@ -1,0 +1,71 @@
+# On every push to master: open or update the release pull request, and when that pull request
+# has merged, publish the crates and push the `v*` tag (which starts release.yml).
+#
+# Both use a GitHub App's token, not GITHUB_TOKEN: events made with GITHUB_TOKEN start no
+# workflows, so CI wouldn't run on the release pull request and the tag wouldn't start a release.
+# CONTRIBUTING.md has the App's setup.
+
+name: release-plz
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plz
+  cancel-in-progress: false
+
+jobs:
+  pr:
+    if: github.repository_owner == 'justin13888'
+    runs-on: ubuntu-24.04
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.HOPMAIL_APP_ID }}
+          private-key: ${{ secrets.HOPMAIL_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install_args: release-plz git-cliff
+      - env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        run: release-plz release-pr --git-token "$GITHUB_TOKEN"
+
+  release:
+    if: github.repository_owner == 'justin13888'
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      # crates.io trusted publishing.
+      id-token: write
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.HOPMAIL_APP_ID }}
+          private-key: ${{ secrets.HOPMAIL_APP_PRIVATE_KEY }}
+          # Pushes the tag.
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install_args: release-plz
+      - env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        run: release-plz release --git-token "$GITHUB_TOKEN"
