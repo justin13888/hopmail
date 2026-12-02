@@ -1,0 +1,32 @@
+# The relay for `mise run dev`. Everything listens on loopback; state is in .dev/.
+[log]
+level = "debug"
+format = "pretty"
+
+[telemetry]
+listen = "127.0.0.1:9090"
+
+[relay]
+hostname = "mx.localhost"
+domains = ["example.test"]
+listen = "127.0.0.1:2525"
+data_dir = "/state/relay"
+default_target = "me@example.test"
+seal = { recipients = ["/state/drain.pub"] }
+
+[relay.drain_api]
+listen = "127.0.0.1:8443"
+cert = "/state/pki/relay.crt"
+key = "/state/pki/relay.key"
+client_ca = "/state/pki/ca.crt"
+
+[relay.api]
+listen = "127.0.0.1:8080"
+public_url = "http://localhost:8080"
+web_ui = true
+
+[relay.api.oidc]
+issuer = "http://127.0.0.1:5556/dex"
+client_id = "hopmail"
+client_secret_file = "/state/oidc-secret"
+admin_group = "authors"

@@ -1,6 +1,7 @@
 [package]
 name = "hopmail-drain"
-description = "Internal library of hopmail, the sealed inbound mail relay. Not a stable API."
+description = "The private side of hopmail: opens sealed mail from the relay and delivers it to your mail server"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +14,17 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["otlp"]
+# OTLP trace export (`telemetry.otlp_endpoint`).
+otlp = ["hopmail-core/otlp"]
+
+[[bin]]
+name = "hopmail-drain"
+path = "src/main.rs"
+
 [dependencies]
+clap.workspace = true
 hopmail-core.workspace = true
 bytes.workspace = true
 futures.workspace = true

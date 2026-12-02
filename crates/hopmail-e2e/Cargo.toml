@@ -1,0 +1,22 @@
+[package]
+name = "hopmail-e2e"
+description = "End-to-end tests of hopmail: a relay and a drain on loopback. Not published."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hopmail-core.workspace = true
+hopmail-relay.workspace = true
+hopmail-drain.workspace = true
+prometheus-client.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

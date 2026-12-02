@@ -22,7 +22,7 @@ export default defineConfig(({ mode }) => {
     plugins: [solid(), csp],
     build: {
       // Embedded by the queue crate; committed so crates.io packages carry it.
-      outDir: "../crates/hopmail-queue/web-dist",
+      outDir: "../crates/hopmail-relay/web-dist",
       emptyOutDir: true,
       target: "es2022",
       sourcemap: false,

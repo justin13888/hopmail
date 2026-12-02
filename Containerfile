@@ -1,4 +1,5 @@
-# hopmail's container image: one binary, both roles (`hopmail queue`, `hopmail drain`).
+# hopmail's two container images, one per target: `--target relay` (hopmail-relay, the public
+# side) and `--target drain` (hopmail-drain, beside the mail server). Each holds only its binary.
 #
 # Choices, and the assumptions behind them:
 #
@@ -21,19 +22,32 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p hopmail \
- && cp target/release/hopmail /hopmail
+    cargo build --release --locked -p hopmail-relay -p hopmail-drain \
+ && cp target/release/hopmail-relay target/release/hopmail-drain /
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
-LABEL org.opencontainers.image.title="hopmail" \
-      org.opencontainers.image.description="Inbound mail relay that seals every message to a key the public host doesn't hold" \
-      org.opencontainers.image.source="https://github.com/justin13888/hopmail" \
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS base
+LABEL org.opencontainers.image.source="https://github.com/justin13888/hopmail" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
-COPY --from=build /hopmail /usr/local/bin/hopmail
 USER 65532:65532
 WORKDIR /var/lib/hopmail
-ENV HOPMAIL_CONFIG=/etc/hopmail/hopmail.toml
-# SMTP, public API, drain API (or push listener), metrics.
+
+FROM base AS drain
+LABEL org.opencontainers.image.title="hopmail-drain" \
+      org.opencontainers.image.description="The private side of hopmail: opens sealed mail from the relay and delivers it to your mail server"
+COPY --from=build /hopmail-drain /usr/local/bin/hopmail-drain
+ENV HOPMAIL_CONFIG=/etc/hopmail/drain.toml
+# Push listener, metrics.
+EXPOSE 8443 9091
+ENTRYPOINT ["/usr/local/bin/hopmail-drain"]
+CMD ["run"]
+
+# Last, so a build without --target gives the relay.
+FROM base AS relay
+LABEL org.opencontainers.image.title="hopmail-relay" \
+      org.opencontainers.image.description="The public side of hopmail: an inbound MX that seals every message to a key the public host doesn't hold"
+COPY --from=build /hopmail-relay /usr/local/bin/hopmail-relay
+ENV HOPMAIL_CONFIG=/etc/hopmail/relay.toml
+# SMTP, public API, drain API, metrics.
 EXPOSE 2525 8080 8443 9090
-ENTRYPOINT ["/usr/local/bin/hopmail"]
-CMD ["queue"]
+ENTRYPOINT ["/usr/local/bin/hopmail-relay"]
+CMD ["run"]

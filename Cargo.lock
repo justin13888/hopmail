@@ -1312,23 +1312,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hopmail"
-version = "0.1.0-alpha.1"
-dependencies = [
- "clap",
- "hopmail-core",
- "hopmail-drain",
- "hopmail-queue",
- "prometheus-client",
- "rcgen",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "hopmail-core"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -1367,6 +1350,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bytes 1.12.2",
+ "clap",
  "futures 0.3.34",
  "hex",
  "hopmail-core",
@@ -1389,11 +1373,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "hopmail-queue"
+name = "hopmail-e2e"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "hopmail-core",
+ "hopmail-drain",
+ "hopmail-relay",
+ "prometheus-client",
+ "rcgen",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "hopmail-relay"
 version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bytes 1.12.2",
+ "clap",
  "futures 0.3.34",
  "hex",
  "hopmail-core",

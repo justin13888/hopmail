@@ -23,7 +23,7 @@ Hooks run on every commit, over the staged files only: rustfmt, clippy, taplo, t
 | `chart`, `msrv`, `semver` | Helm lint and kubeconform; the MSRV build; cargo-semver-checks |
 | `ci:light`, `ci:full` | What pull requests run; what release pull requests and nightly add |
 
-Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` and `crates/hopmail-queue/web-dist/` (from `web/`, so the crate on crates.io embeds the UI), and `docs/diagrams/*.svg` (from the `.d2` sources). Don't edit them by hand.
+Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` and `crates/hopmail-relay/web-dist/` (from `web/`, so the crate on crates.io embeds the UI), and `docs/diagrams/*.svg` (from the `.d2` sources). Don't edit them by hand.
 
 ## Changes
 
@@ -41,14 +41,14 @@ Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` 
 
 ## Releases
 
-[release-plz](https://release-plz.dev) keeps a release pull request open on master, with the next version and its CHANGELOG.md section. Merging it publishes the four crates to crates.io and pushes the `v<version>` tag, and the tag's workflow builds and publishes the binaries, image and chart, then the GitHub release.
+[release-plz](https://release-plz.dev) keeps a release pull request open on master, with the next version and its CHANGELOG.md section. Merging it publishes the three crates to crates.io and pushes the `v<version>` tag, and the tag's workflow builds and publishes the binaries, the two images and the two charts, then the GitHub release.
 
-Versions: `0.1.0-alpha.N` while [STABILIZATION.md](STABILIZATION.md) stage 1 runs (release-plz bumps `N`), then `0.1.0`. To leave alpha, run `release-plz set-version hopmail@0.1.0 hopmail-core@0.1.0 hopmail-queue@0.1.0 hopmail-drain@0.1.0` on the release branch.
+Versions: `0.1.0-alpha.N` while [STABILIZATION.md](STABILIZATION.md) stage 1 runs (release-plz bumps `N`), then `0.1.0`. To leave alpha, run `release-plz set-version hopmail-core@0.1.0 hopmail-relay@0.1.0 hopmail-drain@0.1.0` on the release branch.
 
 ### Before the first release
 
 Releases are off: release-plz runs only when the repository variable `HOPMAIL_RELEASES` is `true`. To turn them on:
 
-1. **crates.io**: publish each crate once by hand, in order `hopmail-core`, `hopmail-queue`, `hopmail-drain`, `hopmail`. Then add a trusted publisher on crates.io for each (this repository, workflow `release-plz.yml`, environment `crates-io`), and create that environment here. No registry token is stored.
+1. **crates.io**: publish each crate once by hand, in order `hopmail-core`, `hopmail-relay`, `hopmail-drain`. Then add a trusted publisher on crates.io for each (this repository, workflow `release-plz.yml`, environment `crates-io`), and create that environment here. No registry token is stored.
 2. Set `HOPMAIL_RELEASES` to `true`.
-3. **Packages**: after the first release, set the `hopmail` image and `charts/hopmail` packages on GHCR to public and link them to this repository.
+3. **Packages**: after the first release, set the `hopmail-relay` and `hopmail-drain` images and the `charts/hopmail-relay` and `charts/hopmail-drain` packages on GHCR to public and link them to this repository.

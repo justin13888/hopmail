@@ -7,9 +7,8 @@ ignore_fixup_commits = false
 # A scope is optional; when given it must be one of these.
 scopes = [
   # Crates
-  "cli",
   "core",
-  "queue",
+  "relay",
   "drain",
   # Areas
   "smtp",

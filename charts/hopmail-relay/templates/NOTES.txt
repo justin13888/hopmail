@@ -1,0 +1,6 @@
+hopmail-relay is installed as {{ include "hopmail.name" . }}.
+
+SMTP:     kubectl -n {{ .Release.Namespace }} get svc {{ include "hopmail.name" . }}-smtp
+          Point your MX record at its external address, port 25.
+Status:   kubectl -n {{ .Release.Namespace }} logs statefulset/{{ include "hopmail.name" . }}
+Manage:   kubectl -n {{ .Release.Namespace }} exec {{ include "hopmail.name" . }}-0 -- hopmail-relay status

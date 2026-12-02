@@ -16,7 +16,7 @@ categories = ["email", "network-programming"]
 
 [workspace.dependencies]
 hopmail-core = { path = "crates/hopmail-core", version = "=0.1.0-alpha.1" }
-hopmail-queue = { path = "crates/hopmail-queue", version = "=0.1.0-alpha.1" }
+hopmail-relay = { path = "crates/hopmail-relay", version = "=0.1.0-alpha.1" }
 hopmail-drain = { path = "crates/hopmail-drain", version = "=0.1.0-alpha.1" }
 
 age = { version = "=0.13.0", default-features = false, features = ["async"] }

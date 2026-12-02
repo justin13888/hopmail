@@ -27,10 +27,10 @@ The missing piece is a public mail edge that:
 
 ![The queue on a public host takes SMTP and alias requests and keeps only sealed messages; the drain at the private site pulls them over mutual TLS and delivers to the mail server.](docs/diagrams/architecture.svg)
 
-One binary, two roles:
+Two binaries, each with its own image and chart:
 
-- **`hopmail queue`** runs on the public host. It speaks SMTP, checks recipients and policy, seals each message, writes only ciphertext, and serves the alias APIs and the drain API. It never sends mail and never decrypts.
-- **`hopmail drain`** runs beside the mail server. It connects out to the queue, takes sealed messages, opens them, and delivers them by LMTP or SMTP. Only after the mail server accepts a message does it tell the queue to delete it.
+- **`hopmail-relay`** runs on the public host. It speaks SMTP, checks recipients and policy, seals each message, writes only ciphertext, and serves the alias APIs and the drain API. It never sends mail and never decrypts.
+- **`hopmail-drain`** runs beside the mail server. It connects out to the queue, takes sealed messages, opens them, and delivers them by LMTP or SMTP. Only after the mail server accepts a message does it tell the queue to delete it.
 
 The drain connects out, so the private site needs no open port, and the queue holds no credential for it.
 
@@ -48,13 +48,13 @@ The drain connects out, so the private site needs no open port, and the queue ho
 
 ## Handoff modes
 
-| `queue.mode` | Behaviour | Use when |
+| `relay.mode` | Behaviour | Use when |
 | --- | --- | --- |
 | `queue` (default) | Accept, seal, spool; the drain takes it later | The private site is sometimes offline |
 | `proxy` | During DATA, pass the sealed message to the drain, which delivers it at once; the sender gets downstream's own reply. Nothing is stored | You want a pure relay, and accept refusing mail (4xx) while downstream is down |
 | `proxy-then-queue` | `proxy` while the drain answers within `push.timeout`, `queue` when it doesn't | You want minimal storage normally, and continuity during outages |
 
-`queue.transport` decides who connects. **`pull`** (default): the drain polls the queue's drain API. **`push`**: the queue posts each sealed message to a listener on the drain, for sites that prefer inbound connections; `proxy` modes always use it. Both sides authenticate with client certificates, and only sealed messages cross.
+`relay.transport` decides who connects. **`pull`** (default): the drain polls the queue's drain API. **`push`**: the queue posts each sealed message to a listener on the drain, for sites that prefer inbound connections; `proxy` modes always use it. Both sides authenticate with client certificates, and only sealed messages cross.
 
 ## Recipients and aliases
 
@@ -140,7 +140,7 @@ Memory is bounded by concurrency times a fixed per-session buffer, not by messag
 
 - **What's sealed:** the complete message as received, byte for byte, so DKIM still verifies downstream; with it the envelope, connection facts, TLS details, authentication results and the handoff verdict.
 - **Format:** [age](https://age-encryption.org), with post-quantum hybrid recipients (ML-KEM-768 with X25519, `age1pq1…`). It streams, takes several recipients, and has a maintained Rust implementation by one of its designers. `seal.none = true` stores plaintext, for operators who trust the queue host's disk.
-- **To whom:** every key in `seal.recipients`: normally the drain's key plus an offline recovery key. Any one of them opens the message. `hopmail keygen --out drain.key` writes a private key (mode 0600) and prints its public key.
+- **To whom:** every key in `seal.recipients`: normally the drain's key plus an offline recovery key. Any one of them opens the message. `hopmail-drain keygen --out drain.key` writes a private key (mode 0600) and prints its public key.
 - **Pinning:** `drain.expect_stanzas` is how many recipients a message must be sealed to. A message sealed to more is refused and alerted on: the queue may be sealing to a key of its own. It stays queued for you to look at.
 - **Rotation:** add the new public key to `seal.recipients` and raise `expect_stanzas`; give the drain both private keys in `identities`; once the queue holds nothing sealed to the old key, remove it and lower `expect_stanzas`.
 - **Recovery:** the recovery key opens any spooled message with the `age` CLI. The plaintext is `HOPMAIL1`, the message exactly as received, the metadata as JSON, its length (u32, big-endian) and `HOPMEND1`.
@@ -163,47 +163,47 @@ Residual: TLS between senders and the queue is only as post-quantum as the sende
 | What | Where |
 | --- | --- |
 | Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/justin13888/hopmail/releases), with build provenance |
-| Container image | `ghcr.io/justin13888/hopmail:<version>`, multi-arch |
-| Helm chart | `oci://ghcr.io/justin13888/charts/hopmail` |
-| From source | `cargo install hopmail --locked` |
+| Container images | `ghcr.io/justin13888/hopmail-relay:<version>` and `ghcr.io/justin13888/hopmail-drain:<version>`, multi-arch |
+| Helm charts | `oci://ghcr.io/justin13888/charts/hopmail-relay` and `…/hopmail-drain` |
+| From source | `cargo install hopmail-relay --locked`, `cargo install hopmail-drain --locked` |
 
-**Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the image is distroless (glibc, CA certificates, no shell) and runs as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The queue's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
+**Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the images are distroless (glibc, CA certificates, no shell) and runs as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The queue's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
 
 ### Quickstart
 
 1. On the private site, make the keys, and a recovery key to keep offline:
    ```sh
-   hopmail keygen --out /etc/hopmail/keys/drain.key        # prints age1pq1…
-   hopmail keygen --out recovery.key                       # prints age1pq1…; store offline
+   hopmail-drain keygen --out /etc/hopmail/keys/drain.key  # prints age1pq1…
+   hopmail-drain keygen --out recovery.key                 # prints age1pq1…; store offline
    ```
 2. Issue certificates for the queue–drain link: a server certificate for the drain API and a client certificate for the drain, from a CA of your own (cert-manager, `step`, or `openssl`).
-3. Configure both roles from [`examples/hopmail.toml`](examples/hopmail.toml) (the queue gets `[queue]`, the drain `[drain]`), then check each with `hopmail config check`.
-4. Start them: `hopmail queue` on the public host, `hopmail drain` beside the mail server. They log JSON to stdout and stop cleanly on SIGTERM.
+3. Configure the relay from [`examples/relay.toml`](examples/relay.toml) and the drain from [`examples/drain.toml`](examples/drain.toml), then check each with `hopmail-relay config check` and `hopmail-drain config check`.
+4. Start them: `hopmail-relay run` on the public host, `hopmail-drain run` beside the mail server. They log JSON to stdout and stop cleanly on SIGTERM.
 5. Point your domain's MX record at the queue, and make an address:
    ```sh
-   hopmail user add me --target me@mail.internal
-   hopmail alias add --user local:me hello@example.org
+   hopmail-relay user add me --target me@mail.internal
+   hopmail-relay alias add --user local:me hello@example.org
    ```
-6. Optional: set up `[queue.api]` and a token for Bitwarden (`hopmail token create --user local:me --scope create bitwarden`).
+6. Optional: set up `[relay.api]` and a token for Bitwarden (`hopmail-relay token create --user local:me --scope create bitwarden`).
 
-Try the whole thing locally with `mise run dev`: queue, drain, Dex for sign-in and Mailpit as the mail server, on loopback ([compose.dev.yaml](compose.dev.yaml)).
+Try the whole thing locally with `mise run dev`: relay, drain, Dex for sign-in and Mailpit as the mail server, on loopback ([compose.dev.yaml](compose.dev.yaml)).
 
 ### Kubernetes
 
-Install the chart twice, once per role, usually in different clusters:
+Install one chart per side, usually in different clusters:
 
 ```sh
-helm install mx oci://ghcr.io/justin13888/charts/hopmail --set role=queue --set-file config=queue.toml -f queue-values.yaml
-helm install drain oci://ghcr.io/justin13888/charts/hopmail --set role=drain --set-file config=drain.toml -f drain-values.yaml
+helm install mx oci://ghcr.io/justin13888/charts/hopmail-relay --set-file config=relay.toml -f relay-values.yaml
+helm install drain oci://ghcr.io/justin13888/charts/hopmail-drain --set-file config=drain.toml -f drain-values.yaml
 ```
 
-The queue runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; otherwise set `proxy_protocol`). Mount keys and certificates as Secrets through `volumes`; certificates reload when the files change. The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). [`charts/hopmail/values.yaml`](charts/hopmail/values.yaml) documents every value, and [`charts/hopmail/ci/`](charts/hopmail/ci) has a working pair.
+The relay runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; otherwise set `proxy_protocol`). Mount keys and certificates as Secrets through `volumes`; certificates reload when the files change. The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). Each chart's `values.yaml` ([relay](charts/hopmail-relay/values.yaml), [drain](charts/hopmail-drain/values.yaml)) documents every value, and its `ci/` directory has a working example.
 
 ## Configuration
 
-One TOML file, `/etc/hopmail/hopmail.toml` unless `-c` or `HOPMAIL_CONFIG` says otherwise. Unknown keys are errors. Durations are like `30s`, `5m`, `7d`; sizes like `25MiB`; rates like `20/min`. [`examples/hopmail.toml`](examples/hopmail.toml) has every table.
+One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml` unless `-c` or `HOPMAIL_CONFIG` says otherwise. Unknown keys are errors. Durations are like `30s`, `5m`, `7d`; sizes like `25MiB`; rates like `20/min`. [`examples/`](examples) has every table.
 
-**`[log]`, `[telemetry]`** (both roles)
+**`[log]`, `[telemetry]`** (both)
 
 | Key | Default | |
 | --- | --- | --- |
@@ -213,7 +213,7 @@ One TOML file, `/etc/hopmail/hopmail.toml` unless `-c` or `HOPMAIL_CONFIG` says 
 | `telemetry.otlp_endpoint` | off | OTLP/HTTP traces, e.g. `http://otel-collector:4318` |
 | `telemetry.otlp_sample_ratio` | `1.0` | Fraction of traces kept |
 
-**`[queue]`**
+**`[relay]`**
 
 | Key | Default | |
 | --- | --- | --- |
@@ -233,7 +233,7 @@ One TOML file, `/etc/hopmail/hopmail.toml` unless `-c` or `HOPMAIL_CONFIG` says 
 | `auth.resolver` | `system` | DNS for SPF/DKIM/DMARC/ARC: `system`, `cloudflare`, `google`, `quad9` |
 | `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject` |
 
-**`[queue.limits]`**
+**`[relay.limits]`**
 
 | Key | Default | Key | Default |
 | --- | --- | --- | --- |
@@ -245,9 +245,9 @@ One TOML file, `/etc/hopmail/hopmail.toml` unless `-c` or `HOPMAIL_CONFIG` says 
 | `share.per_sender_domain` | `0.25` | `max_unknown_recipients` | `10` per hour |
 | `idle_timeout` | `5m` | | |
 
-**`[[queue.class]]`**: `name`, `kind = "handoff"`, and `require.spf_domain` and/or `require.dkim_domain`; either passing is enough.
+**`[[relay.class]]`**: `name`, `kind = "handoff"`, and `require.spf_domain` and/or `require.dkim_domain`; either passing is enough.
 
-**`[queue.api]`**: the public HTTP API. Off if absent. Put TLS in front of it.
+**`[relay.api]`**: the public HTTP API. Off if absent. Put TLS in front of it.
 
 | Key | Default | |
 | --- | --- | --- |
@@ -262,9 +262,9 @@ One TOML file, `/etc/hopmail/hopmail.toml` unless `-c` or `HOPMAIL_CONFIG` says 
 | `oidc.target_claim` | `email` | A new user's delivery target (only if `email_verified` isn't false) |
 | `oidc.session_ttl` | `12h` | |
 
-**`[queue.drain_api]`** (transport `pull`): `listen`, `cert`, `key`, `client_ca` (signs drain certificates), `lease_ttl` (`5m`).
+**`[relay.drain_api]`** (transport `pull`): `listen`, `cert`, `key`, `client_ca` (signs drain certificates), `lease_ttl` (`5m`).
 
-**`[queue.push]`** (transport `push`, `proxy` modes): `url`, `ca`, `cert`, `key`, `timeout` (`30s`; in `proxy-then-queue`, how long before queueing instead), `retry_interval` (`1m`).
+**`[relay.push]`** (transport `push`, `proxy` modes): `url`, `ca`, `cert`, `key`, `timeout` (`30s`; in `proxy-then-queue`, how long before queueing instead), `retry_interval` (`1m`).
 
 **`[drain]`**
 
@@ -287,16 +287,16 @@ One TOML file, `/etc/hopmail/hopmail.toml` unless `-c` or `HOPMAIL_CONFIG` says 
 
 | Command | |
 | --- | --- |
-| `hopmail queue`, `hopmail drain` | Run a role |
-| `hopmail config check` | Validate the config, then exit |
-| `hopmail keygen --out FILE` | New age identity; prints the public key |
-| `hopmail user add\|list\|remove` | Users (`--target`, `--admin`) |
-| `hopmail alias add\|list\|set` | Aliases; `set` changes state |
-| `hopmail token create\|list\|revoke` | API tokens |
-| `hopmail status` | Queue fill and oldest message |
-| `hopmail openapi [public\|drain\|push]` | Print an OpenAPI document |
+| `hopmail-relay run`, `hopmail-drain run` | Run |
+| `hopmail-relay config check`, `hopmail-drain config check` | Validate the config, then exit |
+| `hopmail-drain keygen --out FILE` | New age identity; prints the public key |
+| `hopmail-relay user add\|list\|remove` | Users (`--target`, `--admin`) |
+| `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state |
+| `hopmail-relay token create\|list\|revoke` | API tokens |
+| `hopmail-relay status` | Spool fill and oldest message |
+| `hopmail-relay openapi [public\|drain]`, `hopmail-drain openapi` | Print an OpenAPI document |
 
-The user, alias, token and status commands talk to the running queue through `data_dir/control.sock` (mode 0600), so run them on the queue host as its user. Global flags: `-c FILE`, `-v` (more, repeatable), `-q` (less). The first SIGTERM or SIGINT stops gracefully: in-flight SMTP sessions get `421`, and the drain finishes the message in hand (anything else it leased is offered again when the lease expires). A second one exits at once.
+The user, alias, token and status commands talk to the running relay through `data_dir/control.sock` (mode 0600), so run them on the relay host as its user. Global flags: `-c FILE`, `-v` (more, repeatable), `-q` (less). The first SIGTERM or SIGINT stops gracefully: in-flight SMTP sessions get `421`, and the drain finishes the message in hand (anything else it leased is offered again when the lease expires). A second one exits at once.
 
 ## Operations
 
@@ -309,13 +309,13 @@ The user, alias, token and status commands talk to the running queue through `da
 | Signal | Means | Do |
 | --- | --- | --- |
 | `increase(hopmail_errors_total[15m]) > 0`, by `kind` | Something logged an error | Search the logs for that `kind` |
-| `hopmail_queue_oldest_seconds > 3600` | The drain isn't taking mail | Check the drain's logs and `hopmail_drain_last_success_timestamp_seconds` |
-| `hopmail_queue_refusing == 1` | Queue above high water; senders get `452` | Drain is down or slow, or a flood: `hopmail_smtp_refusals_total` by `reason` |
+| `hopmail_relay_spool_oldest_seconds > 3600` | The drain isn't taking mail | Check the drain's logs and `hopmail_drain_last_success_timestamp_seconds` |
+| `hopmail_relay_spool_refusing == 1` | Queue above high water; senders get `452` | Drain is down or slow, or a flood: `hopmail_relay_smtp_refusals_total` by `reason` |
 | `time() - hopmail_drain_last_success_timestamp_seconds > 600` | The drain can't reach the queue | Network, certificates (`kind="tls"`) |
 | `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays queued | The drain logs downstream's reply |
 | `hopmail_drain_messages_total{result="unopenable"}` | A message the drain can't open, or sealed to an extra key (`kind="pinning"`) | Treat pinning as a possible queue compromise |
 
-The chart's `prometheusRule` installs the first five. Everything else (`hopmail_smtp_*`, `hopmail_auth_results_total`, `hopmail_messages_accepted_total`, `hopmail_handoff_total`, `hopmail_aliases_created_total`) is for understanding, not alerting.
+The chart's `prometheusRule` installs the first five. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
 
 **Backups**: the spool is ciphertext and safe to back up anywhere; `state.redb` holds aliases, users and token hashes, and `hash.key` the key behind the hashed recipients. The recovery key belongs offline.
 

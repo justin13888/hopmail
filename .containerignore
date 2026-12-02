@@ -1,4 +1,4 @@
-# Only what `cargo build -p hopmail` needs reaches the build context.
+# Only what `cargo build -p hopmail-relay -p hopmail-drain` needs reaches the build context.
 *
 !Cargo.toml
 !Cargo.lock

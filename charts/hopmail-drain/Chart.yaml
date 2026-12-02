@@ -1,0 +1,12 @@
+apiVersion: v2
+name: hopmail-drain
+description: The private side of hopmail, which opens sealed mail from the relay and delivers it to your mail server.
+type: application
+# Both set from the release tag by .github/workflows/release.yml.
+version: 0.1.0-alpha.1
+appVersion: 0.1.0-alpha.1
+home: https://github.com/justin13888/hopmail
+sources:
+  - https://github.com/justin13888/hopmail
+keywords: [smtp, mail, relay, encryption, age]
+kubeVersion: ">=1.29.0-0"

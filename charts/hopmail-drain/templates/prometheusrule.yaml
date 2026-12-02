@@ -1,0 +1,30 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- $sel := printf "namespace=%q, pod=~%q" .Release.Namespace (printf "%s-.*" (include "hopmail.name" .)) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels:
+    {{- include "hopmail.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  groups:
+    - name: hopmail-drain
+      rules:
+        - alert: HopmailErrors
+          expr: sum by (kind) (increase(hopmail_errors_total{ {{- $sel -}} }[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "hopmail-drain logged {{ "{{ $labels.kind }}" }} errors"
+            description: "Search the logs for kind={{ "{{ $labels.kind }}" }}."
+        - alert: HopmailDrainCantReachRelay
+          expr: time() - max(hopmail_drain_last_success_timestamp_seconds{ {{- $sel -}} }) > 600
+          labels: {severity: critical}
+          annotations:
+            summary: "hopmail-drain hasn't reached the relay for 10 minutes"
+        - alert: HopmailDeliveryRefused
+          expr: sum(increase(hopmail_drain_deliveries_total{ {{- $sel -}}, result="permfail"}[30m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "The mail server permanently refused a delivery; the message stays in custody"
+{{- end }}

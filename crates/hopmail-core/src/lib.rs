@@ -2,6 +2,7 @@
 //!
 //! This crate is an implementation detail of the `hopmail` binary and has no stable API.
 
+pub mod cli;
 pub mod config;
 pub mod hash;
 pub mod http;

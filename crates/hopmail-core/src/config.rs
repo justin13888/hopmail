@@ -1,4 +1,5 @@
-//! The configuration file: one TOML document with a `[queue]` and/or a `[drain]` table.
+//! The configuration files: the relay's (`[relay]`) and the drain's (`[drain]`), each with
+//! `[log]` and `[telemetry]`.
 //!
 //! Every key is documented here and in the README's configuration reference. Unknown keys are an
 //! error, so a typo can't silently fall back to a default. Paths are taken as written; relative
@@ -12,112 +13,148 @@ use serde::{Deserialize, Serialize};
 
 use crate::units::{ByteSize, Rate, Span};
 
-/// The whole file.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// The relay's file (`hopmail-relay`): `[log]`, `[telemetry]` and `[relay]`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+pub struct RelayFile {
     /// Logging.
     #[serde(default)]
     pub log: LogConfig,
     /// Metrics and traces.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
-    /// The public role. Needed by `hopmail queue`.
-    pub queue: Option<QueueConfig>,
-    /// The private role. Needed by `hopmail drain`.
-    pub drain: Option<DrainConfig>,
+    /// The relay.
+    pub relay: RelayConfig,
 }
 
-impl Config {
+/// The drain's file (`hopmail-drain`): `[log]`, `[telemetry]` and `[drain]`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrainFile {
+    /// Logging.
+    #[serde(default)]
+    pub log: LogConfig,
+    /// Metrics and traces.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+    /// The drain.
+    pub drain: DrainConfig,
+}
+
+fn read(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))
+}
+
+fn bad<T>(m: String) -> Result<T, ConfigError> {
+    Err(ConfigError::Invalid(m))
+}
+
+impl RelayFile {
     /// Reads and validates a config file.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
-        Self::parse(&text)
+        Self::parse(&read(path)?)
     }
 
     /// Parses and validates config text.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let cfg: Self = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        cfg.validate()?;
+        cfg.relay.validate()?;
         Ok(cfg)
     }
+}
 
+impl DrainFile {
+    /// Reads and validates a config file.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::parse(&read(path)?)
+    }
+
+    /// Parses and validates config text.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        cfg.drain.validate()?;
+        Ok(cfg)
+    }
+}
+
+impl RelayConfig {
     /// Checks what serde can't: ranges, cross-key consistency.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let bad = |m: String| Err(ConfigError::Invalid(m));
-        if let Some(q) = &self.queue {
-            let l = &q.limits;
-            if !(0.0 < l.low_water && l.low_water < l.high_water && l.high_water <= 1.0) {
-                return bad("queue.limits: need 0 < low_water < high_water <= 1".into());
-            }
-            for (k, v) in [
-                ("per_recipient", l.share.per_recipient),
-                ("per_sender_domain", l.share.per_sender_domain),
-            ] {
-                if !(0.0 < v && v <= 1.0) {
-                    return bad(format!("queue.limits.share.{k} must be in (0, 1]"));
-                }
-            }
-            if l.max_message_size.bytes() > l.max_bytes.bytes() {
-                return bad("queue.limits.max_message_size can't exceed max_bytes".into());
-            }
-            if q.domains.is_empty() {
-                return bad("queue.domains is empty; list the domains hopmail answers for".into());
-            }
-            if q.seal.recipients.is_empty() && !q.seal.none {
-                return bad("queue.seal.recipients is empty; add a key, or set `none = true` to store plaintext".into());
-            }
-            if matches!(q.mode, Mode::Proxy | Mode::ProxyThenQueue) && q.push.is_none() {
-                return bad(
-                    "queue.mode proxy and proxy-then-queue need a [queue.push] table".into(),
-                );
-            }
-            if q.transport == Transport::Push && q.push.is_none() {
-                return bad("queue.transport = \"push\" needs a [queue.push] table".into());
-            }
-            if q.transport == Transport::Pull && q.drain_api.is_none() && q.mode != Mode::Proxy {
-                return bad("queue.transport = \"pull\" needs a [queue.drain_api] table".into());
-            }
-            for c in &q.classes {
-                if c.kind == ClassKind::Handoff
-                    && c.require.spf_domain.is_none()
-                    && c.require.dkim_domain.is_none()
-                {
-                    return bad(format!(
-                        "class `{}`: a handoff class needs require.spf_domain or require.dkim_domain",
-                        c.name
-                    ));
-                }
-            }
-            if let Some(api) = &q.api
-                && api.web_ui
-                && api.oidc.is_none()
-            {
-                return bad(
-                    "queue.api.web_ui needs [queue.api.oidc]: the UI signs in with OpenID Connect"
-                        .into(),
-                );
-            }
-            if let Some(o) = q.api.as_ref().and_then(|a| a.oidc.as_ref())
-                && !(o.issuer.starts_with("https://") || is_loopback_url(&o.issuer))
-            {
-                // The ID token's signature isn't checked; TLS to the provider stands in for it.
-                return bad(
-                    "queue.api.oidc.issuer must be https:// (or loopback, for development)".into(),
-                );
+        let q = self;
+        let l = &q.limits;
+        if !(0.0 < l.low_water && l.low_water < l.high_water && l.high_water <= 1.0) {
+            return bad("relay.limits: need 0 < low_water < high_water <= 1".into());
+        }
+        for (k, v) in [
+            ("per_recipient", l.share.per_recipient),
+            ("per_sender_domain", l.share.per_sender_domain),
+        ] {
+            if !(0.0 < v && v <= 1.0) {
+                return bad(format!("relay.limits.share.{k} must be in (0, 1]"));
             }
         }
-        if let Some(d) = &self.drain {
-            if d.transport == Transport::Pull && d.queue.is_none() {
-                return bad("drain.transport = \"pull\" needs drain.queue".into());
+        if l.max_message_size.bytes() > l.max_bytes.bytes() {
+            return bad("relay.limits.max_message_size can't exceed max_bytes".into());
+        }
+        if q.domains.is_empty() {
+            return bad("relay.domains is empty; list the domains hopmail answers for".into());
+        }
+        if q.seal.recipients.is_empty() && !q.seal.none {
+            return bad("relay.seal.recipients is empty; add a key, or set `none = true` to store plaintext".into());
+        }
+        if matches!(q.mode, Mode::Proxy | Mode::ProxyThenQueue) && q.push.is_none() {
+            return bad("relay.mode proxy and proxy-then-queue need a [relay.push] table".into());
+        }
+        if q.transport == Transport::Push && q.push.is_none() {
+            return bad("relay.transport = \"push\" needs a [relay.push] table".into());
+        }
+        if q.transport == Transport::Pull && q.drain_api.is_none() && q.mode != Mode::Proxy {
+            return bad("relay.transport = \"pull\" needs a [relay.drain_api] table".into());
+        }
+        for c in &q.classes {
+            if c.kind == ClassKind::Handoff
+                && c.require.spf_domain.is_none()
+                && c.require.dkim_domain.is_none()
+            {
+                return bad(format!(
+                    "class `{}`: a handoff class needs require.spf_domain or require.dkim_domain",
+                    c.name
+                ));
             }
-            if d.transport == Transport::Push && d.push_listen.is_none() {
-                return bad("drain.transport = \"push\" needs drain.push_listen".into());
-            }
-            if d.deliver.lmtp.is_some() == d.deliver.smtp.is_some() {
-                return bad("drain.deliver needs exactly one of `lmtp` or `smtp`".into());
-            }
+        }
+        if let Some(api) = &q.api
+            && api.web_ui
+            && api.oidc.is_none()
+        {
+            return bad(
+                "relay.api.web_ui needs [relay.api.oidc]: the UI signs in with OpenID Connect"
+                    .into(),
+            );
+        }
+        if let Some(o) = q.api.as_ref().and_then(|a| a.oidc.as_ref())
+            && !(o.issuer.starts_with("https://") || is_loopback_url(&o.issuer))
+        {
+            // The ID token's signature isn't checked; TLS to the provider stands in for it.
+            return bad(
+                "relay.api.oidc.issuer must be https:// (or loopback, for development)".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl DrainConfig {
+    /// Checks what serde can't.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let d = self;
+        if d.transport == Transport::Pull && d.queue.is_none() {
+            return bad("drain.transport = \"pull\" needs drain.queue".into());
+        }
+        if d.transport == Transport::Push && d.push_listen.is_none() {
+            return bad("drain.transport = \"push\" needs drain.push_listen".into());
+        }
+        if d.deliver.lmtp.is_some() == d.deliver.smtp.is_some() {
+            return bad("drain.deliver needs exactly one of `lmtp` or `smtp`".into());
         }
         Ok(())
     }
@@ -141,7 +178,7 @@ pub enum ConfigError {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
-    /// A `tracing` filter such as `info` or `info,hopmail_queue::smtp=debug`. A bare `debug` or
+    /// A `tracing` filter such as `info` or `info,hopmail_relay::smtp=debug`. A bare `debug` or
     /// `trace` applies to hopmail's crates only, dependencies stay at `info`. `RUST_LOG` and `-v`
     /// override it.
     pub level: String,
@@ -207,10 +244,10 @@ pub enum Transport {
     Push,
 }
 
-/// `[queue]`
+/// `[relay]`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct QueueConfig {
+pub struct RelayConfig {
     /// The name in the greeting and EHLO reply, and in `Received` headers. Should match the MX
     /// record and the certificate.
     pub hostname: String,
@@ -265,7 +302,7 @@ fn default_pending_ttl() -> Span {
     Span(std::time::Duration::from_hours(168))
 }
 
-/// `queue.proxy_protocol`
+/// `relay.proxy_protocol`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyProtocol {
@@ -273,7 +310,7 @@ pub struct ProxyProtocol {
     pub trusted: Vec<String>,
 }
 
-/// `queue.tls`
+/// `relay.tls`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SmtpTls {
@@ -293,7 +330,7 @@ fn yes() -> bool {
     true
 }
 
-/// `[queue.limits]`
+/// `[relay.limits]`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
@@ -309,7 +346,7 @@ pub struct Limits {
     pub low_water: f64,
     /// Per-recipient and per-sender-domain fractions of the queue.
     pub share: Share,
-    /// A message older than this raises the `hopmail_queue_oldest_seconds` alert. Never dropped.
+    /// A message older than this raises the `hopmail_relay_spool_oldest_seconds` alert. Never dropped.
     pub max_age: Span,
     /// Simultaneous SMTP sessions.
     pub max_concurrency: usize,
@@ -342,7 +379,7 @@ impl Default for Limits {
     }
 }
 
-/// `queue.limits.share`
+/// `relay.limits.share`
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Share {
@@ -361,7 +398,7 @@ impl Default for Share {
     }
 }
 
-/// `queue.limits.per_source`
+/// `relay.limits.per_source`
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PerSource {
@@ -383,7 +420,7 @@ impl Default for PerSource {
     }
 }
 
-/// `[queue.seal]`
+/// `[relay.seal]`
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealConfig {
@@ -396,7 +433,7 @@ pub struct SealConfig {
     pub none: bool,
 }
 
-/// `[queue.auth]`
+/// `[relay.auth]`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthConfig {
@@ -416,7 +453,7 @@ impl Default for AuthConfig {
     }
 }
 
-/// `[[queue.class]]`: who may send to `handoff` aliases of this class.
+/// `[[relay.class]]`: who may send to `handoff` aliases of this class.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassConfig {
@@ -440,7 +477,7 @@ pub enum ClassKind {
     System,
 }
 
-/// `queue.class.require`
+/// `relay.class.require`
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffRequire {
@@ -450,7 +487,7 @@ pub struct HandoffRequire {
     pub dkim_domain: Option<String>,
 }
 
-/// `[queue.api]`
+/// `[relay.api]`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiConfig {
@@ -469,7 +506,7 @@ pub struct ApiConfig {
     pub oidc: Option<OidcConfig>,
 }
 
-/// `[queue.api.oidc]`
+/// `[relay.api.oidc]`
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
@@ -520,7 +557,7 @@ fn default_session_ttl() -> Span {
     Span(std::time::Duration::from_hours(12))
 }
 
-/// `[queue.drain_api]`: the mutual-TLS listener drains pull from.
+/// `[relay.drain_api]`: the mutual-TLS listener drains pull from.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainApiConfig {
@@ -541,7 +578,7 @@ fn default_lease_ttl() -> Span {
     Span(std::time::Duration::from_secs(300))
 }
 
-/// `[queue.push]`: how the queue reaches a drain's push listener.
+/// `[relay.push]`: how the queue reaches a drain's push listener.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushTarget {
@@ -662,32 +699,35 @@ pub enum StartTls {
 mod tests {
     use super::*;
 
-    const EXAMPLE: &str = include_str!("../../../examples/hopmail.toml");
+    const RELAY: &str = include_str!("../../../examples/relay.toml");
+    const DRAIN: &str = include_str!("../../../examples/drain.toml");
 
     #[test]
-    fn example_config_is_valid() {
-        let cfg = Config::parse(EXAMPLE).expect("examples/hopmail.toml parses");
-        assert!(cfg.queue.is_some() && cfg.drain.is_some());
+    fn example_configs_are_valid() {
+        RelayFile::parse(RELAY).expect("examples/relay.toml parses");
+        DrainFile::parse(DRAIN).expect("examples/drain.toml parses");
     }
 
     #[test]
     fn unknown_keys_are_refused() {
-        let err = Config::parse("[log]\nlevle = \"debug\"\n").unwrap_err();
+        let err = RelayFile::parse(&RELAY.replace("level = ", "level = ")).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+        let err = DrainFile::parse(&format!("{DRAIN}\n[relay]\n")).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
     #[test]
     fn watermarks_are_checked() {
-        let mut cfg = Config::parse(EXAMPLE).unwrap();
-        cfg.queue.as_mut().unwrap().limits.low_water = 0.95;
-        assert!(cfg.validate().is_err());
+        let mut cfg = RelayFile::parse(RELAY).unwrap();
+        cfg.relay.limits.low_water = 0.95;
+        assert!(cfg.relay.validate().is_err());
     }
 
     #[test]
     fn handoff_needs_a_requirement() {
-        let mut cfg = Config::parse(EXAMPLE).unwrap();
-        cfg.queue.as_mut().unwrap().classes[0].require = HandoffRequire::default();
-        assert!(cfg.validate().is_err());
+        let mut cfg = RelayFile::parse(RELAY).unwrap();
+        cfg.relay.classes[0].require = HandoffRequire::default();
+        assert!(cfg.relay.validate().is_err());
     }
 
     #[test]

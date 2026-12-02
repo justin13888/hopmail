@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for crate in hopmail-core hopmail-queue hopmail-drain; do
+for crate in hopmail-core hopmail-relay hopmail-drain; do
   if ! curl -fsS -o /dev/null -A "hopmail-ci (semver check)" "https://crates.io/api/v1/crates/$crate"; then
     echo "semver: $crate isn't on crates.io yet; skipped"
     continue

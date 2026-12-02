@@ -1,5 +1,5 @@
 # Dex for local sign-in. The mock connector signs anyone in, without a password, as
-# "Kilgore Trout" in group "authors", which dev/queue.toml makes an admin.
+# "Kilgore Trout" in group "authors", which dev/relay.toml makes an admin.
 issuer: http://127.0.0.1:5556/dex
 storage: {type: memory}
 web: {http: 127.0.0.1:5556}

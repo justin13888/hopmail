@@ -131,15 +131,18 @@ description = "Every direct dependency (Cargo and pnpm) has a row in DEPENDENCIE
 run = "scripts/deps-ledger.sh"
 
 [tasks.chart]
-description = "Lint the Helm chart and validate its rendered manifests"
+description = "Lint both Helm charts and validate their rendered manifests"
 run = "scripts/chart.sh check"
 
 [tasks.image]
-description = "Build the container image locally"
-run = "podman build -f Containerfile -t localhost/hopmail:dev ."
+description = "Build both container images locally"
+run = [
+  "podman build -f Containerfile --target relay -t localhost/hopmail-relay:dev .",
+  "podman build -f Containerfile --target drain -t localhost/hopmail-drain:dev .",
+]
 
 [tasks.dev]
-description = "Run queue, drain, Dex and an LMTP sink locally"
+description = "Run relay, drain, Dex and Mailpit locally"
 run = ["scripts/dev.sh", "podman compose -f compose.dev.yaml up --build"]
 
 [tasks."ci:light"]

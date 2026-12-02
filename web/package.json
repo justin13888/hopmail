@@ -2,7 +2,7 @@
   "name": "hopmail-web",
   "private": true,
   "type": "module",
-  "description": "hopmail's web UI. Built into crates/hopmail-queue/web-dist and embedded in the binary.",
+  "description": "hopmail's web UI. Built into crates/hopmail-relay/web-dist and embedded in the binary.",
   "license": "MIT OR Apache-2.0",
   "scripts": {
     "dev": "vite",

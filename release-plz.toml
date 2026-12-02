@@ -15,11 +15,11 @@ pr_labels = ["release"]
 dependencies_update = false
 
 [[package]]
-# The binary crate owns the changelog and the tag; the libraries follow its version.
-name = "hopmail"
+# The relay owns the changelog and the tag; the other crates follow its version.
+name = "hopmail-relay"
 changelog_path = "CHANGELOG.md"
 changelog_update = true
-changelog_include = ["hopmail-core", "hopmail-queue", "hopmail-drain"]
+changelog_include = ["hopmail-core", "hopmail-drain"]
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
 version_group = "hopmail"
@@ -29,9 +29,9 @@ name = "hopmail-core"
 version_group = "hopmail"
 
 [[package]]
-name = "hopmail-queue"
+name = "hopmail-drain"
 version_group = "hopmail"
 
 [[package]]
-name = "hopmail-drain"
-version_group = "hopmail"
+name = "hopmail-e2e"
+release = false

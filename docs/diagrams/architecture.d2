@@ -19,7 +19,7 @@ browser: Web UI (opt-in) {class: external}
 public: Public host {
   class: zone
   style: {fill: "#fffbf5"; stroke: "#ea580c"; font-color: "#9a3412"}
-  queue: "hopmail queue\nrecipients · policy · limits\nseals in memory" {class: public}
+  queue: "hopmail-relay\nrecipients · policy · limits\nseals in memory" {class: public}
   spool: "Sealed spool\nciphertext only" {class: store}
   queue -> spool: "fsync, then 250" {style: {stroke: "#b45309"}}
 }
@@ -27,7 +27,7 @@ public: Public host {
 private: Private site {
   class: zone
   style: {fill: "#f5fdf9"; stroke: "#059669"; font-color: "#065f46"}
-  drain: "hopmail drain\nholds the private key" {class: private}
+  drain: "hopmail-drain\nholds the private key" {class: private}
   mail: "Mail server\nIMAP · JMAP · storage · spam" {class: private}
   drain -> mail: "LMTP or SMTP" {style: {stroke: "#059669"; stroke-width: 2}}
 }

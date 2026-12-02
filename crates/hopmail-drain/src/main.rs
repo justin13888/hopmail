@@ -1,0 +1,124 @@
+//! `hopmail-drain`: the private side of hopmail. It takes sealed messages from the relay, opens
+//! them, and delivers them to the mail server. See the README.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use hopmail_core::cli::out;
+use hopmail_core::config::DrainFile;
+
+#[derive(Parser)]
+#[command(
+    name = "hopmail-drain",
+    version,
+    about = "The private side of hopmail: opens sealed mail and delivers it to your mail server"
+)]
+struct Cli {
+    /// Config file.
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "HOPMAIL_CONFIG",
+        default_value = "/etc/hopmail/drain.toml"
+    )]
+    config: PathBuf,
+    /// More logging (repeatable: debug, trace). Overrides `log.level`; `RUST_LOG` overrides both.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    /// Less logging (repeatable: warn, error).
+    #[arg(short, long, global = true, action = clap::ArgAction::Count, conflicts_with = "verbose")]
+    quiet: u8,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the drain: take sealed mail, open it, deliver it.
+    Run,
+    /// Generate a post-quantum age keypair for sealing: the identity goes to a new file (mode
+    /// 0600), the recipient (public) to stdout for the relay's `seal.recipients`.
+    Keygen {
+        /// Where to write the identity. Must not exist.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Config commands.
+    #[command(subcommand)]
+    Config(ConfigCmd),
+    /// Print the OpenAPI 3.1 document of the push listener.
+    Openapi,
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Parse and validate the config file, and load the keys and certificates it names.
+    Check,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let verbosity = hopmail_core::cli::verbosity(cli.verbose, cli.quiet);
+    match run(cli, verbosity) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            hopmail_core::cli::err("hopmail-drain", &e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<DrainFile, String> {
+    DrainFile::load(path).map_err(|e| e.to_string())
+}
+
+fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
+    match cli.cmd {
+        Cmd::Keygen { out: path } => {
+            let kp = hopmail_core::seal::generate();
+            hopmail_core::cli::write_private(&path, format!("{}\n", kp.identity).as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            out(&kp.recipient);
+            Ok(())
+        }
+        Cmd::Openapi => {
+            out(&hopmail_drain::push::openapi()?);
+            Ok(())
+        }
+        Cmd::Config(ConfigCmd::Check) => {
+            let cfg = load(&cli.config)?;
+            let mut reg = prometheus_client::registry::Registry::default();
+            hopmail_drain::run::prepare(&cfg.drain, &mut reg)?;
+            out("drain: ok");
+            Ok(())
+        }
+        Cmd::Run => serve(load(&cli.config)?, verbosity),
+    }
+}
+
+fn serve(cfg: DrainFile, verbosity: i8) -> Result<(), String> {
+    let d = cfg.drain.clone();
+    let rt = hopmail_core::cli::runtime()?;
+    rt.block_on(async move {
+        let _guard =
+            hopmail_core::telemetry::init(&cfg.log, &cfg.telemetry, verbosity, "hopmail-drain")?;
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            "hopmail drain starting"
+        );
+        let mut registry = prometheus_client::registry::Registry::default();
+        hopmail_core::ops::register_build_info(&mut registry);
+        let (proc, metrics) = hopmail_drain::run::prepare(&d, &mut registry)?;
+        hopmail_drain::run::run(
+            d,
+            proc,
+            metrics,
+            registry,
+            cfg.telemetry.listen,
+            hopmail_core::cli::signals(),
+        )
+        .await
+    })
+}

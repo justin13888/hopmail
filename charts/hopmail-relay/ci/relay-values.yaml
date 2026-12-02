@@ -1,0 +1,31 @@
+config: |
+  [telemetry]
+  listen = "0.0.0.0:9090"
+  [relay]
+  hostname = "mx.example.org"
+  domains = ["example.org"]
+  listen = "0.0.0.0:2525"
+  data_dir = "/var/lib/hopmail"
+  default_target = "me@mail.example.org"
+  seal = { recipients = ["/etc/hopmail/keys/drain.pub"] }
+  [relay.drain_api]
+  listen = "0.0.0.0:8443"
+  cert = "/etc/hopmail/tls/tls.crt"
+  key = "/etc/hopmail/tls/tls.key"
+  client_ca = "/etc/hopmail/tls/ca.crt"
+ports: {smtp: 2525, drain-api: 8443, metrics: 9090}
+volumes:
+  - name: keys
+    secret: {secretName: hopmail-keys}
+  - name: tls
+    secret: {secretName: hopmail-drain-api-tls}
+volumeMounts:
+  - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
+  - {name: tls, mountPath: /etc/hopmail/tls, readOnly: true}
+networkPolicy:
+  enabled: true
+  ingress:
+    drain-api:
+      - ipBlock: {cidr: 192.0.2.0/24}
+serviceMonitor: {enabled: true}
+prometheusRule: {enabled: true}

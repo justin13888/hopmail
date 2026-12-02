@@ -15,7 +15,7 @@ Exit criteria, for `0.1.0`:
 - [ ] Resident memory measured idle and under 32 concurrent sessions, and the README's "tens of MiB" replaced with the numbers.
 - [ ] Bitwarden alias creation tried from the web vault, the browser extension, desktop, Android and iOS, and the README's *to be checked* replaced with the result.
 - [ ] DuckDuckGo's forwarding headers measured from real forwarded mail, and the README's *to be measured* replaced with what can be relied on.
-- [ ] The image and chart running on a real cluster on both amd64 and arm64.
+- [ ] Both images and charts running on a real cluster on both amd64 and arm64.
 - [ ] No cargo-vet exemptions left for direct dependencies.
 
 Then the previous MX is removed and `0.1.0` is released.
@@ -39,9 +39,9 @@ Exit criteria, for 1.0 ("stable"):
 1. Read the release notes for config, `data_dir` and API changes.
 2. Back up `data_dir` (it's ciphertext and the state database; safe to copy anywhere).
 3. Upgrade the drain first, then the queue. A drain opens anything an older or newer queue seals: the seal frame is versioned (`HOPMAIL1`).
-4. Watch [what to watch](README.md#what-to-watch) for an hour, and `hopmail_messages_accepted_total` for the first real message.
+4. Watch [what to watch](README.md#what-to-watch) for an hour, and `hopmail_relay_messages_accepted_total` for the first real message.
 
-To roll back: if the release notes say `data_dir` is compatible with the previous version, put the previous binary back and restart. If not, run until `hopmail_queue_messages` is 0 with the drain up, stop the queue (senders retry, or use the backup MX), then restore the previous binary and the `data_dir` backup. Never copy spool files between data directories: at startup the queue deletes any spool file without an index row, as the leftover of an interrupted write.
+To roll back: if the release notes say `data_dir` is compatible with the previous version, put the previous binary back and restart. If not, run until `hopmail_relay_spool_messages` is 0 with the drain up, stop the queue (senders retry, or use the backup MX), then restore the previous binary and the `data_dir` backup. Never copy spool files between data directories: at startup the queue deletes any spool file without an index row, as the leftover of an interrupted write.
 
 ## What "runtime errors are detectable" means here
 

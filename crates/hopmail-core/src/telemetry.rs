@@ -74,7 +74,7 @@ pub fn filter(log: &LogConfig, verbosity: i8) -> Result<EnvFilter, String> {
     // directive (`hickory_net=debug,info`) is taken as written.
     let bare_verbose = matches!(base.trim(), "debug" | "trace");
     let base = if bare_verbose {
-        format!("info,hopmail={base},hopmail_core={base},hopmail_queue={base},hopmail_drain={base}")
+        format!("info,hopmail={base},hopmail_core={base},hopmail_relay={base},hopmail_drain={base}")
     } else {
         base
     };
@@ -209,7 +209,7 @@ mod tests {
             filter(&log, 1)
                 .unwrap()
                 .to_string()
-                .contains("hopmail_queue=debug")
+                .contains("hopmail_relay=debug")
         );
         assert_eq!(filter(&log, -2).unwrap().to_string(), "error");
         let debug = LogConfig {

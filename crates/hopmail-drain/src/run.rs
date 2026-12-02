@@ -1,4 +1,4 @@
-//! Starting the drain: everything `hopmail drain` runs, wired together.
+//! Starting the drain: everything `hopmail-drain run` runs, wired together.
 
 use std::sync::Arc;
 

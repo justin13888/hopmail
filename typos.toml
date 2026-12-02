@@ -7,7 +7,7 @@ extend-exclude = [
   "target/",
   "supply-chain/",
   "*.svg",
-  "crates/hopmail-queue/web-dist/",
+  "crates/hopmail-relay/web-dist/",
 ]
 
 [default.extend-words]
