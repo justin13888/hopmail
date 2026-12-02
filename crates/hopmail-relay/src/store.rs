@@ -22,6 +22,8 @@ const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const LOGINS: TableDefinition<&str, &[u8]> = TableDefinition::new("logins");
 const SPOOL: TableDefinition<u128, &[u8]> = TableDefinition::new("spool");
+/// Ledger number → message id: the spool in arrival order, since ids are random.
+const SPOOL_ORDER: TableDefinition<(u64, u64), u128> = TableDefinition::new("spool_order");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Ledger numbers voided and not yet acknowledged by the drain: `(epoch, n)`.
 const VOIDS: TableDefinition<(u64, u64), ()> = TableDefinition::new("voids");
@@ -94,6 +96,7 @@ impl Store {
         tx.open_table(SESSIONS)?;
         tx.open_table(LOGINS)?;
         tx.open_table(SPOOL)?;
+        tx.open_table(SPOOL_ORDER)?;
         tx.open_table(META)?;
         tx.open_table(VOIDS)?;
         tx.commit()?;
@@ -484,8 +487,9 @@ impl Store {
     /// may answer 250.
     pub fn insert_queued(&self, id: MessageId, q: &Queued) -> Result<()> {
         let tx = self.db.begin_write()?;
-        tx.open_table(SPOOL)?
-            .insert(u128::from_be_bytes(id.to_bytes()), enc(q)?.as_slice())?;
+        let key = u128::from_be_bytes(id.to_bytes());
+        tx.open_table(SPOOL)?.insert(key, enc(q)?.as_slice())?;
+        tx.open_table(SPOOL_ORDER)?.insert(order_key(id, q), key)?;
         tx.commit()?;
         Ok(())
     }
@@ -493,11 +497,14 @@ impl Store {
     /// Removes a message from the index.
     pub fn remove_queued(&self, id: MessageId) -> Result<Option<Queued>> {
         let tx = self.db.begin_write()?;
-        let v = tx
+        let v: Option<Queued> = tx
             .open_table(SPOOL)?
             .remove(u128::from_be_bytes(id.to_bytes()))?
             .map(|v| dec(v.value()))
             .transpose()?;
+        if let Some(q) = &v {
+            tx.open_table(SPOOL_ORDER)?.remove(order_key(id, q))?;
+        }
         tx.commit()?;
         Ok(v)
     }
@@ -514,16 +521,17 @@ impl Store {
     /// Every indexed message, oldest first.
     pub fn all_queued(&self) -> Result<Vec<(MessageId, Queued)>> {
         let tx = self.db.begin_read()?;
+        let order = tx.open_table(SPOOL_ORDER)?;
         let t = tx.open_table(SPOOL)?;
-        t.iter()?
-            .map(|r| {
-                let (k, v) = r?;
-                Ok((
-                    MessageId::from_bytes(k.value().to_be_bytes()),
-                    dec(v.value())?,
-                ))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for r in order.iter()? {
+            let (_, k) = r?;
+            let k = k.value();
+            if let Some(v) = t.get(k)? {
+                out.push((MessageId::from_bytes(k.to_be_bytes()), dec(v.value())?));
+            }
+        }
+        Ok(out)
     }
 
     /// Leases up to `n` messages that aren't leased (or whose lease expired), oldest first.
@@ -538,13 +546,20 @@ impl Store {
         let mut out = Vec::new();
         {
             let mut t = tx.open_table(SPOOL)?;
-            let candidates: Vec<(u128, Queued)> = t
-                .iter()?
-                .filter_map(std::result::Result::ok)
-                .filter_map(|(k, v)| dec::<Queued>(v.value()).ok().map(|q| (k.value(), q)))
-                .filter(|(_, q)| q.lease.as_ref().is_none_or(|l| l.expires_at <= now))
-                .take(n)
-                .collect();
+            let order = tx.open_table(SPOOL_ORDER)?;
+            let mut candidates: Vec<(u128, Queued)> = Vec::new();
+            for r in order.iter()? {
+                if candidates.len() >= n {
+                    break;
+                }
+                let k = r?.1.value();
+                let Some(q) = t.get(k)?.and_then(|v| dec::<Queued>(v.value()).ok()) else {
+                    continue;
+                };
+                if q.lease.as_ref().is_none_or(|l| l.expires_at <= now) {
+                    candidates.push((k, q));
+                }
+            }
             for (k, mut q) in candidates {
                 q.lease = Some(crate::model::Lease {
                     id: new_id(),
@@ -611,6 +626,20 @@ impl Store {
         tx.commit()?;
         Ok(found)
     }
+}
+
+/// Where a message sits in [`SPOOL_ORDER`]: its ledger number.
+fn order_key(id: MessageId, q: &Queued) -> (u64, u64) {
+    q.seq.map_or_else(
+        || {
+            let b = id.to_bytes();
+            (
+                0,
+                u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            )
+        },
+        |s| (s.epoch, s.n),
+    )
 }
 
 fn next_seq(tx: &redb::WriteTransaction) -> Result<u64> {
@@ -731,17 +760,22 @@ mod tests {
         );
     }
 
+    fn n_seq(id: MessageId, ids: &[MessageId]) -> u64 {
+        ids.iter().position(|i| *i == id).unwrap() as u64 + 1
+    }
+
     #[test]
     fn leases_expire_and_release() {
         let (_d, s) = store();
         let ids: Vec<_> = (0..3).map(|_| MessageId::new()).collect();
         for id in &ids {
             let q = Queued {
-                seq: None,
+                seq: Some(Seq {
+                    epoch: 1,
+                    n: n_seq(*id, &ids),
+                }),
                 size: 10,
                 arrived_at: 0,
-                rcpt_hashes: vec![],
-                sender_domain_hash: String::new(),
                 lease: None,
                 attempts: 0,
             };

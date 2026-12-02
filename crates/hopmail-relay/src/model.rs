@@ -219,12 +219,8 @@ impl std::fmt::Debug for PendingLogin {
 pub struct Queued {
     /// Bytes on disk (sealed).
     pub size: u64,
-    /// Arrival.
+    /// Arrival, rounded down to the minute.
     pub arrived_at: Millis,
-    /// Keyed hashes of the accepted recipients.
-    pub rcpt_hashes: Vec<String>,
-    /// Keyed hash of the MAIL FROM domain.
-    pub sender_domain_hash: String,
     /// The current lease, if handed out.
     pub lease: Option<Lease>,
     /// How many times it's been leased.

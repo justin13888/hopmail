@@ -53,46 +53,57 @@ pub enum Admission {
     SenderShare,
 }
 
+/// Spool totals, and each recipient's and sending domain's share. The shares are kept in memory
+/// only, so the disk doesn't link messages to recipients; after a restart they count from zero.
 #[derive(Debug, Default)]
 struct Stats {
     bytes: u64,
     messages: u64,
     per_rcpt: HashMap<String, u64>,
     per_sender: HashMap<String, u64>,
+    /// Who each message spooled since start counts against.
+    shares: HashMap<MessageId, (Vec<String>, String)>,
     refusing: bool,
 }
 
-impl Stats {
-    fn add(&mut self, q: &Queued) {
-        self.bytes += q.size;
-        self.messages += 1;
-        for h in &q.rcpt_hashes {
-            *self.per_rcpt.entry(h.clone()).or_default() += q.size;
+fn sub_share(m: &mut HashMap<String, u64>, k: &str, size: u64) {
+    if let Some(v) = m.get_mut(k) {
+        *v = v.saturating_sub(size);
+        if *v == 0 {
+            m.remove(k);
         }
-        *self
-            .per_sender
-            .entry(q.sender_domain_hash.clone())
-            .or_default() += q.size;
+    }
+}
+
+impl Stats {
+    fn add(&mut self, size: u64) {
+        self.bytes += size;
+        self.messages += 1;
     }
 
-    fn sub(&mut self, q: &Queued) {
-        self.bytes = self.bytes.saturating_sub(q.size);
-        self.messages = self.messages.saturating_sub(1);
-        for h in &q.rcpt_hashes {
-            if let Some(v) = self.per_rcpt.get_mut(h) {
-                *v = v.saturating_sub(q.size);
-                if *v == 0 {
-                    self.per_rcpt.remove(h);
-                }
-            }
+    fn add_shares(&mut self, id: MessageId, size: u64, rcpts: Vec<String>, sender: String) {
+        for h in &rcpts {
+            *self.per_rcpt.entry(h.clone()).or_default() += size;
         }
-        if let Some(v) = self.per_sender.get_mut(&q.sender_domain_hash) {
-            *v = v.saturating_sub(q.size);
-            if *v == 0 {
-                self.per_sender.remove(&q.sender_domain_hash);
+        *self.per_sender.entry(sender.clone()).or_default() += size;
+        self.shares.insert(id, (rcpts, sender));
+    }
+
+    fn sub(&mut self, id: MessageId, size: u64) {
+        self.bytes = self.bytes.saturating_sub(size);
+        self.messages = self.messages.saturating_sub(1);
+        if let Some((rcpts, sender)) = self.shares.remove(&id) {
+            for h in &rcpts {
+                sub_share(&mut self.per_rcpt, h, size);
             }
+            sub_share(&mut self.per_sender, &sender, size);
         }
     }
+}
+
+/// `ms` rounded down to the minute: what the spool records of an arrival.
+fn coarse(ms: i64) -> i64 {
+    ms - ms.rem_euclid(60_000)
 }
 
 /// A snapshot for metrics, readiness and the admin UI.
@@ -284,7 +295,7 @@ impl Spool {
         let mut spooled = Vec::new();
         for (id, q) in indexed {
             if on_disk.remove(&id.to_string()) {
-                stats.add(&q);
+                stats.add(q.size);
                 spooled.extend(q.seq);
             } else {
                 tracing::error!(kind = hopmail_core::telemetry::kind::LOST, msg = %id, seq = ?q.seq, "an accepted message's file is gone; dropping the row");
@@ -377,19 +388,26 @@ impl Spool {
         if matches!(draft.body, Body::Memory(_)) {
             draft.move_to_file().await?;
         }
-        if let Body::File(f) = &mut draft.body {
+        let arrived_at = coarse(now_ms());
+        if let Body::File(mut f) = std::mem::replace(&mut draft.body, Body::Memory(Vec::new())) {
             f.flush().await?;
-            f.sync_all().await?;
+            let f = f.into_std().await;
+            // The file's times say no more than the row; ctime can't be changed (see the README).
+            let t = std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(u64::try_from(arrived_at).unwrap_or(0));
+            tokio::task::spawn_blocking(move || {
+                f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))?;
+                f.sync_all()
+            })
+            .await
+            .map_err(std::io::Error::other)??;
         }
-        draft.body = Body::Memory(Vec::new());
         let dest = self.path(draft.id);
         tokio::fs::rename(&draft.path, &dest).await?;
         sync_dir(&self.dir).await?;
         let q = Queued {
             size: draft.written,
-            arrived_at: i64::try_from(draft.id.timestamp_ms()).unwrap_or_else(|_| now_ms()),
-            rcpt_hashes,
-            sender_domain_hash,
+            arrived_at,
             lease: None,
             attempts: 0,
             seq: Some(seq),
@@ -400,10 +418,11 @@ impl Spool {
             let _ = tokio::fs::remove_file(&dest).await;
             return Err(e.into());
         }
-        self.stats
-            .lock()
-            .expect("stats lock is never poisoned")
-            .add(&q);
+        {
+            let mut s = self.stats.lock().expect("stats lock is never poisoned");
+            s.add(q.size);
+            s.add_shares(id, q.size, rcpt_hashes, sender_domain_hash);
+        }
         self.update_refusing();
         self.added.notify_one();
         Ok(id)
@@ -430,7 +449,7 @@ impl Spool {
             self.stats
                 .lock()
                 .expect("stats lock is never poisoned")
-                .sub(&q);
+                .sub(id, q.size);
             self.update_refusing();
         }
         Ok(())
@@ -608,6 +627,39 @@ mod tests {
             "b.hop and tmp/"
         );
         assert!(s.open_message(b).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_disk_holds_no_recipients_and_only_the_minute() {
+        let (dir, s) = spool(Limits::default());
+        let mut d = s.begin();
+        d.write(b"sealed").await.unwrap();
+        let seq = s.ledger().assign();
+        let id = s
+            .commit(d, seq, vec!["rcpt-hash".into()], "sender-hash".into())
+            .await
+            .unwrap();
+        let (_, q) = s.store().all_queued().unwrap().pop().unwrap();
+        assert_eq!(q.arrived_at % 60_000, 0);
+        let row = serde_json::to_string(&q).unwrap();
+        assert!(!row.contains("hash"), "{row}");
+        let mtime = std::fs::metadata(s.path_of(id))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let ms = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert_eq!(ms % 60_000, 0, "mtime rounded");
+        assert_eq!(
+            s.stats.lock().unwrap().per_rcpt["rcpt-hash"],
+            6,
+            "counted in memory"
+        );
+        s.remove(id).await.unwrap();
+        assert!(s.stats.lock().unwrap().per_rcpt.is_empty());
+        drop(dir);
     }
 
     #[tokio::test]

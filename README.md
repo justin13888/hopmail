@@ -41,7 +41,7 @@ The drain dials out, so the private site needs no open port.
 ## Guarantees
 
 - **`250` means durable.** The relay answers `250` only once the sealed message is fsynced, file and directory, somewhere: in the drain's custody, or, when the drain doesn't take it within `link.handoff_timeout`, in the relay's own spool. A crash before then leaves nothing, and the sender retries.
-- **Plaintext never touches the relay's disk, and usually nothing does.** The message is sealed while it streams in, held in memory, and handed to the drain at the end of DATA; the relay writes it only when the drain is away or slow. Envelope addresses and authentication results go inside the seal. On disk outside the seal: an internal id, size, arrival time, a keyed hash of each recipient and of the sender's domain, and the counters the limits need.
+- **Plaintext never touches the relay's disk, and usually nothing does.** The message is sealed while it streams in, held in memory, and handed to the drain at the end of DATA; the relay writes it only when the drain is away or slow. Envelope addresses and authentication results go inside the seal. On disk outside the seal: a random id, the size, the arrival time rounded to the minute, and the message's ledger number. Which recipient or sending domain a message is for is counted in memory only.
 - **Always on disk somewhere.** The relay deletes a message only when the drain answers `durable`: it's fsynced in the drain's custody, still sealed. The drain deletes it only after the mail server accepted it for every recipient. A broken link, or no answer within `link.timeout`, and the relay offers it again; the drain recognises a repeat.
 - **At-least-once.** Each recipient the mail server accepts is recorded before the next is tried, so a crash re-delivers at most to the recipient in hand. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
 - **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise.
@@ -152,7 +152,7 @@ The relay host is semi-trusted: assume its provider can read its disk and memory
 
 | Who | Can | Can't |
 | --- | --- | --- |
-| Someone who copies the disk or backups | See sizes, arrival times, counts, hashed recipients | Read any message, header or alias note |
+| Someone who copies the disk or backups | See the alias list; sizes and counts of spooled messages, and when they arrived (to the minute in hopmail's records, exactly in the files' inode ctime, which no filesystem lets a process set: put `data_dir` on an encrypted filesystem) | Read any message, header or alias note; tell who a spooled message is for |
 | Root on the running relay host | Read mail as it arrives; drop, delay or forge mail; add aliases | Read mail already spooled; seal to an extra key unnoticed; reach the private site through the drain |
 | A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused with `530`); see that mail flows | Read or alter mail sent with TLS |
 | A forwarding service | Read the mail it forwards | Inject mail to `direct` aliases as anyone but itself |

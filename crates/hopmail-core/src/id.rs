@@ -1,32 +1,21 @@
-//! Message ids: time-ordered, unique, and safe as file names and header values.
+//! Message ids: random, unique, and safe as file names and header values.
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// A message's id: a ULID, so the spool lists in arrival order. It's the spool file name, the
-/// lease key, and (as `X-Hopmail-Id`) the stable header that lets downstream spot a duplicate.
+/// A message's id: 128 random bits, so it says nothing about when the message arrived. Written
+/// like a ULID (26 characters of Crockford base32). It's the spool file name and (as
+/// `X-Hopmail-Id`) the stable header that lets downstream spot a duplicate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MessageId(ulid::Ulid);
 
 impl MessageId {
-    /// A new id for a message arriving now. Strictly increasing within the process, so the
-    /// spool's order is arrival order even within one millisecond.
+    /// A new random id.
     pub fn new() -> Self {
-        static GEN: std::sync::Mutex<ulid::Generator> =
-            std::sync::Mutex::new(ulid::Generator::new());
-        let mut g = GEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The generator only fails when 80 random bits overflow within one millisecond.
-        Self(g.generate().unwrap_or_else(|_| ulid::Ulid::new()))
-    }
-
-    /// Milliseconds since the Unix epoch when the id was made.
-    pub fn timestamp_ms(self) -> u64 {
-        self.0.timestamp_ms()
+        Self(ulid::Ulid(rand::random()))
     }
 
     /// The 16 raw bytes, the key in the spool index.
@@ -75,10 +64,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ids_round_trip_and_order() {
+    fn ids_round_trip() {
         let a = MessageId::new();
         let b = MessageId::new();
-        assert!(a < b, "monotonic within a millisecond");
+        assert_ne!(a, b);
         assert_eq!(a.to_string().parse::<MessageId>().unwrap(), a);
         assert_eq!(MessageId::from_bytes(a.to_bytes()), a);
     }
