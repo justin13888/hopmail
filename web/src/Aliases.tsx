@@ -37,7 +37,7 @@ export function Aliases(props: { me: Me }) {
     return (aliases() ?? []).filter(
       (a) =>
         (filter() === "all" ? a.state !== "deleted" : a.state === filter()) &&
-        (!q || a.email.includes(q)),
+        (!q || (a.email ?? "").includes(q)),
     );
   });
 
@@ -52,7 +52,10 @@ export function Aliases(props: { me: Me }) {
   };
 
   const setState = (a: MaskedEmail, state: AliasState) => {
-    if (state === "deleted" && !confirm(`Delete ${a.email} for good? Mail to it will bounce.`)) {
+    if (
+      state === "deleted" &&
+      !confirm(`Delete ${a.email ?? "this alias"} for good? Mail to it will bounce.`)
+    ) {
       return;
     }
     // Optimistic: the row moves at once, and the refetch corrects it if the server disagreed.
@@ -70,7 +73,7 @@ export function Aliases(props: { me: Me }) {
     <section>
       <div class="heading">
         <h2>Aliases</h2>
-        <CreateAlias me={props.me} onCreate={(a) => act(async () => copy(a.email))} />
+        <CreateAlias me={props.me} onCreate={(a) => act(async () => a.email && copy(a.email))} />
       </div>
       <Show when={error()}>
         <p class="error">{error()}</p>
@@ -114,16 +117,29 @@ export function Aliases(props: { me: Me }) {
                 {(a) => (
                   <tr classList={{ dim: a.state === "deleted" }}>
                     <td>
-                      <button
-                        type="button"
-                        class="address"
-                        title="Copy"
-                        onClick={() => copy(a.email)}
+                      <Show
+                        when={a.email}
+                        fallback={
+                          <span class="muted" title="Sealed to your account key">
+                            sealed address
+                          </span>
+                        }
                       >
-                        {a.email}
-                      </button>
-                      <Show when={copied() === a.email}>
-                        <span class="toast">copied</span>
+                        {(email) => (
+                          <>
+                            <button
+                              type="button"
+                              class="address"
+                              title="Copy"
+                              onClick={() => copy(email())}
+                            >
+                              {email()}
+                            </button>
+                            <Show when={copied() === email()}>
+                              <span class="toast">copied</span>
+                            </Show>
+                          </>
+                        )}
                       </Show>
                       <Show when={a.class !== "direct"}>
                         <span class="tag">{a.class}</span>

@@ -1,5 +1,9 @@
-//! The queue's state database (`state.redb`): users, aliases, tokens, sessions and the spool
+//! The relay's state database (`state.redb`): users, aliases, tokens, sessions and the spool
 //! index. One file, ACID, fsynced on every commit.
+//!
+//! Aliases are keyed by an HMAC of the address under the directory key, which lives outside
+//! `data_dir`, and rows don't hold the address: a copy of the database lists how many aliases
+//! each user has and their states, but not what they are.
 //!
 //! Methods are synchronous and fast (a commit is one fsync). Async callers go through
 //! [`Store::run`], which moves the call to the blocking pool.
@@ -7,6 +11,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use hopmail_core::hash::HashKey;
 use hopmail_core::id::MessageId;
 use hopmail_core::link::Seq;
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
@@ -16,7 +21,9 @@ use serde::de::DeserializeOwned;
 use crate::model::{Alias, Millis, PendingLogin, Queued, Session, Token, User};
 
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
+/// Directory key (see [`Store::key_of`]) → alias.
 const ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");
+/// Alias id → directory key.
 const ALIAS_IDS: TableDefinition<&str, &str> = TableDefinition::new("alias_ids");
 const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
@@ -37,6 +44,11 @@ pub enum StoreError {
     /// A record didn't decode.
     #[error("state record: {0}")]
     Decode(#[from] serde_json::Error),
+    /// The directory key isn't the one the database was made with.
+    #[error(
+        "relay.directory_key_file isn't the key this state database was made with; every alias would be unknown"
+    )]
+    DirectoryKey,
     /// The blocking task panicked or was cancelled.
     #[error("state task: {0}")]
     Join(String),
@@ -65,6 +77,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
+    directory: Arc<HashKey>,
 }
 
 impl std::fmt::Debug for Store {
@@ -82,8 +95,9 @@ fn dec<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
 }
 
 impl Store {
-    /// Opens or creates `path`, and makes sure every table exists.
-    pub fn open(path: &Path) -> Result<Self> {
+    /// Opens or creates `path`, and makes sure every table exists. `directory` keys the alias
+    /// directory; with a different key every alias is unknown.
+    pub fn open(path: &Path, directory: HashKey) -> Result<Self> {
         #[allow(clippy::cast_possible_truncation, reason = "32 MiB")]
         let db = redb::Builder::new()
             .set_cache_size(hopmail_core::memory::RELAY_DB_CACHE as usize)
@@ -99,8 +113,31 @@ impl Store {
         tx.open_table(SPOOL_ORDER)?;
         tx.open_table(META)?;
         tx.open_table(VOIDS)?;
+        {
+            // A different directory key makes every alias unknown, so every message 550s: refuse
+            // to start instead.
+            let check = u64::from_str_radix(&directory.hash("directory-check", "")[..16], 16)
+                .unwrap_or_default();
+            let mut meta = tx.open_table(META)?;
+            let stored = meta.get("directory_check")?.map(|v| v.value());
+            match stored {
+                Some(c) if c != check => return Err(StoreError::DirectoryKey),
+                Some(_) => {}
+                None => {
+                    meta.insert("directory_check", check)?;
+                }
+            }
+        }
         tx.commit()?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            directory: Arc::new(directory),
+        })
+    }
+
+    /// The directory key of an address (case-insensitive).
+    pub fn key_of(&self, email: &str) -> String {
+        self.directory.hash("directory", email)
     }
 
     /// Runs `f` on the blocking pool.
@@ -159,17 +196,21 @@ impl Store {
         {
             let mut seq = next_seq(&tx)?;
             let mut aliases = tx.open_table(ALIASES)?;
-            let owned: Vec<Alias> = aliases
+            let owned: Vec<(String, Alias)> = aliases
                 .iter()?
                 .filter_map(std::result::Result::ok)
-                .filter_map(|(_, v)| dec::<Alias>(v.value()).ok())
-                .filter(|a| a.owner == id && a.state != crate::model::AliasState::Deleted)
+                .filter_map(|(k, v)| {
+                    dec::<Alias>(v.value())
+                        .ok()
+                        .map(|a| (k.value().to_owned(), a))
+                })
+                .filter(|(_, a)| a.owner == id && a.state != crate::model::AliasState::Deleted)
                 .collect();
-            for mut a in owned {
+            for (k, mut a) in owned {
                 a.state = crate::model::AliasState::Deleted;
                 seq += 1;
                 a.modseq = seq;
-                aliases.insert(a.email.as_str(), enc(&a)?.as_slice())?;
+                aliases.insert(k.as_str(), enc(&a)?.as_slice())?;
             }
             tx.open_table(META)?.insert("modseq", seq)?;
         }
@@ -179,27 +220,35 @@ impl Store {
 
     // --- aliases -------------------------------------------------------------------------------
 
-    /// An alias by address (case-insensitive).
+    /// An alias by address (case-insensitive). The returned alias carries the address.
     pub fn alias(&self, email: &str) -> Result<Option<Alias>> {
         let tx = self.db.begin_read()?;
         let t = tx.open_table(ALIASES)?;
-        t.get(email.to_ascii_lowercase().as_str())?
+        let a: Option<Alias> = t
+            .get(self.key_of(email).as_str())?
             .map(|v| dec(v.value()))
-            .transpose()
+            .transpose()?;
+        Ok(a.map(|mut a| {
+            a.email = email.to_ascii_lowercase();
+            a
+        }))
     }
 
-    /// An alias by id.
-    pub fn alias_by_id(&self, id: &str) -> Result<Option<Alias>> {
-        let tx = self.db.begin_read()?;
-        let Some(email) = tx
+    fn alias_key(tx: &redb::ReadTransaction, id: &str) -> Result<Option<String>> {
+        Ok(tx
             .open_table(ALIAS_IDS)?
             .get(id)?
-            .map(|v| v.value().to_owned())
-        else {
+            .map(|v| v.value().to_owned()))
+    }
+
+    /// An alias by id. Its `email` is empty: the directory doesn't hold addresses.
+    pub fn alias_by_id(&self, id: &str) -> Result<Option<Alias>> {
+        let tx = self.db.begin_read()?;
+        let Some(key) = Self::alias_key(&tx, id)? else {
             return Ok(None);
         };
         tx.open_table(ALIASES)?
-            .get(email.as_str())?
+            .get(key.as_str())?
             .map(|v| dec(v.value()))
             .transpose()
     }
@@ -208,40 +257,64 @@ impl Store {
     /// state.
     pub fn insert_alias(&self, alias: &mut Alias) -> Result<bool> {
         alias.email = alias.email.to_ascii_lowercase();
+        let key = self.key_of(&alias.email);
         let tx = self.db.begin_write()?;
         {
             let mut t = tx.open_table(ALIASES)?;
-            if t.get(alias.email.as_str())?.is_some() {
+            if t.get(key.as_str())?.is_some() {
                 return Ok(false);
             }
             let seq = next_seq(&tx)? + 1;
             alias.modseq = seq;
             alias.created_seq = seq;
-            t.insert(alias.email.as_str(), enc(alias)?.as_slice())?;
+            t.insert(key.as_str(), enc(alias)?.as_slice())?;
             tx.open_table(ALIAS_IDS)?
-                .insert(alias.id.as_str(), alias.email.as_str())?;
+                .insert(alias.id.as_str(), key.as_str())?;
             tx.open_table(META)?.insert("modseq", seq)?;
         }
         tx.commit()?;
         Ok(true)
     }
 
-    /// Applies `f` to an existing alias and saves it with a new modseq. Returns the updated
-    /// alias, or `None` if it doesn't exist. `f` returning false leaves it unchanged.
+    /// Applies `f` to the alias with this address and saves it with a new modseq. Returns the
+    /// updated alias, or `None` if it doesn't exist. `f` returning false leaves it unchanged.
     pub fn update_alias(
         &self,
         email: &str,
         f: impl FnOnce(&mut Alias) -> bool,
     ) -> Result<Option<Alias>> {
-        let email = email.to_ascii_lowercase();
+        let r = self.update_alias_key(&self.key_of(email), f)?;
+        Ok(r.map(|mut a| {
+            a.email = email.to_ascii_lowercase();
+            a
+        }))
+    }
+
+    /// [`Store::update_alias`] by alias id.
+    pub fn update_alias_by_id(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Alias) -> bool,
+    ) -> Result<Option<Alias>> {
+        let key = {
+            let tx = self.db.begin_read()?;
+            Self::alias_key(&tx, id)?
+        };
+        match key {
+            Some(k) => self.update_alias_key(&k, f),
+            None => Ok(None),
+        }
+    }
+
+    fn update_alias_key(
+        &self,
+        key: &str,
+        f: impl FnOnce(&mut Alias) -> bool,
+    ) -> Result<Option<Alias>> {
         let tx = self.db.begin_write()?;
         let updated = {
             let mut t = tx.open_table(ALIASES)?;
-            let Some(mut a) = t
-                .get(email.as_str())?
-                .map(|v| dec::<Alias>(v.value()))
-                .transpose()?
-            else {
+            let Some(mut a) = t.get(key)?.map(|v| dec::<Alias>(v.value())).transpose()? else {
                 return Ok(None);
             };
             if !f(&mut a) {
@@ -249,7 +322,7 @@ impl Store {
             }
             let seq = next_seq(&tx)? + 1;
             a.modseq = seq;
-            t.insert(email.as_str(), enc(&a)?.as_slice())?;
+            t.insert(key, enc(&a)?.as_slice())?;
             tx.open_table(META)?.insert("modseq", seq)?;
             a
         };
@@ -283,18 +356,24 @@ impl Store {
         let tx = self.db.begin_write()?;
         let n = {
             let mut t = tx.open_table(ALIASES)?;
-            let stale: Vec<Alias> = t
+            let stale: Vec<(String, Alias)> = t
                 .iter()?
                 .filter_map(std::result::Result::ok)
-                .filter_map(|(_, v)| dec::<Alias>(v.value()).ok())
-                .filter(|a| a.state == crate::model::AliasState::Pending && a.created_at < before)
+                .filter_map(|(k, v)| {
+                    dec::<Alias>(v.value())
+                        .ok()
+                        .map(|a| (k.value().to_owned(), a))
+                })
+                .filter(|(_, a)| {
+                    a.state == crate::model::AliasState::Pending && a.created_at < before
+                })
                 .collect();
             let mut seq = next_seq(&tx)?;
-            for mut a in stale.iter().cloned() {
+            for (k, mut a) in stale.iter().cloned() {
                 seq += 1;
                 a.state = crate::model::AliasState::Deleted;
                 a.modseq = seq;
-                t.insert(a.email.as_str(), enc(&a)?.as_slice())?;
+                t.insert(k.as_str(), enc(&a)?.as_slice())?;
             }
             tx.open_table(META)?.insert("modseq", seq)?;
             stale.len()
@@ -684,7 +763,7 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
-        let s = Store::open(&dir.path().join("state.redb")).unwrap();
+        let s = Store::open(&dir.path().join("state.redb"), HashKey::generate()).unwrap();
         (dir, s)
     }
 
@@ -692,6 +771,7 @@ mod tests {
         Alias {
             id: ulid::Ulid::new().to_string(),
             email: email.into(),
+            sealed_email: None,
             owner: owner.into(),
             class: "direct".into(),
             state: AliasState::Pending,
@@ -722,10 +802,8 @@ mod tests {
             s.alias("QUIET-otter@example.org").unwrap().unwrap().id,
             a.id
         );
-        assert_eq!(
-            s.alias_by_id(&a.id).unwrap().unwrap().email,
-            "quiet-otter@example.org"
-        );
+        // By id, the address isn't known: the directory doesn't hold it.
+        assert_eq!(s.alias_by_id(&a.id).unwrap().unwrap().email, "");
         let before = s.modseq().unwrap();
         let u = s
             .update_alias(&a.email, |a| {
@@ -736,6 +814,29 @@ mod tests {
             .unwrap();
         assert_eq!(u.modseq, before + 1);
         assert_eq!(s.modseq().unwrap(), before + 1);
+    }
+
+    #[test]
+    fn the_database_holds_no_address_and_needs_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let key = HashKey::generate();
+        {
+            let s = Store::open(&path, HashKey::from_hex(&key.to_hex()).unwrap()).unwrap();
+            s.insert_alias(&mut alias("secret-otter@example.org", "local:me"))
+                .unwrap();
+        }
+        let raw = std::fs::read(&path).unwrap();
+        assert!(
+            !raw.windows(12).any(|w| w == b"secret-otter"),
+            "the address is on disk"
+        );
+        assert!(matches!(
+            Store::open(&path, HashKey::generate()),
+            Err(StoreError::DirectoryKey)
+        ));
+        let s = Store::open(&path, key).unwrap();
+        assert!(s.alias("secret-otter@example.org").unwrap().is_some());
     }
 
     #[test]

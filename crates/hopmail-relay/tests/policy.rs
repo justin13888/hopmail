@@ -36,6 +36,12 @@ async fn start(limits: &str, verify: Offline) -> Queue {
         .local_addr()
         .unwrap()
         .port();
+    let dkey = format!("{}.dkey", dir.path().join("data").display());
+    std::fs::write(
+        &dkey,
+        hopmail_core::hash::HashKey::generate().to_hex().as_str(),
+    )
+    .unwrap();
     let toml = format!(
         r#"
 [relay]
@@ -43,6 +49,7 @@ hostname = "mx.example.org"
 domains = ["example.org"]
 listen = "127.0.0.1:{port}"
 data_dir = "{data}"
+directory_key_file = "{data}.dkey"
 default_target = "me@mail.internal"
 seal = {{ none = true }}
 link = {{ listen = "127.0.0.1:0", key = "{key}", drain_key = "{drain}" }}
@@ -67,6 +74,7 @@ require = {{ spf_domain = "duck.com", dkim_domain = "duck.com" }}
         id: "local:me".into(),
         name: "me".into(),
         target: None,
+        account_public: None,
         admin: false,
         created_at: 0,
     };

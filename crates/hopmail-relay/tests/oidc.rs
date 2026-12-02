@@ -99,6 +99,12 @@ async fn sign_in_and_out() {
     let dir = tempfile::tempdir().unwrap();
     let secret = dir.path().join("secret");
     std::fs::write(&secret, "s3cret\n").unwrap();
+    let dkey = format!("{}.dkey", dir.path().join("data").display());
+    std::fs::write(
+        &dkey,
+        hopmail_core::hash::HashKey::generate().to_hex().as_str(),
+    )
+    .unwrap();
     let toml = format!(
         r#"
 [relay]
@@ -106,6 +112,7 @@ hostname = "mx.example.org"
 domains = ["example.org"]
 listen = "127.0.0.1:1"
 data_dir = "{data}"
+directory_key_file = "{data}.dkey"
 seal = {{ none = true }}
 link = {{ listen = "127.0.0.1:0", key = "unused", drain_key = "ed25519:s8M0iVVph97jCFtITCw3iC8NefAFb+J256Wun2D3NWU=" }}
 [relay.api]

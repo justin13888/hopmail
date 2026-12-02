@@ -12,6 +12,7 @@ hostname = "mx.localhost"
 domains = ["example.test"]
 listen = "127.0.0.1:2525"
 data_dir = "/state/relay"
+directory_key_file = "/state/relay-directory.key"
 default_target = "me@example.test"
 seal = { recipients = ["/state/drain.pub"] }
 

@@ -405,6 +405,7 @@ pub(super) async fn callback(
         id: format!("oidc:{}", claims.sub),
         name,
         target,
+        account_public: None,
         admin,
         created_at: now_ms(),
     };

@@ -199,6 +199,11 @@ impl Aliases {
         }
         let sealed_note = self.seal_note(&req.note)?;
         let explicit = req.email.is_some();
+        let o = owner.to_owned();
+        let account = self
+            .store
+            .run(move |s| Ok(s.user(&o)?.and_then(|u| u.account_public)))
+            .await?;
         for _ in 0..8 {
             let email = if let Some(e) = &req.email {
                 let (local, domain) = e
@@ -226,8 +231,18 @@ impl Aliases {
                 };
                 generate_address(&domain)
             };
+            let sealed_email = match &account {
+                Some(k) => Some(
+                    base64::engine::general_purpose::STANDARD.encode(
+                        hopmail_core::seal::seal_to(k, email.as_bytes())
+                            .map_err(|e| AliasError::Seal(e.to_string()))?,
+                    ),
+                ),
+                None => None,
+            };
             let mut alias = Alias {
                 id: ulid::Ulid::new().to_string(),
+                sealed_email,
                 email,
                 owner: owner.to_owned(),
                 class: class.clone(),
@@ -288,11 +303,11 @@ impl Aliases {
             Some(n) => Some(self.seal_note(n)?),
             None => None,
         };
-        let email = existing.email.clone();
+        let id = existing.id.clone();
         let updated = self
             .store
             .run(move |s| {
-                s.update_alias(&email, |a| {
+                s.update_alias_by_id(&id, |a| {
                     if let Some(st) = patch.state {
                         a.state = st;
                     }
@@ -396,6 +411,7 @@ pub fn resolve(
                 alias: Box::new(Alias {
                     id: "system".into(),
                     email: rcpt.clone(),
+                    sealed_email: None,
                     owner: String::new(),
                     class: "system".into(),
                     state: AliasState::Enabled,
@@ -455,7 +471,11 @@ mod tests {
 
     fn setup() -> (tempfile::TempDir, Aliases) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("s.redb")).unwrap();
+        let store = Store::open(
+            &dir.path().join("s.redb"),
+            hopmail_core::hash::HashKey::generate(),
+        )
+        .unwrap();
         let kp = hopmail_core::seal::generate();
         let seal = Recipients::load(&[kp.recipient]).unwrap();
         (
@@ -472,6 +492,35 @@ mod tests {
         let parts: Vec<_> = local.split('-').collect();
         assert_eq!(parts.len(), 4);
         assert!(parts[3].parse::<u8>().unwrap() >= 10);
+    }
+
+    #[tokio::test]
+    async fn the_address_is_sealed_to_the_owner_when_they_have_a_key() {
+        let (_d, al) = setup();
+        let kp = hopmail_core::seal::generate();
+        let user = |account_public| User {
+            id: "local:me".into(),
+            name: "me".into(),
+            target: None,
+            account_public,
+            admin: false,
+            created_at: 0,
+        };
+        al.ensure_user(user(None)).await.unwrap();
+        let a = al.create("local:me", NewAlias::default()).await.unwrap();
+        assert_eq!(a.sealed_email, None, "no key, so shown once only");
+        al.store()
+            .put_user(&user(Some(kp.recipient.clone())))
+            .unwrap();
+        let b = al.create("local:me", NewAlias::default()).await.unwrap();
+        let sealed = b.sealed_email.unwrap();
+        assert!(!sealed.contains(&b.email));
+        let listed = al.store().aliases(Some("local:me")).unwrap();
+        assert!(listed.iter().all(|x| x.email.is_empty()));
+        assert_eq!(
+            listed.iter().filter(|x| x.sealed_email.is_some()).count(),
+            1
+        );
     }
 
     #[tokio::test]

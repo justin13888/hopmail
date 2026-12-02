@@ -146,6 +146,7 @@ impl RelayConfig {
             v.push(o.client_secret_file.clone());
         }
         v.push(self.link.key.clone());
+        v.push(self.directory_key_file.clone());
         v
     }
 
@@ -169,6 +170,9 @@ impl RelayConfig {
         }
         if q.domains.is_empty() {
             return bad("relay.domains is empty; list the domains hopmail answers for".into());
+        }
+        if q.directory_key_file.starts_with(&q.data_dir) {
+            return bad("relay.directory_key_file must be outside data_dir, so a copy of data_dir alone can't test addresses against the directory".into());
         }
         if q.seal.recipients.is_empty() && !q.seal.none {
             return bad("relay.seal.recipients is empty; add a key, or set `none = true` to store plaintext".into());
@@ -308,6 +312,10 @@ pub struct RelayConfig {
     /// Where state lives: `spool/` (sealed messages), `state.redb` (directory, index, sessions)
     /// and `hash.key`. Must be on a filesystem where fsync means durable.
     pub data_dir: PathBuf,
+    /// The key that turns alias addresses into the directory's keys (HMAC), so the state database
+    /// doesn't hold the addresses. Outside `data_dir`: a backup or disk image of `data_dir` alone
+    /// then can't test guesses. `hopmail-relay directory-key --out FILE` makes one.
+    pub directory_key_file: PathBuf,
     /// Unclaimed `pending` aliases are deleted after this long.
     #[serde(default = "default_pending_ttl")]
     pub pending_ttl: Span,

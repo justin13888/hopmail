@@ -10,6 +10,7 @@ mkdir -p "$state/relay"
 
 printf 'dev-secret\n' >"$state/oidc-secret"
 relay_key=$(cargo run -q -p hopmail-relay -- link-key --out "$state/relay-link.key")
+cargo run -q -p hopmail-relay -- directory-key --out "$state/relay-directory.key"
 drain_key=$(cargo run -q -p hopmail-drain -- link-key --out "$state/drain-link.key")
 for side in relay drain; do
   sed -e "s|@RELAY_LINK_KEY@|$relay_key|" -e "s|@DRAIN_LINK_KEY@|$drain_key|" \

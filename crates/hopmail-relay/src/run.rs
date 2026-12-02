@@ -37,6 +37,20 @@ pub fn load_hash_key(data_dir: &Path) -> Result<HashKey, String> {
     }
 }
 
+/// Reads `relay.directory_key_file`. Never created here: a missing mount must not quietly start
+/// a new, empty-looking directory.
+pub fn load_directory_key(path: &Path) -> Result<HashKey, String> {
+    let s = std::fs::read_to_string(path)
+        .map(hopmail_core::secret::Zeroizing::new)
+        .map_err(|e| {
+            format!(
+                "reading relay.directory_key_file {}: {e} (make one with `hopmail-relay directory-key --out FILE`)",
+                path.display()
+            )
+        })?;
+    HashKey::from_hex(s.trim()).map_err(|e| format!("relay.directory_key_file: {e}"))
+}
+
 /// What the relay's parts need from outside: how to check mail authentication. The real thing is
 /// [`crate::auth::Dns`]; tests pass [`crate::auth::Offline`].
 pub struct Deps {
@@ -75,7 +89,9 @@ pub fn open(cfg: &RelayConfig, registry: &mut Registry) -> Result<Parts, String>
     } else {
         Recipients::load(&cfg.seal.recipients).map_err(|e| format!("relay.seal.recipients: {e}"))?
     };
-    let store = Store::open(&cfg.data_dir.join("state.redb")).map_err(|e| e.to_string())?;
+    let directory = load_directory_key(&cfg.directory_key_file)?;
+    let store =
+        Store::open(&cfg.data_dir.join("state.redb"), directory).map_err(|e| e.to_string())?;
     let limits = Arc::new(cfg.limits.clone());
     let spool = Spool::open(&cfg.data_dir, store.clone(), limits).map_err(|e| e.to_string())?;
     let classes = cfg.classes.iter().map(|c| c.name.clone()).collect();

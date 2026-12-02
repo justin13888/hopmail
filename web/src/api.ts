@@ -25,10 +25,15 @@ export async function call<T>(
   return data;
 }
 
-/** A MaskedEmail, as the queue returns it. Notes are sealed, so never shown. */
+/**
+ * A MaskedEmail, as the relay returns it. Notes are sealed, so never shown. The relay doesn't keep
+ * addresses: `email` is set only on the reply to a create, and `sealedEmail` (sealed to the
+ * owner's account key) is what a list carries.
+ */
 export interface MaskedEmail {
   id: string;
-  email: string;
+  email: string | null;
+  sealedEmail: string | null;
   state: AliasState;
   createdAt: string;
   createdBy: string;

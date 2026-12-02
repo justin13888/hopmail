@@ -152,7 +152,7 @@ The relay host is semi-trusted: assume its provider can read its disk and memory
 
 | Who | Can | Can't |
 | --- | --- | --- |
-| Someone who copies the disk or backups | See the alias list; sizes and counts of spooled messages, and when they arrived (to the minute in hopmail's records, exactly in the files' inode ctime, which no filesystem lets a process set: put `data_dir` on an encrypted filesystem) | Read any message, header or alias note; tell who a spooled message is for |
+| Someone who copies the disk or backups | See how many aliases each user has, in which states; with the directory key too, test whether a guessed address is an alias. Sizes and counts of spooled messages, and when they arrived (to the minute in hopmail's records, exactly in the files' inode ctime, which no filesystem lets a process set: put `data_dir` on an encrypted filesystem) | Read any message, header or alias note; tell who a spooled message is for |
 | Root on the running relay host | Read mail as it arrives; drop, delay or forge mail; add aliases | Read mail already spooled; seal to an extra key unnoticed; reach the private site through the drain |
 | A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused with `530`); see that mail flows | Read or alter mail sent with TLS |
 | A forwarding service | Read the mail it forwards | Inject mail to `direct` aliases as anyone but itself |
@@ -181,10 +181,11 @@ Residual: TLS between senders and the relay is only as post-quantum as the sende
    hopmail-drain keygen --out /etc/hopmail/keys/drain.key  # prints age1pq1…
    hopmail-drain keygen --out recovery.key                 # prints age1pq1…; store offline
    ```
-2. Make the link keys, one per side; each prints the public key the other side pins:
+2. Make the link keys, one per side (each prints the public key the other side pins), and the relay's directory key:
    ```sh
    hopmail-relay link-key --out /etc/hopmail/keys/relay-link.key  # prints ed25519:…, for the drain's link.relay_key
    hopmail-drain link-key --out /etc/hopmail/keys/drain-link.key  # prints ed25519:…, for the relay's link.drain_key
+   hopmail-relay directory-key --out /etc/hopmail/keys/directory.key  # back it up apart from data_dir
    ```
 3. Configure the relay from [`examples/relay.toml`](examples/relay.toml) and the drain from [`examples/drain.toml`](examples/drain.toml), then check each with `hopmail-relay config check` and `hopmail-drain config check`.
 4. Start them: `hopmail-relay run` on the public host, `hopmail-drain run` beside the mail server. They log JSON to stdout and stop cleanly on SIGTERM.
@@ -243,6 +244,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `tls.cert`, `tls.key` | off | STARTTLS certificate (PEM), reloaded on change |
 | `tls.require`, `tls.exempt` | `true`, `[]` | Refuse MAIL before STARTTLS (`530`), except from these CIDRs |
 | `data_dir` | required | `spool/`, `state.redb`, `hash.key`, `control.sock` |
+| `directory_key_file` | required | Key the alias directory is indexed by, so `state.redb` holds no addresses. Outside `data_dir`, on a secret mount; back it up apart from `data_dir`: without it every alias is unknown |
 | `pending_ttl` | `7d` | Unclaimed `pending` aliases are deleted after this |
 | `default_target` | none | Mailbox for aliases whose owner has no target, and for `postmaster@` |
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
@@ -327,8 +329,9 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `hopmail-relay config check`, `hopmail-drain config check` | Validate the config, then exit |
 | `hopmail-drain keygen --out FILE` | New age identity; prints the public key |
 | `hopmail-relay link-key --out FILE`, `hopmail-drain link-key --out FILE` | Make the link key if missing; print its public key |
+| `hopmail-relay directory-key --out FILE` | Make the directory key; never overwrites |
 | `hopmail-relay user add\|list\|remove` | Users (`--target`, `--admin`) |
-| `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state |
+| `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state, by id or address. `list` shows ids, not addresses: the relay keeps those sealed to their owner |
 | `hopmail-relay token create\|list\|revoke` | API tokens |
 | `hopmail-relay status` | Spool fill and oldest message |
 | `hopmail-relay openapi` | Print the public API's OpenAPI document |
@@ -358,7 +361,7 @@ The user, alias, token and status commands talk to the running relay through `da
 
 The charts' `prometheusRule` installs the first six, and `hopmail_relay_link_up == 0` for 15m. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
 
-**Backups**: the relay's spool and the drain's custody are ciphertext and safe to back up anywhere; the relay's `state.redb` holds aliases, users and token hashes, and `hash.key` the key behind the hashed recipients. The recovery key belongs offline.
+**Backups**: the relay's spool and the drain's custody are ciphertext and safe to back up anywhere; the relay's `state.redb` holds aliases (keyed by `directory_key_file`, without their addresses), users and token hashes, and `hash.key` the key behind the hashed recipients in logs. Back up the directory key separately: it's what makes the aliases findable, and what a stolen backup lacks. The recovery key belongs offline.
 
 **Outbound connections**: the relay makes DNS queries and connects to the OIDC provider. It never sends mail, and never connects to the drain; the drain dials it.
 

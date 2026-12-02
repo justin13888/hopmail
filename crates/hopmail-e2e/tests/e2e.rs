@@ -208,6 +208,14 @@ impl World {
 
     /// The relay's config; `extra` goes into `[relay.link]`.
     fn relay(&self, extra: &str) -> RelayConfig {
+        let dkey = format!("{}.dkey", self.p("data").display());
+        if !std::path::Path::new(&dkey).exists() {
+            std::fs::write(
+                &dkey,
+                hopmail_core::hash::HashKey::generate().to_hex().as_str(),
+            )
+            .unwrap();
+        }
         let toml = format!(
             r#"
 [relay]
@@ -215,6 +223,7 @@ hostname = "mx.example.org"
 domains = ["example.org"]
 listen = "127.0.0.1:{smtp}"
 data_dir = "{data}"
+directory_key_file = "{data}.dkey"
 default_target = "me@mail.internal"
 seal = {{ recipients = ["{rcpt}"] }}
 limits = {{ banner_delay = "0s" }}
@@ -269,6 +278,7 @@ relay_key = "{relay}"
             id: "local:me".into(),
             name: "me".into(),
             target: None,
+            account_public: None,
             admin: true,
             created_at: 0,
         };

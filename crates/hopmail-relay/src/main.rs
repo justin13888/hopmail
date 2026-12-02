@@ -46,6 +46,14 @@ enum Cmd {
     Config(ConfigCmd),
     /// Print the OpenAPI 3.1 document of the public API.
     Openapi,
+    /// Create the directory key (for `relay.directory_key_file`) at `--out`. Refuses to overwrite:
+    /// a lost or replaced key makes every alias unknown. Keep it outside `data_dir`, and back it
+    /// up separately.
+    DirectoryKey {
+        /// The key file, created with mode 0600.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
     /// Create the link key (Ed25519) at `--out` unless it exists, and print its public key for
     /// the drain's `link.relay_key`.
     LinkKey {
@@ -202,6 +210,12 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
         }
         Cmd::Size => {
             out(hopmail_core::memory::relay_command(&cli.config)?.trim_end());
+            Ok(())
+        }
+        Cmd::DirectoryKey { out: path } => {
+            let key = hopmail_core::hash::HashKey::generate();
+            hopmail_core::cli::write_private(&path, key.to_hex().as_bytes())
+                .map_err(|e| format!("writing {}: {e}", path.display()))?;
             Ok(())
         }
         Cmd::LinkKey { out: path } => {

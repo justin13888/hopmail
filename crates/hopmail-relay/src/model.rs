@@ -41,6 +41,10 @@ pub struct User {
     pub name: String,
     /// Default downstream mailbox for this user's aliases.
     pub target: Option<String>,
+    /// The public half of the user's account key (`age1pq1…`), which alias addresses and
+    /// history are sealed to. Set once the user creates the key in the web UI.
+    #[serde(default)]
+    pub account_public: Option<String>,
     /// From the OIDC admin group at the last sign-in, or set with the CLI.
     #[serde(default)]
     pub admin: bool,
@@ -100,8 +104,15 @@ impl std::str::FromStr for AliasState {
 pub struct Alias {
     /// Stable id (a ULID).
     pub id: String,
-    /// The full address, lowercase.
+    /// The full address, lowercase. Never stored: known only where the caller had it (on
+    /// creation, or from RCPT TO), and empty otherwise.
+    #[serde(skip)]
     pub email: String,
+    /// The address sealed to the owner's account key (base64 of an age file), so the owner's
+    /// unlocked browser can show it. `None` when the owner had no account key at creation: then
+    /// the address was shown once and is gone.
+    #[serde(default)]
+    pub sealed_email: Option<String>,
     /// The owning [`User::id`].
     pub owner: String,
     /// `direct`, `system`, or the name of a configured handoff class.

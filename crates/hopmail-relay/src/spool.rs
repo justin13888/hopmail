@@ -586,7 +586,11 @@ mod tests {
 
     fn spool(limits: Limits) -> (tempfile::TempDir, Spool) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("state.redb")).unwrap();
+        let store = Store::open(
+            &dir.path().join("state.redb"),
+            hopmail_core::hash::HashKey::generate(),
+        )
+        .unwrap();
         let s = Spool::open(dir.path(), store, Arc::new(limits)).unwrap();
         (dir, s)
     }

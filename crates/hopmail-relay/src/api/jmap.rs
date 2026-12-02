@@ -163,7 +163,9 @@ fn method_error(kind: &str, description: impl Into<String>) -> (String, Value) {
 fn masked(a: &Alias, admin: bool) -> Value {
     let mut v = json!({
         "id": a.id,
-        "email": a.email,
+        // The directory doesn't hold addresses: known on creation, sealed to the owner after.
+        "email": (!a.email.is_empty()).then_some(&a.email),
+        "sealedEmail": a.sealed_email,
         "state": a.state.as_str(),
         "forDomain": "",
         "description": "",

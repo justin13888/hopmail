@@ -6,6 +6,7 @@ config: |
   domains = ["example.org"]
   listen = "0.0.0.0:2525"
   data_dir = "/var/lib/hopmail"
+  directory_key_file = "/etc/hopmail/keys/directory.key"
   default_target = "me@mail.example.org"
   seal = { recipients = ["/etc/hopmail/keys/drain.pub"] }
   [relay.link]

@@ -251,7 +251,26 @@ impl Sealer {
     }
 }
 
-/// Seals a whole message in one call. For tests and the proxy path.
+/// Seals `data` to one post-quantum age recipient (`age1pq1…`), as a plain age file: for small
+/// records only the holder of that key reads, such as an alias address sealed to its owner.
+pub fn seal_to(recipient: &str, data: &[u8]) -> Result<Vec<u8>, SealError> {
+    use std::io::Write as _;
+    let r: age::pq::Recipient = recipient
+        .parse()
+        .map_err(|e| SealError::Key(format!("recipient: {e}")))?;
+    let enc = age::Encryptor::with_recipients(std::iter::once(&r as &dyn age::Recipient))
+        .map_err(|e| SealError::Seal(e.to_string()))?;
+    let mut out = Vec::with_capacity(data.len() + 2048);
+    let mut w = enc
+        .wrap_output(&mut out)
+        .map_err(|e| SealError::Seal(e.to_string()))?;
+    w.write_all(data)
+        .and_then(|()| w.finish().map(drop))
+        .map_err(|e| SealError::Seal(e.to_string()))?;
+    Ok(out)
+}
+
+/// Seals a whole message in one call, for small payloads such as sealed alias notes.
 pub fn seal_all(
     recipients: &Recipients,
     message: &[u8],
@@ -491,6 +510,23 @@ impl SealError {
 mod tests {
     use super::*;
     use crate::secret::ExposeSecret as _;
+
+    #[test]
+    fn seal_to_is_a_plain_age_file_for_that_key() {
+        use std::io::Read as _;
+        let kp = generate();
+        let sealed = seal_to(&kp.recipient, b"quiet-otter@example.org").unwrap();
+        let id: age::pq::Identity = kp.identity.expose_secret().parse().unwrap();
+        let mut out = Vec::new();
+        age::Decryptor::new(&sealed[..])
+            .unwrap()
+            .decrypt(std::iter::once(&id as &dyn age::Identity))
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, b"quiet-otter@example.org");
+        assert!(seal_to("age1notakey", b"x").is_err());
+    }
 
     fn meta() -> Meta {
         Meta {

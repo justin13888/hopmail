@@ -127,7 +127,11 @@ mod tests {
     #[tokio::test]
     async fn numbers_open_settle_and_void() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("s.redb")).unwrap();
+        let store = Store::open(
+            &dir.path().join("s.redb"),
+            hopmail_core::hash::HashKey::generate(),
+        )
+        .unwrap();
         let l = Ledger::open(store.clone(), []).unwrap();
         let (a, b, c) = (l.assign(), l.assign(), l.assign());
         assert_eq!((a.n, b.n, c.n), (1, 2, 3));

@@ -160,6 +160,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 id: format!("local:{name}"),
                 name,
                 target: target.clone(),
+                account_public: None,
                 admin,
                 created_at: now_ms(),
             };

@@ -24,6 +24,12 @@ struct Api {
 async fn api(admin: bool) -> Api {
     let dir = tempfile::tempdir().unwrap();
     let kp = hopmail_core::seal::generate();
+    let dkey = format!("{}.dkey", dir.path().join("data").display());
+    std::fs::write(
+        &dkey,
+        hopmail_core::hash::HashKey::generate().to_hex().as_str(),
+    )
+    .unwrap();
     let toml = format!(
         r#"
 [relay]
@@ -31,6 +37,7 @@ hostname = "mx.example.org"
 domains = ["example.org", "example.net"]
 listen = "127.0.0.1:1"
 data_dir = "{data}"
+directory_key_file = "{data}.dkey"
 default_target = "me@mail.internal"
 seal = {{ recipients = ["{rcpt}"] }}
 link = {{ listen = "127.0.0.1:0", key = "unused", drain_key = "ed25519:s8M0iVVph97jCFtITCw3iC8NefAFb+J256Wun2D3NWU=" }}
@@ -49,6 +56,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
         id: "local:me".into(),
         name: "Me".into(),
         target: None,
+        account_public: None,
         admin,
         created_at: 0,
     };
@@ -126,7 +134,11 @@ async fn bitwarden_creates_a_pending_alias() {
         .await;
     let list = got[0][1]["list"].as_array().unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["email"], email.as_str());
+    assert_eq!(
+        list[0]["email"],
+        Value::Null,
+        "the relay doesn't keep addresses"
+    );
     assert_eq!(list[0]["state"], "pending");
     assert_eq!(list[0]["createdBy"], "bitwarden");
     assert_eq!(list[0]["forDomain"], "", "sealed, so never shown");
