@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_refused() {
-        let err = RelayFile::parse(&RELAY.replace("level = ", "level = ")).unwrap_err();
+        let err = RelayFile::parse(&RELAY.replace("level = ", "loudness = ")).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
         let err = DrainFile::parse(&format!("{DRAIN}\n[relay]\n")).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
