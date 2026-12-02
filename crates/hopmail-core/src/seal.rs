@@ -412,7 +412,9 @@ impl age::Identity for StanzaRecorder {
     }
 }
 
-fn parse_frame(frame: &SecretVec) -> Result<Opened, SealError> {
+/// Parses an opened frame. Public for the fuzzer; [`Opener::open`] is the way in.
+#[doc(hidden)]
+pub fn parse_frame(frame: &SecretVec) -> Result<Opened, SealError> {
     let bad = || SealError::Open("truncated or malformed frame".into());
     if frame.len() < HEAD.len() + 4 + TAIL.len()
         || !frame.starts_with(HEAD)

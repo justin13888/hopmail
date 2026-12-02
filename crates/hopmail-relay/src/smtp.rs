@@ -1174,3 +1174,41 @@ impl Session {
         }
     }
 }
+
+/// Runs one SMTP session over `input`, with offline checks and no TLS or link: messages that pass
+/// are spooled. For `fuzz/`.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
+    let ctx = Arc::new(Context {
+        cfg: Arc::clone(&parts.cfg),
+        spool: parts.spool.clone(),
+        aliases: parts.aliases.clone(),
+        limiter: Limiter::new(&parts.cfg.limits),
+        verify: Arc::new(crate::auth::Offline::default()),
+        metrics: parts.metrics.clone(),
+        hash: HashKey::generate(),
+        seal: parts.seal.clone(),
+        tls: None,
+        link: None,
+    });
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (mut rd, mut wr) = tokio::io::split(client);
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    let mut session = Session::new(ctx, IpAddr::from([192, 0, 2, 1]));
+    let feed = async {
+        let _ = wr.write_all(input).await;
+        let _ = wr.shutdown().await;
+    };
+    let drain = async {
+        let mut sink = [0u8; 4096];
+        while matches!(rd.read(&mut sink).await, Ok(n) if n > 0) {}
+    };
+    let serve = async {
+        session.run(Box::new(server), rx).await;
+        if let Some(d) = session.draft.take() {
+            d.abort().await;
+        }
+    };
+    tokio::join!(feed, drain, serve);
+}

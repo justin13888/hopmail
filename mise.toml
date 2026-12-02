@@ -106,6 +106,11 @@ run = "cog check"
 description = "Render docs/diagrams/*.d2 to SVG"
 run = "scripts/diagrams.sh"
 
+[tasks.fuzz]
+description = "Fuzz one target (smtp_session, proxy_header, seal_frame, link_frames); needs nightly and cargo-fuzz"
+dir = "fuzz"
+run = "cargo +nightly fuzz run"
+
 [tasks."diagrams:check"]
 description = "Fail if a committed SVG differs from what its .d2 source renders"
 run = "scripts/diagrams.sh --check"

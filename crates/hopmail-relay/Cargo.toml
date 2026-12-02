@@ -18,6 +18,8 @@ workspace = true
 default = ["otlp"]
 # OTLP trace export (`telemetry.otlp_endpoint`).
 otlp = ["hopmail-core/otlp"]
+# Entry points for `fuzz/`; never in a release build.
+fuzzing = []
 
 [[bin]]
 name = "hopmail-relay"

@@ -1,0 +1,48 @@
+# Fuzz targets: `mise run fuzz -- <target>` (needs nightly and cargo-fuzz). A workspace of its
+# own, so libfuzzer-sys never enters the shipped build or its supply-chain checks.
+[package]
+name = "hopmail-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hopmail-core = { path = "../crates/hopmail-core", default-features = false }
+hopmail-relay = { path = "../crates/hopmail-relay", default-features = false, features = ["fuzzing"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "io-util"] }
+
+[[bin]]
+name = "smtp_session"
+path = "fuzz_targets/smtp_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_header"
+path = "fuzz_targets/proxy_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seal_frame"
+path = "fuzz_targets/seal_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link_frames"
+path = "fuzz_targets/link_frames.rs"
+test = false
+doc = false
+bench = false
