@@ -217,6 +217,7 @@ async fn housekeeping(parts: Parts, healthy: Arc<AtomicBool>, mut shutdown: watc
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     let mut n: u64 = 0;
     let mut last_age_alert = 0i64;
+    let mut disk_low = false;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -247,6 +248,29 @@ async fn housekeeping(parts: Parts, healthy: Arc<AtomicBool>, mut shutdown: watc
                 }
             }
             Err(e) => warn!(kind = kind::STATE_DB, error = %e, "reading spool usage"),
+        }
+        if let Ok(free) = parts.spool.disk_free() {
+            parts
+                .metrics
+                .disk_free
+                .set(i64::try_from(free).unwrap_or(i64::MAX));
+            let l = &parts.cfg.limits;
+            let low = free
+                < l.min_free
+                    .bytes()
+                    .saturating_add(l.max_message_size.bytes());
+            if low != disk_low {
+                disk_low = low;
+                if low {
+                    parts.metrics.error(kind::QUEUE_FULL);
+                    error!(
+                        kind = kind::QUEUE_FULL,
+                        free, "the spool's disk is nearly full; large messages get 452"
+                    );
+                } else {
+                    info!(free, "the spool's disk has room again");
+                }
+            }
         }
         let probe = parts.cfg.data_dir.join("spool/tmp/.probe");
         let ok = tokio::fs::write(&probe, b"ok").await.is_ok()

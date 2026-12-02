@@ -58,6 +58,8 @@ pub struct RelayMetrics {
     pub spills: Counters,
     /// `hopmail_relay_inflight_memory_bytes`: sealed bytes held in memory by sessions.
     pub inflight_memory: Gauge,
+    /// `hopmail_relay_disk_free_bytes`: free space on the spool's filesystem.
+    pub disk_free: Gauge,
     /// `hopmail_errors_total{kind}`: the `kind` of every logged error.
     pub errors: Counters,
     /// `hopmail_relay_aliases_created_total{via}`.
@@ -88,6 +90,7 @@ impl RelayMetrics {
             ]),
             spills: Counters::default(),
             inflight_memory: Gauge::default(),
+            disk_free: Gauge::default(),
             errors: Counters::default(),
             aliases_created: Counters::default(),
         };
@@ -180,6 +183,11 @@ impl RelayMetrics {
             "hopmail_relay_inflight_memory_bytes",
             "Sealed bytes held in memory by sessions",
             m.inflight_memory.clone(),
+        );
+        r.register(
+            "hopmail_relay_disk_free_bytes",
+            "Free space on the spool's filesystem",
+            m.disk_free.clone(),
         );
         r.register("hopmail_errors", "Logged errors, by kind", m.errors.clone());
         r.register(

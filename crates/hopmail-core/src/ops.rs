@@ -46,8 +46,8 @@ async fn healthz() -> NoContent {
     NoContent
 }
 
-/// The process can do its job: the spool is writable, keys are loaded, and (for the queue) it's
-/// below the high-water mark.
+/// The process can do its job. For the relay: its spool is writable. A full spool still counts as
+/// ready: senders get 452 in session, and an unready relay would lose the link that empties it.
 #[kynos::get("/readyz", operation_id = "readyz")]
 async fn readyz(Inject(ready): Inject<Ready>) -> Result<NoContent, NotReady> {
     (ready.0)().map(|()| NoContent).map_err(NotReady::Reason)

@@ -57,7 +57,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "query",
   "http2",
 ] }
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 secrecy = "0.10"

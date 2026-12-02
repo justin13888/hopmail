@@ -380,6 +380,9 @@ pub struct Limits {
     pub inflight_memory: ByteSize,
     /// Spool message-count ceiling.
     pub max_messages: u64,
+    /// New mail gets 452 when the spool's filesystem would have less than this free after it:
+    /// for a disk smaller than `max_bytes`, or shared.
+    pub min_free: ByteSize,
     /// Above this fraction of either ceiling, new mail gets 452.
     pub high_water: f64,
     /// Accepting resumes below this fraction.
@@ -407,6 +410,7 @@ impl Default for Limits {
             max_bytes: ByteSize(4 << 30),
             inflight_memory: ByteSize(64 << 20),
             max_messages: 50_000,
+            min_free: ByteSize(256 << 20),
             high_water: 0.9,
             low_water: 0.8,
             share: Share::default(),

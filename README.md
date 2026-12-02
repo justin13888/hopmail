@@ -129,7 +129,8 @@ The relay protects itself, and never by dropping accepted mail:
 | Limit | When reached |
 | --- | --- |
 | `max_message_size` | `552` at MAIL (declared size) or during DATA |
-| `max_bytes`, `max_messages` | Above `high_water` of either, new mail gets `452`, so senders keep it and retry. Accepting resumes below `low_water` |
+| `max_bytes`, `max_messages` | Above `high_water` of either, new mail gets `452`, so senders keep it and retry. Accepting resumes below `low_water`. Messages still arriving count toward it |
+| `min_free` | A message that would leave the spool's disk with less than this free gets `452` |
 | `share.per_recipient`, `share.per_sender_domain` | One recipient or sending domain may hold at most this fraction of the spool, so one flood can't fill it for everyone |
 | `max_age` | Alert only. Mail is never dropped for age |
 | `max_concurrency`, `per_source` | `421` |
@@ -250,6 +251,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `share.per_recipient` | `0.25` | `max_recipients` | `50` |
 | `share.per_sender_domain` | `0.25` | `max_unknown_recipients` | `10` per hour |
 | `idle_timeout` | `5m` | `inflight_memory` | `64MiB` |
+| `min_free` | `256MiB` | | |
 
 `inflight_memory` is what sessions may hold, together, of sealed messages on their way to the drain; a message that doesn't fit, or would take over a quarter of it, is written to the spool's `tmp/` as it arrives.
 
@@ -321,7 +323,7 @@ The user, alias, token and status commands talk to the running relay through `da
 
 **Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
 
-**Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the relay fails when the spool isn't writable.
+**Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the relay fails when the spool isn't writable (a full spool stays ready: senders get `452`, and the link that empties it stays up).
 
 ### What to watch
 

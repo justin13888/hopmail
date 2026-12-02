@@ -45,7 +45,7 @@ pub enum SpoolError {
 pub enum Admission {
     /// Go ahead.
     Ok,
-    /// Above the high-water mark (452 4.3.1).
+    /// Above the high-water mark, or the disk is nearly full (452 4.3.1).
     Full,
     /// This recipient holds its share of the queue (452 4.2.2).
     RecipientShare,
@@ -123,6 +123,8 @@ pub struct Spool {
     added: Arc<tokio::sync::Notify>,
     memory: Arc<Budget>,
     ledger: Arc<Ledger>,
+    /// Bytes drafts have written to `tmp/`.
+    drafting: Arc<AtomicU64>,
 }
 
 /// The memory drafts may hold, all together.
@@ -172,11 +174,15 @@ pub struct Draft {
     memory: Arc<Budget>,
     /// Bytes of `memory` this draft holds.
     reserved: u64,
+    drafting: Arc<AtomicU64>,
+    /// Bytes of `drafting` this draft holds.
+    on_disk: u64,
 }
 
 impl Drop for Draft {
     fn drop(&mut self) {
         self.memory.give(self.reserved);
+        self.drafting.fetch_sub(self.on_disk, Ordering::AcqRel);
     }
 }
 
@@ -201,6 +207,8 @@ impl Draft {
         }
         if let Body::File(f) = &mut self.body {
             f.write_all(buf).await?;
+            self.on_disk += n;
+            self.drafting.fetch_add(n, Ordering::AcqRel);
         }
         self.written += n;
         Ok(())
@@ -214,6 +222,9 @@ impl Draft {
             .await?;
         if let Body::Memory(v) = &self.body {
             f.write_all(v).await?;
+            let n = v.len() as u64;
+            self.on_disk += n;
+            self.drafting.fetch_add(n, Ordering::AcqRel);
         }
         self.body = Body::File(f);
         self.memory.give(self.reserved);
@@ -298,6 +309,7 @@ impl Spool {
                 max: memory_max,
             }),
             ledger,
+            drafting: Arc::new(AtomicU64::new(0)),
         };
         this.update_refusing();
         Ok(this)
@@ -322,6 +334,8 @@ impl Spool {
             written: 0,
             memory: Arc::clone(&self.memory),
             reserved: 0,
+            drafting: Arc::clone(&self.drafting),
+            on_disk: 0,
         }
     }
 
@@ -466,8 +480,16 @@ impl Spool {
     /// `size` is the declared or (at end of DATA) actual size.
     pub fn admit(&self, rcpt_hashes: &[String], sender_domain_hash: &str, size: u64) -> Admission {
         let l = &self.limits;
+        // Messages still arriving count too: each may yet be spooled.
+        let arriving = self.inflight_memory() + self.drafting.load(Ordering::Acquire);
+        if self.disk_short(size) {
+            return Admission::Full;
+        }
         let s = self.stats.lock().expect("stats lock is never poisoned");
-        if s.refusing || s.bytes + size > l.max_bytes.bytes() || s.messages >= l.max_messages {
+        if s.refusing
+            || s.bytes + arriving + size > l.max_bytes.bytes()
+            || s.messages >= l.max_messages
+        {
             return Admission::Full;
         }
         #[allow(
@@ -502,6 +524,18 @@ impl Spool {
             refusing: s.refusing,
             oldest_arrival: None,
         }
+    }
+
+    /// Whether writing `size` more bytes would leave the disk with less than `min_free`. An
+    /// unreadable filesystem counts as having room: writing will tell.
+    fn disk_short(&self, size: u64) -> bool {
+        hopmail_core::disk::available(&self.dir)
+            .is_ok_and(|free| free < self.limits.min_free.bytes().saturating_add(size))
+    }
+
+    /// Free bytes on the spool's filesystem.
+    pub fn disk_free(&self) -> std::io::Result<u64> {
+        hopmail_core::disk::available(&self.dir)
     }
 
     /// Usage including the oldest message's age (reads the index).
@@ -601,6 +635,26 @@ mod tests {
         assert_eq!(std::fs::read(s.path_of(id)).unwrap().len(), 1_100);
         small.abort().await;
         assert_eq!(s.inflight_memory(), 0, "freed on abort");
+    }
+
+    #[tokio::test]
+    async fn arriving_messages_and_the_disk_count() {
+        let (_dir, s) = spool(Limits {
+            max_bytes: ByteSize(10_000),
+            inflight_memory: ByteSize(40_000),
+            ..Limits::default()
+        });
+        let mut d = s.begin();
+        d.write(&[0; 9_000]).await.unwrap();
+        assert_eq!(s.admit(&[], "", 2_000), Admission::Full, "the draft counts");
+        d.abort().await;
+        assert_eq!(s.admit(&[], "", 2_000), Admission::Ok);
+
+        let (_dir, s) = spool(Limits {
+            min_free: ByteSize(u64::MAX / 2),
+            ..Limits::default()
+        });
+        assert_eq!(s.admit(&[], "", 1), Admission::Full, "no disk left");
     }
 
     #[tokio::test]

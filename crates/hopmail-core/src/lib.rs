@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod disk;
 pub mod harden;
 pub mod hash;
 pub mod http;
