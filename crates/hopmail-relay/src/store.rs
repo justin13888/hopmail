@@ -41,7 +41,7 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Ledger numbers voided and not yet acknowledged by the drain: `(epoch, n)`.
 const VOIDS: TableDefinition<(u64, u64), ()> = TableDefinition::new("voids");
 
-/// This code's `state.redb` schema version: 1 plus the number of [`MIGRATIONS`].
+/// This code's `state.redb` schema version: 1 plus the number of `MIGRATIONS`.
 pub const SCHEMA_VERSION: u64 = 1 + MIGRATIONS.len() as u64;
 
 /// Migration `i` takes the database from version `i + 1` to `i + 2`. Append only.

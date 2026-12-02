@@ -31,7 +31,7 @@ const DONE: TableDefinition<&str, ()> = TableDefinition::new("done");
 /// `schema_version`.
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
-/// This code's `custody.redb` schema version: 1 plus the number of [`MIGRATIONS`].
+/// This code's `custody.redb` schema version: 1 plus the number of `MIGRATIONS`.
 pub const SCHEMA_VERSION: u64 = 1 + MIGRATIONS.len() as u64;
 
 /// Migration `i` takes the database from version `i + 1` to `i + 2`. Append only.

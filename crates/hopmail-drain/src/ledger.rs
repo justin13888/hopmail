@@ -43,7 +43,7 @@ struct EpochRec {
     floor: u64,
 }
 
-/// Gaps found by [`reconcile`].
+/// Gaps found by `reconcile`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gaps {
     /// Accepted, and neither side has it.
