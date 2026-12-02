@@ -123,8 +123,7 @@ impl Processor {
         let tls = meta
             .tls
             .as_deref()
-            .map(|t| format!(" ({})", one_line(t)))
-            .unwrap_or_default();
+            .map_or_default(|t| format!(" ({})", one_line(t)));
         let _ = write!(
             h,
             "Received: from {} ([{}])\r\n\tby {} (hopmail) with {with}{tls}\r\n\tid {} for <{}>;\r\n\t{}\r\n",
@@ -144,7 +143,7 @@ impl Processor {
         }
         let _ = write!(h, "X-Hopmail-Id: {}\r\n", meta.id);
         let _ = write!(h, "X-Hopmail-Original-To: {}\r\n", one_line(original));
-        let (for_domain, tag) = note.map(|n| self.note(n)).unwrap_or_default();
+        let (for_domain, tag) = note.map_or_default(|n| self.note(n));
         if let Some(d) = for_domain {
             let _ = write!(h, "X-Hopmail-Alias-For: {d}\r\n");
         }

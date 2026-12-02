@@ -477,13 +477,12 @@ async fn set(
     let destroy: Vec<String> = args
         .get("destroy")
         .and_then(Value::as_array)
-        .map(|a| {
+        .map_or_default(|a| {
             a.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     if create.len() + update.len() + destroy.len() > MAX_OBJECTS {
         return Ok(Err((
             "requestTooLarge",

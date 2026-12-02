@@ -7,7 +7,7 @@ version = "0.1.0-alpha.1"
 edition = "2024"
 # The oldest Rust every crate builds with. rust-toolchain.toml floats on stable; this is checked by
 # `mise run msrv` and only moves when a dependency or language feature needs it.
-rust-version = "1.91"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/justin13888/hopmail"
 authors = ["Justin Chung"]

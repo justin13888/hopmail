@@ -353,12 +353,10 @@ impl Session {
                             .map_or_else(|| "unknown".into(), |v| format!("{v:?}"));
                         let suite = conn
                             .negotiated_cipher_suite()
-                            .map(|s| format!("{:?}", s.suite()))
-                            .unwrap_or_default();
+                            .map_or_default(|s| format!("{:?}", s.suite()));
                         let group = conn
                             .negotiated_key_exchange_group()
-                            .map(|g| format!("{:?}", g.name()))
-                            .unwrap_or_default();
+                            .map_or_default(|g| format!("{:?}", g.name()));
                         debug!(%version, %suite, %group, "STARTTLS done");
                         self.tls_version =
                             Some(format!("{version} {suite} {group}").trim().to_owned());
