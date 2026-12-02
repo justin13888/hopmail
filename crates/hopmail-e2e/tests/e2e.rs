@@ -451,3 +451,57 @@ async fn a_drain_with_another_key_gets_nothing() {
     assert_eq!(spool.usage().messages, 1, "still spooled");
     w.stop.send(true).unwrap();
 }
+
+/// The drain prepends its headers and changes nothing else: what the sender sent (dot-unstuffed)
+/// is what the mail server gets, byte for byte, so DKIM and S/MIME signatures still verify.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_message_arrives_byte_for_byte() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let _ = w.start_drain(w.drain("drain-link.key"));
+    let long = "x".repeat(996);
+    let original = format!(
+        "DKIM-Signature: v=1; a=rsa-sha256; d=shop.test; s=s1;\r\n\tbh=AAAA; b=BBBB\r\n\
+         Subject: =?UTF-8?Q?calf=C3=A9?= \r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Transfer-Encoding: 8bit\r\n\
+         \r\n\
+         café, naïve, 日本語, emoji 📬\r\n\
+         trailing spaces   \r\n\
+         \ttab first\r\n\
+         .a line that starts with a dot\r\n\
+         ..two dots\r\n\
+         {long}\r\n\
+         \r\n\
+         \r\n\
+         last line"
+    );
+    // On the wire, lines starting with a dot get another.
+    let stuffed = original
+        .split("\r\n")
+        .map(|l| {
+            if l.starts_with('.') {
+                format!(".{l}")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let reply = send(w.smtp, "shop@example.org", &stuffed).await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let (_, msg) = w.delivered().await;
+    let expected = format!("{original}\r\n");
+    assert!(
+        msg.ends_with(&expected),
+        "the message changed in transit:\n{msg}"
+    );
+    let added = &msg[..msg.len() - expected.len()];
+    assert!(
+        added
+            .lines()
+            .all(|l| l.starts_with(|c: char| c.is_ascii_uppercase() || c == '\t')),
+        "only headers are prepended: {added}"
+    );
+    w.stop.send(true).unwrap();
+}

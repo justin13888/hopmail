@@ -23,6 +23,16 @@ The missing piece is a public mail edge that:
 | [maddy](https://maddy.email/), [mox](https://www.xmox.nl/), [Stalwart](https://stalw.art/) | Complete mail servers | Much more than an edge needs. Stalwart's [encryption at rest](https://stalw.art/docs/encryption/at-rest/) leaves From, To and Subject readable |
 | [addy.io](https://addy.io/), [SimpleLogin](https://simplelogin.io/) | Alias services | Forward by re-sending, so they need outbound mail and hold plaintext; full web stacks |
 
+Against [anonaddy](https://github.com/anonaddy/anonaddy)'s self-hosted design, the alias service closest in purpose:
+
+| | anonaddy | hopmail |
+| --- | --- | --- |
+| Queue | Postfix's, then the app's own job queue | Sealed before the disk; usually held only in memory until the drain has it |
+| Unknown recipients | Refused at RCPT (SQL lookup and a policy service) | Refused at RCPT, with one reply for every refusal so states can't be probed |
+| Sender checks | Rspamd (SPF, DKIM, DMARC), Spamhaus DNSBLs, reverse DNS must resolve | SPF, DKIM, DMARC and ARC in-process; reverse DNS and HELO recorded, not enforced; no DNSBLs ([non-goals](#non-goals)) |
+| Delivery | Re-sent from the alias service, so it needs outbound port 25 and its own reputation | Delivered to your own mail server through the drain; nothing outbound |
+| Refused mail | Parsed from Postfix's log and shown to the user | Refused in the SMTP session; not in the owner's history (a gap) |
+
 ## Architecture
 
 ![The relay on a public host takes SMTP and alias requests and keeps only sealed messages; the drain at the private site dials it over a QUIC link with pinned keys, receives the sealed messages, and delivers them to the mail server.](docs/diagrams/architecture.svg)
@@ -44,6 +54,7 @@ The drain dials out, so the private site needs no open port.
 - **Plaintext never touches the relay's disk, and usually nothing does.** The message is sealed while it streams in, held in memory, and handed to the drain at the end of DATA; the relay writes it only when the drain is away or slow. Envelope addresses and authentication results go inside the seal. On disk outside the seal: a random id, the size, the arrival time rounded to the minute, and the message's ledger number. Which recipient or sending domain a message is for is counted in memory only.
 - **Always on disk somewhere.** The relay deletes a message only when the drain answers `durable`: it's fsynced in the drain's custody, still sealed. The drain deletes it only after the mail server accepted it for every recipient. A broken link, or no answer within `link.timeout`, and the relay offers it again; the drain recognises a repeat.
 - **At-least-once.** Each recipient the mail server accepts is recorded before the next is tried, so a crash re-delivers at most to the recipient in hand. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
+- **Byte for byte.** The drain prepends its headers (`Received`, `Authentication-Results`, `X-Hopmail-*`) and changes nothing else, so DKIM and S/MIME signatures still verify downstream. If the mail server lacks `8BITMIME` or `SMTPUTF8` and a message needs it, the drain defers and alerts rather than send it altered.
 - **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise.
 
 ## The link
@@ -155,9 +166,11 @@ The relay host is semi-trusted: assume its provider can read its disk and memory
 | Who | Can | Can't |
 | --- | --- | --- |
 | Someone who copies the disk or backups | See how many aliases each user has, in which states; with the directory key too, test whether a guessed address is an alias. Sizes and counts of spooled messages, and when they arrived (to the minute in hopmail's records, exactly in the files' inode ctime, which no filesystem lets a process set: put `data_dir` on an encrypted filesystem) | Read any message, header, alias note or target; tell who a spooled message is for |
-| Root on the running relay host | Read mail as it arrives; drop, delay or forge mail; add aliases | Read mail already spooled; seal to an extra key unnoticed; reach the private site through the drain |
+| Root on the running relay host | Read mail as it arrives, and see which alias it's for; read the day's history; drop, delay or forge mail; add aliases; serve a web UI that takes an account key the next time it's unlocked | Read mail already spooled, or earlier days' history; seal to an extra key unnoticed; reach the private site through the drain |
 | A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused with `530`); see that mail flows | Read or alter mail sent with TLS |
 | A forwarding service | Read the mail it forwards | Inject mail to `direct` aliases as anyone but itself |
+
+Hiding mail from someone watching the running relay is out of scope: whoever controls it sees each message on its way in. What hopmail limits is what they get by coming later, or by taking a copy.
 
 Residual: TLS between senders and the relay is only as post-quantum as the sender's TLS. Pinning detects a compromised relay sealing to an extra key, but not one that only reads arriving mail. [SECURITY.md](SECURITY.md) covers the web UI's sign-in and how to report a vulnerability.
 
@@ -218,6 +231,10 @@ Besides the MX record for the relay's `hostname`:
 - **MTA-STS** tells senders to require TLS with a valid certificate. Set `api.mta_sts`, serve the API as `https://mta-sts.<domain>` for each domain (a certificate for that name), and publish `_mta-sts.<domain> TXT "v=STSv1; id=…"` with the id the relay logs at startup; it changes when the policy does. Start with `mode = "testing"`.
 - **TLS-RPT**: `_smtp._tls.<domain> TXT "v=TLSRPTv1; rua=mailto:…"` asks senders for daily reports of TLS failures. Point it at an alias.
 - **DANE**, for senders that validate DNSSEC, needs a signed zone: publish `_25._tcp.<hostname> TLSA 3 1 1 <hash>`, the SHA-256 of the certificate's public key (`openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | sha256sum`). Renew with the same key (certbot `--reuse-key`), or publish the next key's record a few TTLs before switching. A record that doesn't match makes those senders defer, never fall back to plaintext; the relay checks hourly and warns (kind `tls`). A sender whose own resolver fails DNSSEC defers only its own mail.
+
+### The mail server
+
+Give the drain a listener of its own, reachable only from the drain (LMTP for Stalwart, Dovecot or Cyrus; SMTP otherwise). Aliases needn't exist on the mail server: the drain delivers to each alias's target, a real mailbox, and `X-Hopmail-Original-To` and `X-Hopmail-Tag` say which alias it came through, for filing rules. The mail server sees the drain as the client, so its own SPF checks are meaningless on that listener; hopmail's `Authentication-Results` carries the real ones. Its content filtering (spam scoring, Sieve) still applies, and is where that belongs.
 
 ## Configuration
 
@@ -366,6 +383,13 @@ The charts' `prometheusRule` installs the first six, and `hopmail_relay_link_up 
 **Backups**: the relay's spool and the drain's custody are ciphertext and safe to back up anywhere; the relay's `state.redb` holds aliases (keyed by `directory_key_file`, without their addresses), users and token hashes, and `hash.key` the key behind the hashed recipients in logs. Back up the directory key separately: it's what makes the aliases findable, and what a stolen backup lacks. The recovery key belongs offline.
 
 **Outbound connections**: the relay makes DNS queries and connects to the OIDC provider. It never sends mail, and never connects to the drain; the drain dials it.
+
+## Ideas
+
+Not planned, but in reach:
+
+- **Send as an alias.** Sync aliases into the mail server (Stalwart has a management API) so it accepts them as identities and sends from them directly.
+- **REQUIRETLS** ([RFC 8689](https://www.rfc-editor.org/rfc/rfc8689)): advertise it, carry the sender's request inside the seal, and have the drain refuse to hand such a message to a mail server without TLS.
 
 ## Non-goals
 
