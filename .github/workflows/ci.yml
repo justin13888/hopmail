@@ -61,7 +61,11 @@ jobs:
           install_args: cocogitto
       - env:
           TITLE: ${{ github.event.pull_request.title }}
-        run: cog verify "$TITLE"
+        # cog reads the committer from git config and panics without one.
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@invalid
+          cog verify "$TITLE"
 
   light:
     runs-on: ubuntu-24.04
