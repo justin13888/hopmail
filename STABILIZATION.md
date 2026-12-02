@@ -10,7 +10,7 @@ Exit criteria, for `0.1.0`:
 
 - [ ] 30 consecutive days of real mail with no unexplained `hopmail_errors_total`.
 - [ ] A drain outage of at least 24 hours, with every message delivered afterwards and none lost.
-- [ ] SIGKILL, each time with the outcome matching [the guarantees](README.md#guarantees) (no `250` before the message is durable somewhere, nothing lost after it) and the ledger reporting no `lost`: the relay during DATA, during a spill's fsync, and between the drain's `durable` and the `250`; the drain between its fsync and `durable`, and between a recipient's `2xx` and recording it.
+- [ ] SIGKILL, each time with the outcome matching [the guarantees](README.md#guarantees) (no `250` before the message is durable somewhere, nothing lost after it) and the ledger reporting no `lost`: the relay during DATA, during a spill's fsync, and between the drain's `durable` and the `250`; the drain between its fsync and `durable`, and between a recipient's `2xx` and recording it. Each is tested on loopback (`crates/hopmail-e2e/tests/crash.rs`); this item is for the real deployment.
 - [ ] Duplicate deliveries (same `X-Hopmail-Id` twice) counted over those 30 days, and the number written into the README.
 - [ ] Resident memory measured idle and under 32 concurrent sessions, against what `size` estimates; its constants corrected to the measurements, and the README's "tens of MiB" replaced with them.
 - [ ] An adversarial pass at the relay, every gap fixed: connection floods and slow sessions, pregreeting, SMTP smuggling variants, recipient probing, oversized and trickled messages, a wrong or stolen link key.
