@@ -1,0 +1,587 @@
+//! Sealing: how a message and its metadata become ciphertext only the drain can open.
+//!
+//! The plaintext inside the seal is a frame:
+//!
+//! ```text
+//! "HOPMAIL1"  message bytes (exactly as received)  meta JSON  u32 BE meta length  "HOPMEND1"
+//! ```
+//!
+//! The metadata goes last because it isn't known until DATA ends (authentication results need the
+//! whole message), and the message streams in first. The drain reads the frame whole: it runs on
+//! the private site, and a message is bounded by `max_message_size`.
+//!
+//! The seal is an [age](https://age-encryption.org) file to post-quantum hybrid recipients
+//! (ML-KEM-768 + X25519, stanza tag `mlkem768x25519`). With `[queue.seal] none = true` the frame
+//! is stored as-is.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use age::secrecy::ExposeSecret;
+use serde::{Deserialize, Serialize};
+
+use crate::id::MessageId;
+
+const HEAD: &[u8; 8] = b"HOPMAIL1";
+const TAIL: &[u8; 8] = b"HOPMEND1";
+const AGE_MAGIC: &[u8] = b"age-encryption.org/v1";
+/// The age stanza tag of a post-quantum hybrid recipient.
+pub const PQ_TAG: &str = "mlkem768x25519";
+
+/// Everything the queue knows about a message besides its bytes. Sealed with it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Meta {
+    /// Stable id; becomes the `X-Hopmail-Id` header.
+    pub id: MessageId,
+    /// Arrival time, RFC 3339.
+    pub received_at: String,
+    /// The queue's hostname.
+    pub received_by: String,
+    /// Client address after PROXY protocol.
+    pub client_ip: String,
+    /// EHLO/HELO name.
+    pub helo: String,
+    /// TLS version and cipher, if STARTTLS was used.
+    pub tls: Option<String>,
+    /// MAIL FROM (empty for null sender).
+    pub mail_from: String,
+    /// One entry per accepted recipient.
+    pub recipients: Vec<SealedRecipient>,
+    /// The `Authentication-Results` header value the queue computed, without the field name.
+    pub authentication_results: String,
+    /// Set when a `handoff` recipient was accepted: which class vouched, and how.
+    pub handoff: Option<String>,
+}
+
+/// An accepted recipient.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SealedRecipient {
+    /// The address the sender used.
+    pub original: String,
+    /// The downstream mailbox to deliver to.
+    pub target: String,
+    /// The alias's state at acceptance; `disabled` means deliver as junk.
+    pub state: String,
+    /// The alias's site note, if any.
+    pub note: Option<String>,
+}
+
+/// A set of recipients to seal to, or none.
+#[derive(Clone)]
+pub struct Recipients(Option<Arc<Vec<age::pq::Recipient>>>);
+
+impl std::fmt::Debug for Recipients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(r) => write!(f, "Recipients({} keys)", r.len()),
+            None => f.write_str("Recipients(none)"),
+        }
+    }
+}
+
+impl Recipients {
+    /// Seal nothing: frames are stored as plaintext.
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    /// Parses recipients given as `age1pq1…` strings or as paths to files of them (one per line,
+    /// `#` comments allowed).
+    pub fn load(entries: &[String]) -> Result<Self, SealError> {
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.trim();
+            if entry.starts_with("age1") {
+                out.push(parse_recipient(entry)?);
+                continue;
+            }
+            let text = std::fs::read_to_string(entry)
+                .map_err(|e| SealError::Key(format!("reading {entry}: {e}")))?;
+            let before = out.len();
+            for line in text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            {
+                out.push(parse_recipient(line)?);
+            }
+            if out.len() == before {
+                return Err(SealError::Key(format!("{entry} holds no recipient")));
+            }
+        }
+        if out.is_empty() {
+            return Err(SealError::Key("no recipients".into()));
+        }
+        Ok(Self(Some(Arc::new(out))))
+    }
+
+    /// How many keys a sealed message carries a stanza for.
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |r| r.len())
+    }
+
+    /// True when sealing is off.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Starts sealing one message.
+    pub fn sealer(&self) -> Result<Sealer, SealError> {
+        let pipe = Pipe::default();
+        let inner = match &self.0 {
+            None => Inner::Plain(pipe.clone()),
+            Some(keys) => {
+                let enc =
+                    age::Encryptor::with_recipients(keys.iter().map(|k| k as &dyn age::Recipient))
+                        .map_err(|e| SealError::Seal(e.to_string()))?;
+                Inner::Age(Box::new(enc.wrap_output(pipe.clone())?))
+            }
+        };
+        let mut s = Sealer {
+            inner,
+            pipe,
+            written: 0,
+        };
+        s.write_inner(HEAD)?;
+        Ok(s)
+    }
+}
+
+fn parse_recipient(s: &str) -> Result<age::pq::Recipient, SealError> {
+    s.parse().map_err(|e: &str| {
+        SealError::Key(format!(
+            "`{}…` is not an age post-quantum recipient: {e}",
+            &s[..s.len().min(12)]
+        ))
+    })
+}
+
+/// An in-memory byte pipe: the sealer writes ciphertext in, the caller takes it out and writes it
+/// to disk or the network. It never holds more than one chunk's worth between takes.
+#[derive(Clone, Default)]
+struct Pipe(Arc<Mutex<Vec<u8>>>);
+
+impl Pipe {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().expect("pipe lock is never poisoned"))
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("pipe lock is never poisoned")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum Inner {
+    Plain(Pipe),
+    Age(Box<age::stream::StreamWriter<Pipe>>),
+}
+
+/// Seals one message as it streams. Feed message bytes with [`Sealer::write`], collect ciphertext
+/// with [`Sealer::take`] after each write, and end with [`Sealer::finish`].
+pub struct Sealer {
+    inner: Inner,
+    pipe: Pipe,
+    written: u64,
+}
+
+impl Sealer {
+    fn write_inner(&mut self, buf: &[u8]) -> io::Result<()> {
+        match &mut self.inner {
+            Inner::Plain(p) => p.write_all(buf),
+            Inner::Age(w) => w.write_all(buf),
+        }
+    }
+
+    /// Adds message bytes.
+    pub fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.written += buf.len() as u64;
+        self.write_inner(buf)
+    }
+
+    /// Message bytes written so far.
+    pub fn message_len(&self) -> u64 {
+        self.written
+    }
+
+    /// Ciphertext produced since the last take.
+    pub fn take(&self) -> Vec<u8> {
+        self.pipe.take()
+    }
+
+    /// Appends the metadata, closes the seal, and returns the last ciphertext.
+    pub fn finish(mut self, meta: &Meta) -> Result<Vec<u8>, SealError> {
+        let json = serde_json::to_vec(meta).map_err(|e| SealError::Seal(e.to_string()))?;
+        let len =
+            u32::try_from(json.len()).map_err(|_| SealError::Seal("metadata too large".into()))?;
+        self.write_inner(&json)?;
+        self.write_inner(&len.to_be_bytes())?;
+        self.write_inner(TAIL)?;
+        if let Inner::Age(w) = self.inner {
+            w.finish()?;
+        }
+        Ok(self.pipe.take())
+    }
+}
+
+/// Seals a whole message in one call. For tests and the proxy path.
+pub fn seal_all(
+    recipients: &Recipients,
+    message: &[u8],
+    meta: &Meta,
+) -> Result<Vec<u8>, SealError> {
+    let mut s = recipients.sealer()?;
+    s.write(message)?;
+    let mut out = s.take();
+    out.extend(s.finish(meta)?);
+    Ok(out)
+}
+
+/// The identities that open sealed messages, with the pinning rule.
+pub struct Opener {
+    identities: Vec<age::pq::Identity>,
+    expect_stanzas: usize,
+}
+
+impl std::fmt::Debug for Opener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Opener({} identities, expect {} stanzas)",
+            self.identities.len(),
+            self.expect_stanzas
+        )
+    }
+}
+
+/// An opened message.
+#[derive(Debug)]
+pub struct Opened {
+    /// The sealed metadata.
+    pub meta: Meta,
+    /// The message exactly as received.
+    pub message: Vec<u8>,
+}
+
+impl Opener {
+    /// Loads identity files (`AGE-SECRET-KEY-PQ-1…`, one per line, `#` comments allowed).
+    /// `expect_stanzas = 0` means the queue doesn't seal and plaintext frames are accepted.
+    pub fn load(paths: &[impl AsRef<Path>], expect_stanzas: usize) -> Result<Self, SealError> {
+        let mut identities = Vec::new();
+        for p in paths {
+            let p = p.as_ref();
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| SealError::Key(format!("reading {}: {e}", p.display())))?;
+            for line in text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            {
+                identities.push(line.parse().map_err(|e: &str| {
+                    SealError::Key(format!(
+                        "{}: not an age post-quantum identity: {e}",
+                        p.display()
+                    ))
+                })?);
+            }
+        }
+        Self::new(identities, expect_stanzas)
+    }
+
+    /// Builds an opener from parsed identities.
+    pub fn new(
+        identities: Vec<age::pq::Identity>,
+        expect_stanzas: usize,
+    ) -> Result<Self, SealError> {
+        if identities.is_empty() && expect_stanzas > 0 {
+            return Err(SealError::Key("no identities".into()));
+        }
+        Ok(Self {
+            identities,
+            expect_stanzas,
+        })
+    }
+
+    /// Opens a sealed (or, when allowed, plaintext) frame.
+    pub fn open(&self, sealed: &[u8]) -> Result<Opened, SealError> {
+        let frame = if sealed.starts_with(AGE_MAGIC) {
+            if self.expect_stanzas == 0 {
+                return Err(SealError::Pinning(
+                    "message is sealed but the drain expects plaintext (expect_stanzas = 0)".into(),
+                ));
+            }
+            let recorder = StanzaRecorder::default();
+            let decryptor =
+                age::Decryptor::new(sealed).map_err(|e| SealError::Open(e.to_string()))?;
+            let ids = std::iter::once(&recorder as &dyn age::Identity)
+                .chain(self.identities.iter().map(|i| i as &dyn age::Identity));
+            let mut reader = decryptor
+                .decrypt(ids)
+                .map_err(|e| SealError::Open(e.to_string()))?;
+            self.check_pinning(&recorder.0.lock().expect("recorder lock is never poisoned"))?;
+            let mut out = Vec::with_capacity(sealed.len());
+            reader
+                .read_to_end(&mut out)
+                .map_err(|e| SealError::Open(e.to_string()))?;
+            out
+        } else if sealed.starts_with(HEAD) {
+            if self.expect_stanzas != 0 {
+                return Err(SealError::Pinning(
+                    "message is plaintext but the drain expects sealed messages".into(),
+                ));
+            }
+            sealed.to_vec()
+        } else {
+            return Err(SealError::Open("not a hopmail frame".into()));
+        };
+        parse_frame(frame)
+    }
+
+    fn check_pinning(&self, stanzas: &[(String, usize)]) -> Result<(), SealError> {
+        // age adds one random `*-grease` stanza to every file to keep parsers tolerant of unknown
+        // stanza types; it wraps no key.
+        let stanzas: Vec<_> = stanzas
+            .iter()
+            .filter(|(t, _)| !t.ends_with("-grease"))
+            .collect();
+        if stanzas.len() != self.expect_stanzas {
+            return Err(SealError::Pinning(format!(
+                "sealed to {} keys, expected {}: the queue may be sealing to a key it shouldn't",
+                stanzas.len(),
+                self.expect_stanzas
+            )));
+        }
+        if let Some((tag, _)) = stanzas.iter().find(|(t, _)| t != PQ_TAG) {
+            return Err(SealError::Pinning(format!(
+                "stanza `{tag}` isn't post-quantum"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Sees every stanza of a file header before the real identities try them, and unwraps nothing.
+#[derive(Default)]
+struct StanzaRecorder(Mutex<Vec<(String, usize)>>);
+
+impl age::Identity for StanzaRecorder {
+    fn unwrap_stanza(
+        &self,
+        _: &age_core::format::Stanza,
+    ) -> Option<Result<age_core::format::FileKey, age::DecryptError>> {
+        None
+    }
+
+    fn unwrap_stanzas(
+        &self,
+        stanzas: &[age_core::format::Stanza],
+    ) -> Option<Result<age_core::format::FileKey, age::DecryptError>> {
+        let mut seen = self.0.lock().expect("recorder lock is never poisoned");
+        seen.extend(stanzas.iter().map(|s| (s.tag.clone(), s.args.len())));
+        None
+    }
+}
+
+fn parse_frame(mut frame: Vec<u8>) -> Result<Opened, SealError> {
+    let bad = || SealError::Open("truncated or malformed frame".into());
+    if frame.len() < HEAD.len() + 4 + TAIL.len()
+        || !frame.starts_with(HEAD)
+        || !frame.ends_with(TAIL)
+    {
+        return Err(bad());
+    }
+    let end = frame.len() - TAIL.len();
+    let len_bytes: [u8; 4] = frame[end - 4..end].try_into().map_err(|_| bad())?;
+    let meta_len = u32::from_be_bytes(len_bytes) as usize;
+    let meta_end = end - 4;
+    let meta_start = meta_end
+        .checked_sub(meta_len)
+        .filter(|s| *s >= HEAD.len())
+        .ok_or_else(bad)?;
+    let meta: Meta = serde_json::from_slice(&frame[meta_start..meta_end])
+        .map_err(|e| SealError::Open(format!("metadata: {e}")))?;
+    frame.truncate(meta_start);
+    frame.drain(..HEAD.len());
+    Ok(Opened {
+        meta,
+        message: frame,
+    })
+}
+
+/// A new identity and its public recipient, in age's text form.
+pub struct Keypair {
+    /// `AGE-SECRET-KEY-PQ-1…`
+    pub identity: String,
+    /// `age1pq1…`
+    pub recipient: String,
+}
+
+/// Generates a post-quantum keypair.
+pub fn generate() -> Keypair {
+    let id = age::pq::Identity::generate();
+    Keypair {
+        identity: id.to_string().expose_secret().to_owned(),
+        recipient: id.to_public().to_string(),
+    }
+}
+
+/// Why sealing or opening failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SealError {
+    /// A key couldn't be loaded.
+    #[error("key: {0}")]
+    Key(String),
+    /// Encryption failed.
+    #[error("seal: {0}")]
+    Seal(String),
+    /// Decryption failed: wrong key, corruption, or not a hopmail frame.
+    #[error("open: {0}")]
+    Open(String),
+    /// The message was sealed to an unexpected key set.
+    #[error("pinning: {0}")]
+    Pinning(String),
+    /// I/O on the pipe.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl SealError {
+    /// A stable label for logs and metrics.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Key(_) => "seal_key",
+            Self::Seal(_) => "seal",
+            Self::Open(_) => "open",
+            Self::Pinning(_) => "pinning",
+            Self::Io(_) => "seal_io",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> Meta {
+        Meta {
+            id: MessageId::new(),
+            received_at: "2026-12-01T00:00:00Z".into(),
+            received_by: "mx.example.org".into(),
+            client_ip: "192.0.2.1".into(),
+            helo: "sender.example".into(),
+            tls: Some("TLSv1.3".into()),
+            mail_from: "a@sender.example".into(),
+            recipients: vec![SealedRecipient {
+                original: "quiet-otter@example.org".into(),
+                target: "me@mail.internal".into(),
+                state: "enabled".into(),
+                note: None,
+            }],
+            authentication_results: "mx.example.org; spf=pass".into(),
+            handoff: None,
+        }
+    }
+
+    fn keys(n: usize) -> (Vec<age::pq::Identity>, Recipients) {
+        let ids: Vec<_> = (0..n).map(|_| age::pq::Identity::generate()).collect();
+        let recips: Vec<String> = ids.iter().map(|i| i.to_public().to_string()).collect();
+        (ids, Recipients::load(&recips).unwrap())
+    }
+
+    #[test]
+    fn round_trip_streamed_in_chunks() {
+        let (mut ids, recips) = keys(2);
+        let msg = b"Subject: hi\r\n\r\nbody\r\n".repeat(5_000);
+        let m = meta();
+        let mut s = recips.sealer().unwrap();
+        let mut sealed = Vec::new();
+        for chunk in msg.chunks(1_000) {
+            s.write(chunk).unwrap();
+            sealed.extend(s.take());
+        }
+        assert_eq!(s.message_len(), msg.len() as u64);
+        sealed.extend(s.finish(&m).unwrap());
+        assert!(
+            !sealed.windows(11).any(|w| w == b"Subject: hi"),
+            "no plaintext in the seal"
+        );
+
+        // Either key opens it.
+        let recovery = ids.pop().unwrap();
+        for id in [recovery, ids.pop().unwrap()] {
+            let opened = Opener::new(vec![id], 2).unwrap().open(&sealed).unwrap();
+            assert_eq!(opened.message, msg);
+            assert_eq!(opened.meta, m);
+        }
+    }
+
+    #[test]
+    fn pinning_refuses_an_extra_key() {
+        let (mut ids, recips) = keys(3);
+        let sealed = seal_all(&recips, b"x\r\n", &meta()).unwrap();
+        let err = Opener::new(vec![ids.pop().unwrap()], 2)
+            .unwrap()
+            .open(&sealed)
+            .unwrap_err();
+        assert_eq!(err.kind(), "pinning");
+    }
+
+    #[test]
+    fn wrong_key_fails() {
+        let (_, recips) = keys(1);
+        let sealed = seal_all(&recips, b"x\r\n", &meta()).unwrap();
+        let err = Opener::new(vec![age::pq::Identity::generate()], 1)
+            .unwrap()
+            .open(&sealed)
+            .unwrap_err();
+        assert_eq!(err.kind(), "open");
+    }
+
+    #[test]
+    fn plaintext_mode_and_its_pinning() {
+        let sealed = seal_all(&Recipients::none(), b"hello\r\n", &meta()).unwrap();
+        assert!(sealed.starts_with(HEAD));
+        assert_eq!(
+            Opener::new(vec![], 0)
+                .unwrap()
+                .open(&sealed)
+                .unwrap()
+                .message,
+            b"hello\r\n"
+        );
+        let (ids, _) = keys(1);
+        assert_eq!(
+            Opener::new(ids, 1)
+                .unwrap()
+                .open(&sealed)
+                .unwrap_err()
+                .kind(),
+            "pinning"
+        );
+    }
+
+    #[test]
+    fn truncated_frames_are_refused() {
+        let sealed = seal_all(&Recipients::none(), b"hello\r\n", &meta()).unwrap();
+        let opener = Opener::new(vec![], 0).unwrap();
+        for cut in [1, 5, 9, sealed.len() / 2] {
+            assert!(opener.open(&sealed[..sealed.len() - cut]).is_err());
+        }
+    }
+
+    #[test]
+    fn keypair_parses() {
+        let kp = generate();
+        assert!(kp.identity.starts_with("AGE-SECRET-KEY-PQ-1"));
+        assert!(Recipients::load(&[kp.recipient]).is_ok());
+    }
+}

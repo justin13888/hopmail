@@ -1,0 +1,710 @@
+//! The queue's state database (`state.redb`): users, aliases, tokens, sessions and the spool
+//! index. One file, ACID, fsynced on every commit.
+//!
+//! Methods are synchronous and fast (a commit is one fsync). Async callers go through
+//! [`Store::run`], which moves the call to the blocking pool.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use hopmail_core::id::MessageId;
+use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::model::{Alias, Millis, PendingLogin, Queued, Session, Token, User};
+
+const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
+const ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");
+const ALIAS_IDS: TableDefinition<&str, &str> = TableDefinition::new("alias_ids");
+const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
+const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
+const LOGINS: TableDefinition<&str, &[u8]> = TableDefinition::new("logins");
+const SPOOL: TableDefinition<u128, &[u8]> = TableDefinition::new("spool");
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+
+/// Why a state operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The database failed.
+    #[error("state database: {0}")]
+    Db(String),
+    /// A record didn't decode.
+    #[error("state record: {0}")]
+    Decode(#[from] serde_json::Error),
+    /// The blocking task panicked or was cancelled.
+    #[error("state task: {0}")]
+    Join(String),
+}
+
+macro_rules! db_err {
+    ($($t:ty),*) => {$(
+        impl From<$t> for StoreError {
+            fn from(e: $t) -> Self {
+                Self::Db(e.to_string())
+            }
+        }
+    )*};
+}
+db_err!(
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError
+);
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+/// The open state database.
+#[derive(Clone)]
+pub struct Store {
+    db: Arc<Database>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Store")
+    }
+}
+
+fn enc<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(v)?)
+}
+
+fn dec<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
+    Ok(serde_json::from_slice(b)?)
+}
+
+impl Store {
+    /// Opens or creates `path`, and makes sure every table exists.
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Database::create(path)?;
+        let tx = db.begin_write()?;
+        tx.open_table(USERS)?;
+        tx.open_table(ALIASES)?;
+        tx.open_table(ALIAS_IDS)?;
+        tx.open_table(TOKENS)?;
+        tx.open_table(SESSIONS)?;
+        tx.open_table(LOGINS)?;
+        tx.open_table(SPOOL)?;
+        tx.open_table(META)?;
+        tx.commit()?;
+        Ok(Self { db: Arc::new(db) })
+    }
+
+    /// Runs `f` on the blocking pool.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || f(&this))
+            .await
+            .map_err(|e| StoreError::Join(e.to_string()))?
+    }
+
+    // --- users ---------------------------------------------------------------------------------
+
+    /// A user by id.
+    pub fn user(&self, id: &str) -> Result<Option<User>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(USERS)?;
+        t.get(id)?.map(|v| dec(v.value())).transpose()
+    }
+
+    /// Creates or replaces a user.
+    pub fn put_user(&self, user: &User) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(USERS)?
+            .insert(user.id.as_str(), enc(user)?.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every user.
+    pub fn users(&self) -> Result<Vec<User>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(USERS)?;
+        t.iter()?.map(|r| dec(r?.1.value())).collect()
+    }
+
+    /// Removes a user and their tokens. Their aliases are moved to `deleted`, so the addresses
+    /// are never reissued.
+    pub fn delete_user(&self, id: &str) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        let existed = tx.open_table(USERS)?.remove(id)?.is_some();
+        {
+            let mut tokens = tx.open_table(TOKENS)?;
+            let doomed: Vec<String> = tokens
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .filter(|(_, v)| dec::<Token>(v.value()).is_ok_and(|t| t.owner == id))
+                .map(|(k, _)| k.value().to_owned())
+                .collect();
+            for k in doomed {
+                tokens.remove(k.as_str())?;
+            }
+        }
+        {
+            let mut seq = next_seq(&tx)?;
+            let mut aliases = tx.open_table(ALIASES)?;
+            let owned: Vec<Alias> = aliases
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .filter_map(|(_, v)| dec::<Alias>(v.value()).ok())
+                .filter(|a| a.owner == id && a.state != crate::model::AliasState::Deleted)
+                .collect();
+            for mut a in owned {
+                a.state = crate::model::AliasState::Deleted;
+                seq += 1;
+                a.modseq = seq;
+                aliases.insert(a.email.as_str(), enc(&a)?.as_slice())?;
+            }
+            tx.open_table(META)?.insert("modseq", seq)?;
+        }
+        tx.commit()?;
+        Ok(existed)
+    }
+
+    // --- aliases -------------------------------------------------------------------------------
+
+    /// An alias by address (case-insensitive).
+    pub fn alias(&self, email: &str) -> Result<Option<Alias>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(ALIASES)?;
+        t.get(email.to_ascii_lowercase().as_str())?
+            .map(|v| dec(v.value()))
+            .transpose()
+    }
+
+    /// An alias by id.
+    pub fn alias_by_id(&self, id: &str) -> Result<Option<Alias>> {
+        let tx = self.db.begin_read()?;
+        let Some(email) = tx
+            .open_table(ALIAS_IDS)?
+            .get(id)?
+            .map(|v| v.value().to_owned())
+        else {
+            return Ok(None);
+        };
+        tx.open_table(ALIASES)?
+            .get(email.as_str())?
+            .map(|v| dec(v.value()))
+            .transpose()
+    }
+
+    /// Inserts a new alias. Returns false (and changes nothing) if the address exists, in any
+    /// state.
+    pub fn insert_alias(&self, alias: &mut Alias) -> Result<bool> {
+        alias.email = alias.email.to_ascii_lowercase();
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(ALIASES)?;
+            if t.get(alias.email.as_str())?.is_some() {
+                return Ok(false);
+            }
+            let seq = next_seq(&tx)? + 1;
+            alias.modseq = seq;
+            alias.created_seq = seq;
+            t.insert(alias.email.as_str(), enc(alias)?.as_slice())?;
+            tx.open_table(ALIAS_IDS)?
+                .insert(alias.id.as_str(), alias.email.as_str())?;
+            tx.open_table(META)?.insert("modseq", seq)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Applies `f` to an existing alias and saves it with a new modseq. Returns the updated
+    /// alias, or `None` if it doesn't exist. `f` returning false leaves it unchanged.
+    pub fn update_alias(
+        &self,
+        email: &str,
+        f: impl FnOnce(&mut Alias) -> bool,
+    ) -> Result<Option<Alias>> {
+        let email = email.to_ascii_lowercase();
+        let tx = self.db.begin_write()?;
+        let updated = {
+            let mut t = tx.open_table(ALIASES)?;
+            let Some(mut a) = t
+                .get(email.as_str())?
+                .map(|v| dec::<Alias>(v.value()))
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            if !f(&mut a) {
+                return Ok(Some(a));
+            }
+            let seq = next_seq(&tx)? + 1;
+            a.modseq = seq;
+            t.insert(email.as_str(), enc(&a)?.as_slice())?;
+            tx.open_table(META)?.insert("modseq", seq)?;
+            a
+        };
+        tx.commit()?;
+        Ok(Some(updated))
+    }
+
+    /// Aliases, optionally only one owner's.
+    pub fn aliases(&self, owner: Option<&str>) -> Result<Vec<Alias>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(ALIASES)?;
+        let mut out = Vec::new();
+        for r in t.iter()? {
+            let a: Alias = dec(r?.1.value())?;
+            if owner.is_none_or(|o| o == a.owner) {
+                out.push(a);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(out)
+    }
+
+    /// The current alias modification sequence: the JMAP `state` string.
+    pub fn modseq(&self) -> Result<u64> {
+        let tx = self.db.begin_read()?;
+        Ok(tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value()))
+    }
+
+    /// Moves `pending` aliases created before `before` to `deleted`. Returns how many.
+    pub fn expire_pending(&self, before: Millis) -> Result<usize> {
+        let tx = self.db.begin_write()?;
+        let n = {
+            let mut t = tx.open_table(ALIASES)?;
+            let stale: Vec<Alias> = t
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .filter_map(|(_, v)| dec::<Alias>(v.value()).ok())
+                .filter(|a| a.state == crate::model::AliasState::Pending && a.created_at < before)
+                .collect();
+            let mut seq = next_seq(&tx)?;
+            for mut a in stale.iter().cloned() {
+                seq += 1;
+                a.state = crate::model::AliasState::Deleted;
+                a.modseq = seq;
+                t.insert(a.email.as_str(), enc(&a)?.as_slice())?;
+            }
+            tx.open_table(META)?.insert("modseq", seq)?;
+            stale.len()
+        };
+        tx.commit()?;
+        Ok(n)
+    }
+
+    // --- tokens --------------------------------------------------------------------------------
+
+    /// Stores a token under its digest.
+    pub fn put_token(&self, digest: &str, token: &Token) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(TOKENS)?
+            .insert(digest, enc(token)?.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A token by digest.
+    pub fn token(&self, digest: &str) -> Result<Option<Token>> {
+        let tx = self.db.begin_read()?;
+        tx.open_table(TOKENS)?
+            .get(digest)?
+            .map(|v| dec(v.value()))
+            .transpose()
+    }
+
+    /// Tokens, optionally only one owner's.
+    pub fn tokens(&self, owner: Option<&str>) -> Result<Vec<Token>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(TOKENS)?;
+        let mut out = Vec::new();
+        for r in t.iter()? {
+            let tok: Token = dec(r?.1.value())?;
+            if owner.is_none_or(|o| o == tok.owner) {
+                out.push(tok);
+            }
+        }
+        out.sort_by_key(|t| t.created_at);
+        Ok(out)
+    }
+
+    /// Revokes a token by its public id, if `owner` (when given) owns it.
+    pub fn revoke_token(&self, id: &str, owner: Option<&str>) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        let found = {
+            let mut t = tx.open_table(TOKENS)?;
+            let key = t
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .find(|(_, v)| {
+                    dec::<Token>(v.value())
+                        .is_ok_and(|tok| tok.id == id && owner.is_none_or(|o| o == tok.owner))
+                })
+                .map(|(k, _)| k.value().to_owned());
+            match key {
+                Some(k) => t.remove(k.as_str())?.is_some(),
+                None => false,
+            }
+        };
+        tx.commit()?;
+        Ok(found)
+    }
+
+    // --- sessions and sign-ins -----------------------------------------------------------------
+
+    /// Stores a session under its digest.
+    pub fn put_session(&self, digest: &str, s: &Session) -> Result<()> {
+        put(&self.db, SESSIONS, digest, s)
+    }
+
+    /// A session by digest.
+    pub fn session(&self, digest: &str) -> Result<Option<Session>> {
+        get(&self.db, SESSIONS, digest)
+    }
+
+    /// Ends a session.
+    pub fn delete_session(&self, digest: &str) -> Result<()> {
+        del(&self.db, SESSIONS, digest)
+    }
+
+    /// Stores a sign-in in progress under its `state`.
+    pub fn put_login(&self, state: &str, l: &PendingLogin) -> Result<()> {
+        put(&self.db, LOGINS, state, l)
+    }
+
+    /// Takes (reads and deletes) a sign-in in progress.
+    pub fn take_login(&self, state: &str) -> Result<Option<PendingLogin>> {
+        let tx = self.db.begin_write()?;
+        let v = tx
+            .open_table(LOGINS)?
+            .remove(state)?
+            .map(|v| dec(v.value()))
+            .transpose()?;
+        tx.commit()?;
+        Ok(v)
+    }
+
+    /// Drops expired sessions and sign-ins.
+    pub fn purge_expired(&self, now: Millis) -> Result<usize> {
+        let tx = self.db.begin_write()?;
+        let mut n = 0;
+        {
+            let mut t = tx.open_table(SESSIONS)?;
+            let dead: Vec<String> = t
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .filter(|(_, v)| dec::<Session>(v.value()).map_or(true, |s| s.expires_at < now))
+                .map(|(k, _)| k.value().to_owned())
+                .collect();
+            for k in &dead {
+                t.remove(k.as_str())?;
+            }
+            n += dead.len();
+        }
+        {
+            let mut t = tx.open_table(LOGINS)?;
+            let dead: Vec<String> = t
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .filter(|(_, v)| {
+                    dec::<PendingLogin>(v.value()).map_or(true, |s| s.expires_at < now)
+                })
+                .map(|(k, _)| k.value().to_owned())
+                .collect();
+            for k in &dead {
+                t.remove(k.as_str())?;
+            }
+            n += dead.len();
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    // --- spool index ---------------------------------------------------------------------------
+
+    /// Indexes a message whose sealed file is already durable. After this commits, the queue
+    /// may answer 250.
+    pub fn insert_queued(&self, id: MessageId, q: &Queued) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(SPOOL)?
+            .insert(u128::from_be_bytes(id.to_bytes()), enc(q)?.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes a message from the index.
+    pub fn remove_queued(&self, id: MessageId) -> Result<Option<Queued>> {
+        let tx = self.db.begin_write()?;
+        let v = tx
+            .open_table(SPOOL)?
+            .remove(u128::from_be_bytes(id.to_bytes()))?
+            .map(|v| dec(v.value()))
+            .transpose()?;
+        tx.commit()?;
+        Ok(v)
+    }
+
+    /// One indexed message.
+    pub fn queued(&self, id: MessageId) -> Result<Option<Queued>> {
+        let tx = self.db.begin_read()?;
+        tx.open_table(SPOOL)?
+            .get(u128::from_be_bytes(id.to_bytes()))?
+            .map(|v| dec(v.value()))
+            .transpose()
+    }
+
+    /// Every indexed message, oldest first.
+    pub fn all_queued(&self) -> Result<Vec<(MessageId, Queued)>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(SPOOL)?;
+        t.iter()?
+            .map(|r| {
+                let (k, v) = r?;
+                Ok((
+                    MessageId::from_bytes(k.value().to_be_bytes()),
+                    dec(v.value())?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Leases up to `n` messages that aren't leased (or whose lease expired), oldest first.
+    pub fn lease(
+        &self,
+        n: usize,
+        now: Millis,
+        ttl_ms: i64,
+        mut new_id: impl FnMut() -> String,
+    ) -> Result<Vec<(MessageId, Queued)>> {
+        let tx = self.db.begin_write()?;
+        let mut out = Vec::new();
+        {
+            let mut t = tx.open_table(SPOOL)?;
+            let candidates: Vec<(u128, Queued)> = t
+                .iter()?
+                .filter_map(std::result::Result::ok)
+                .filter_map(|(k, v)| dec::<Queued>(v.value()).ok().map(|q| (k.value(), q)))
+                .filter(|(_, q)| q.lease.as_ref().is_none_or(|l| l.expires_at <= now))
+                .take(n)
+                .collect();
+            for (k, mut q) in candidates {
+                q.lease = Some(crate::model::Lease {
+                    id: new_id(),
+                    expires_at: now + ttl_ms,
+                });
+                q.attempts += 1;
+                t.insert(k, enc(&q)?.as_slice())?;
+                out.push((MessageId::from_bytes(k.to_be_bytes()), q));
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Finds the message holding lease `lease_id`, if the lease is still live.
+    pub fn by_lease(&self, lease_id: &str, now: Millis) -> Result<Option<(MessageId, Queued)>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(SPOOL)?;
+        for r in t.iter()? {
+            let (k, v) = r?;
+            let q: Queued = dec(v.value())?;
+            if q.lease.as_ref().is_some_and(|l| {
+                hopmail_core::hash::constant_time_eq(&l.id, lease_id) && l.expires_at > now
+            }) {
+                return Ok(Some((MessageId::from_bytes(k.value().to_be_bytes()), q)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Clears a lease so the message is offered again now.
+    pub fn release(&self, id: MessageId) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        let found = {
+            let mut t = tx.open_table(SPOOL)?;
+            let key = u128::from_be_bytes(id.to_bytes());
+            let q = t.get(key)?.map(|v| dec::<Queued>(v.value())).transpose()?;
+            match q {
+                Some(mut q) => {
+                    q.lease = None;
+                    t.insert(key, enc(&q)?.as_slice())?;
+                    true
+                }
+                None => false,
+            }
+        };
+        tx.commit()?;
+        Ok(found)
+    }
+}
+
+fn next_seq(tx: &redb::WriteTransaction) -> Result<u64> {
+    Ok(tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value()))
+}
+
+fn put<T: Serialize>(
+    db: &Database,
+    table: TableDefinition<&str, &[u8]>,
+    k: &str,
+    v: &T,
+) -> Result<()> {
+    let tx = db.begin_write()?;
+    tx.open_table(table)?.insert(k, enc(v)?.as_slice())?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn get<T: DeserializeOwned>(
+    db: &Database,
+    table: TableDefinition<&str, &[u8]>,
+    k: &str,
+) -> Result<Option<T>> {
+    let tx = db.begin_read()?;
+    tx.open_table(table)?
+        .get(k)?
+        .map(|v| dec(v.value()))
+        .transpose()
+}
+
+fn del(db: &Database, table: TableDefinition<&str, &[u8]>, k: &str) -> Result<()> {
+    let tx = db.begin_write()?;
+    tx.open_table(table)?.remove(k)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AliasState, now_ms};
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("state.redb")).unwrap();
+        (dir, s)
+    }
+
+    pub(crate) fn alias(email: &str, owner: &str) -> Alias {
+        Alias {
+            id: ulid::Ulid::new().to_string(),
+            email: email.into(),
+            owner: owner.into(),
+            class: "direct".into(),
+            state: AliasState::Pending,
+            created_at: now_ms(),
+            created_by: "cli".into(),
+            last_message_at: None,
+            expires_at: None,
+            max_messages: None,
+            message_count: 0,
+            rate: None,
+            target: None,
+            sealed_note: None,
+            modseq: 0,
+            created_seq: 0,
+        }
+    }
+
+    #[test]
+    fn aliases_are_unique_case_insensitive_and_versioned() {
+        let (_d, s) = store();
+        let mut a = alias("Quiet-Otter@Example.org", "local:me");
+        assert!(s.insert_alias(&mut a).unwrap());
+        assert!(
+            !s.insert_alias(&mut alias("quiet-otter@example.org", "local:you"))
+                .unwrap()
+        );
+        assert_eq!(
+            s.alias("QUIET-otter@example.org").unwrap().unwrap().id,
+            a.id
+        );
+        assert_eq!(
+            s.alias_by_id(&a.id).unwrap().unwrap().email,
+            "quiet-otter@example.org"
+        );
+        let before = s.modseq().unwrap();
+        let u = s
+            .update_alias(&a.email, |a| {
+                a.state = AliasState::Enabled;
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(u.modseq, before + 1);
+        assert_eq!(s.modseq().unwrap(), before + 1);
+    }
+
+    #[test]
+    fn pending_expiry_and_user_deletion_keep_addresses_reserved() {
+        let (_d, s) = store();
+        let mut old = alias("old@example.org", "local:me");
+        old.created_at = 0;
+        s.insert_alias(&mut old).unwrap();
+        s.insert_alias(&mut alias("new@example.org", "local:me"))
+            .unwrap();
+        assert_eq!(s.expire_pending(1_000).unwrap(), 1);
+        assert_eq!(
+            s.alias("old@example.org").unwrap().unwrap().state,
+            AliasState::Deleted
+        );
+        s.delete_user("local:me").unwrap();
+        assert!(
+            s.aliases(Some("local:me"))
+                .unwrap()
+                .iter()
+                .all(|a| a.state == AliasState::Deleted)
+        );
+    }
+
+    #[test]
+    fn leases_expire_and_release() {
+        let (_d, s) = store();
+        let ids: Vec<_> = (0..3).map(|_| MessageId::new()).collect();
+        for id in &ids {
+            let q = Queued {
+                size: 10,
+                arrived_at: 0,
+                rcpt_hashes: vec![],
+                sender_domain_hash: String::new(),
+                lease: None,
+                attempts: 0,
+            };
+            s.insert_queued(*id, &q).unwrap();
+        }
+        let mut n = 0;
+        let got = s
+            .lease(2, 1_000, 500, || {
+                n += 1;
+                format!("l{n}")
+            })
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, ids[0]);
+        // Only the unleased one is offered while the leases live.
+        assert_eq!(s.lease(5, 1_200, 500, || "x".into()).unwrap().len(), 1);
+        assert!(s.by_lease("l1", 1_300).unwrap().is_some());
+        assert!(s.by_lease("l1", 1_600).unwrap().is_none(), "expired lease");
+        // After expiry both are offered again.
+        assert_eq!(s.lease(5, 1_600, 500, || "y".into()).unwrap().len(), 2);
+        assert!(s.release(ids[0]).unwrap());
+        assert!(s.remove_queued(ids[0]).unwrap().is_some());
+        assert_eq!(s.all_queued().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn tokens_revoke_only_for_owner() {
+        let (_d, s) = store();
+        let t = Token {
+            id: "t1".into(),
+            owner: "local:me".into(),
+            scope: crate::model::Scope::Create,
+            name: "bw".into(),
+            created_at: 0,
+            last_used_at: None,
+        };
+        s.put_token("digest", &t).unwrap();
+        assert!(!s.revoke_token("t1", Some("local:you")).unwrap());
+        assert!(s.revoke_token("t1", Some("local:me")).unwrap());
+        assert!(s.token("digest").unwrap().is_none());
+    }
+}

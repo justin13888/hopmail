@@ -1,0 +1,236 @@
+//! What the queue stores about users, aliases, tokens and sessions.
+//!
+//! Records are JSON inside redb so fields can be added without a migration; a field added later
+//! must be `#[serde(default)]`.
+
+use serde::{Deserialize, Serialize};
+
+/// Milliseconds since the Unix epoch.
+pub type Millis = i64;
+
+/// Now, in [`Millis`].
+pub fn now_ms() -> Millis {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+/// RFC 3339 for a [`Millis`] timestamp, UTC, second precision.
+pub fn rfc3339(ms: Millis) -> String {
+    let t = time::OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000))
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Parses RFC 3339 into [`Millis`].
+pub fn parse_rfc3339(s: &str) -> Option<Millis> {
+    let t = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
+    i64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+/// Someone who owns aliases.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    /// `oidc:<sub>` for users who sign in, `local:<name>` for users made with the CLI.
+    pub id: String,
+    /// Shown in the UI: the OIDC `name` or `email`, or the CLI name.
+    pub name: String,
+    /// Default downstream mailbox for this user's aliases.
+    pub target: Option<String>,
+    /// From the OIDC admin group at the last sign-in, or set with the CLI.
+    #[serde(default)]
+    pub admin: bool,
+    /// When the user first appeared.
+    pub created_at: Millis,
+}
+
+/// The JMAP MaskedEmail lifecycle, plus `paused`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AliasState {
+    /// Created, no mail yet. Becomes `enabled` on its first message; deleted after `pending_ttl`.
+    Pending,
+    /// Delivered normally.
+    Enabled,
+    /// Accepted and delivered marked as junk.
+    Disabled,
+    /// Refused with 550. Kept so the address is never reissued.
+    Deleted,
+    /// Refused with 450, so senders keep the mail and retry. hopmail's extension.
+    Paused,
+}
+
+impl AliasState {
+    /// The lowercase name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Deleted => "deleted",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+impl std::str::FromStr for AliasState {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Ok(match s {
+            "pending" => Self::Pending,
+            "enabled" => Self::Enabled,
+            "disabled" => Self::Disabled,
+            "deleted" => Self::Deleted,
+            "paused" => Self::Paused,
+            _ => {
+                return Err(format!(
+                    "unknown state `{s}`; use pending, enabled, disabled, deleted or paused"
+                ));
+            }
+        })
+    }
+}
+
+/// An address that exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alias {
+    /// Stable id (a ULID).
+    pub id: String,
+    /// The full address, lowercase.
+    pub email: String,
+    /// The owning [`User::id`].
+    pub owner: String,
+    /// `direct`, `system`, or the name of a configured handoff class.
+    pub class: String,
+    /// Lifecycle state.
+    pub state: AliasState,
+    /// Creation time.
+    pub created_at: Millis,
+    /// What created it: `bitwarden`, `jmap`, `web` or `cli`.
+    pub created_by: String,
+    /// Last accepted message.
+    pub last_message_at: Option<Millis>,
+    /// Refused with 550 after this time.
+    pub expires_at: Option<Millis>,
+    /// Refused with 550 once this many messages have been accepted.
+    pub max_messages: Option<u64>,
+    /// Messages accepted so far.
+    #[serde(default)]
+    pub message_count: u64,
+    /// Per-alias rate, e.g. `10/h`; over it, 450.
+    pub rate: Option<String>,
+    /// Overrides the owner's target.
+    pub target: Option<String>,
+    /// `forDomain`, `description` and `url`, sealed to the drain's keys (base64 of the sealed
+    /// JSON). The queue can't read it back.
+    pub sealed_note: Option<String>,
+    /// Sequence number of the last change, for JMAP `/changes`.
+    #[serde(default)]
+    pub modseq: u64,
+    /// Sequence number at creation.
+    #[serde(default)]
+    pub created_seq: u64,
+}
+
+/// What an API token may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Create aliases only (password-manager generators).
+    Create,
+    /// Everything in MaskedEmail for the owner's aliases.
+    Manage,
+}
+
+impl Scope {
+    /// The lowercase name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Manage => "manage",
+        }
+    }
+}
+
+impl std::str::FromStr for Scope {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "create" => Ok(Self::Create),
+            "manage" => Ok(Self::Manage),
+            _ => Err(format!("unknown scope `{s}`; use create or manage")),
+        }
+    }
+}
+
+/// An API token. Only its SHA-256 is stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Token {
+    /// Short public id, shown in lists and used to revoke.
+    pub id: String,
+    /// Owner.
+    pub owner: String,
+    /// What it may do.
+    pub scope: Scope,
+    /// A label, e.g. "Bitwarden".
+    pub name: String,
+    /// Creation time.
+    pub created_at: Millis,
+    /// Last use, updated at most once a minute.
+    pub last_used_at: Option<Millis>,
+}
+
+/// A signed-in browser session (the BFF holds the OIDC tokens; the browser holds only an opaque
+/// cookie). Only the session id's SHA-256 is stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// The user.
+    pub user: String,
+    /// The CSRF token the UI must echo in `X-CSRF-Token`.
+    pub csrf: String,
+    /// Expiry.
+    pub expires_at: Millis,
+}
+
+/// A sign-in in progress: what the callback must match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingLogin {
+    /// OIDC nonce.
+    pub nonce: String,
+    /// PKCE verifier.
+    pub pkce_verifier: String,
+    /// Expiry (10 minutes).
+    pub expires_at: Millis,
+}
+
+/// A spooled message, as indexed. Nothing here is readable mail: recipients and sender domain
+/// are keyed hashes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queued {
+    /// Bytes on disk (sealed).
+    pub size: u64,
+    /// Arrival.
+    pub arrived_at: Millis,
+    /// Keyed hashes of the accepted recipients.
+    pub rcpt_hashes: Vec<String>,
+    /// Keyed hash of the MAIL FROM domain.
+    pub sender_domain_hash: String,
+    /// The current lease, if handed out.
+    pub lease: Option<Lease>,
+    /// How many times it's been leased.
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+/// A lease on a queued message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    /// Random id the drain acks with.
+    pub id: String,
+    /// When it expires and the message is offered again.
+    pub expires_at: Millis,
+}

@@ -1,0 +1,74 @@
+# A complete example: both roles in one file for reference. In practice the queue host gets the
+# [queue] table and the private site the [drain] table. Every key is described in the README.
+
+[log]
+level = "info"
+format = "json"
+
+[telemetry]
+listen = "[::]:9090"
+# otlp_endpoint = "http://otel-collector:4318"
+
+[queue]
+hostname = "mx.example.org"
+listen = "[::]:2525"
+proxy_protocol = { trusted = ["10.0.0.0/8"] }
+tls = { cert = "/run/tls/tls.crt", key = "/run/tls/tls.key", require = true }
+mode = "queue"
+transport = "pull"
+data_dir = "/var/lib/hopmail"
+pending_ttl = "7d"
+default_target = "me@mail.internal.example.org"
+
+[queue.limits]
+max_message_size = "25MiB"
+max_bytes = "4GiB"
+max_messages = 50000
+high_water = 0.9
+low_water = 0.8
+share = { per_recipient = 0.25, per_sender_domain = 0.25 }
+max_age = "30d"
+max_concurrency = 32
+per_source = { connections = 4, rate = "20/min" }
+
+[queue.seal]
+recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
+
+[queue.auth]
+resolver = "system"
+enforce_dmarc_reject = true
+
+[[queue.class]]
+name = "duck"
+kind = "handoff"
+require = { spf_domain = "duck.com", dkim_domain = "duck.com" }
+
+[queue.api]
+listen = "[::]:8080"
+public_url = "https://hopmail.example.org"
+domains = ["example.org"]
+bitwarden_addy = true
+web_ui = true
+
+[queue.api.oidc]
+issuer = "https://id.example.org"
+client_id = "hopmail"
+client_secret_file = "/run/secrets/oidc-client-secret"
+admin_group = "hopmail-admins"
+
+[queue.drain_api]
+listen = "[::]:8443"
+cert = "/run/tls/drain-api.crt"
+key = "/run/tls/drain-api.key"
+client_ca = "/run/tls/drain-ca.crt"
+lease_ttl = "5m"
+
+[drain]
+transport = "pull"
+queue = "https://queue.internal.example.org:8443"
+queue_ca = "/etc/hopmail/tls/queue-ca.crt"
+cert = "/etc/hopmail/tls/drain.crt"
+key = "/etc/hopmail/tls/drain.key"
+identities = ["/etc/hopmail/keys/drain.key"]
+expect_stanzas = 2
+deliver = { lmtp = "mail.internal.example.org:24" }

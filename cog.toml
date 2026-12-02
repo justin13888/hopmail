@@ -1,0 +1,29 @@
+# Conventional Commits, strictly. The hk commit-msg hook (`cog verify --file`) and the CI `commits`
+# job both read this file. Types are cocogitto's defaults. Pull requests are squash-merged with the
+# title as the message, so the title is what's checked.
+ignore_merge_commits = true
+ignore_fixup_commits = false
+
+# A scope is optional; when given it must be one of these.
+scopes = [
+  # Crates
+  "cli",
+  "core",
+  "queue",
+  "drain",
+  # Areas
+  "smtp",
+  "seal",
+  "spool",
+  "policy",
+  "api",
+  "web",
+  "telemetry",
+  "chart",
+  "image",
+  "deps",
+  "ci",
+  "release",
+  "docs",
+  "repo",
+]

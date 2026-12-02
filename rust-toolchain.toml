@@ -1,0 +1,6 @@
+# Every contributor and CI job builds with the latest stable Rust; rustup reads this file and mise
+# does not manage Rust. The MSRV is separate: `rust-version` in Cargo.toml, checked by `mise run msrv`.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

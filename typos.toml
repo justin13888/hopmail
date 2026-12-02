@@ -1,0 +1,15 @@
+[files]
+extend-exclude = [
+  "LICENSE-*",
+  "Cargo.lock",
+  "mise.lock",
+  "pnpm-lock.yaml",
+  "target/",
+  "supply-chain/",
+  "*.svg",
+  "crates/hopmail-queue/web-dist/",
+]
+
+[default.extend-words]
+# SMTP's HELO/EHLO commands.
+helo = "helo"

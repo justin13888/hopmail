@@ -1,0 +1,29 @@
+[package]
+name = "hopmail-drain"
+description = "Internal library of hopmail, the sealed inbound mail relay. Not a stable API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hopmail-core.workspace = true
+bytes.workspace = true
+futures.workspace = true
+kynos.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smtp-proto.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true

@@ -1,0 +1,9 @@
+include = ["**/*.toml"]
+exclude = ["target/**", "web/node_modules/**"]
+
+[formatting]
+align_entries = false
+array_auto_collapse = false
+column_width = 120
+indent_string = "  "
+reorder_keys = false
