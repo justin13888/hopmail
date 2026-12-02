@@ -114,7 +114,7 @@ Each check runs at the earliest stage that has its information.
 
 | Stage | Checks | Possible results |
 | --- | --- | --- |
-| Connect | PROXY header from `proxy_protocol.trusted` networks only; `max_concurrency`; `per_source` sessions and rate (an IPv4 address or IPv6 /64) | Accept, `421` |
+| Connect | PROXY header from `proxy_protocol.trusted` networks only; `max_concurrency`; `per_source` sessions and rate (an IPv4 address or IPv6 /64); a client that talks before the greeting, which waits `banner_delay` | Accept, `421`, `554` |
 | EHLO | Syntax; STARTTLS offered when `tls` is set | Continue |
 | MAIL | TLS required (unless `tls.exempt`); declared size against `max_message_size` and the spool | `530`, `552`, `452` |
 | RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source | `250`, `450`, `452`, `550`, `421` |
@@ -253,7 +253,10 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `share.per_recipient` | `0.25` | `max_recipients` | `50` |
 | `share.per_sender_domain` | `0.25` | `max_unknown_recipients` | `10` per hour |
 | `idle_timeout` | `5m` | `inflight_memory` | `64MiB` |
-| `min_free` | `256MiB` | | |
+| `min_free` | `256MiB` | `banner_delay` | `2s` |
+| `session_timeout` | `30m` | `data_timeout` | `20m` |
+
+`session_timeout` caps a whole session and `data_timeout` one message's DATA, against senders that trickle bytes to stay under `idle_timeout`; both end with `421`.
 
 `inflight_memory` is what sessions may hold, together, of sealed messages on their way to the drain; a message that doesn't fit, or would take over a quarter of it, is written to the spool's `tmp/` as it arrives.
 

@@ -21,7 +21,15 @@ struct Queue {
     _dir: tempfile::TempDir,
 }
 
+/// `limits` is a `[relay.limits]` section, or empty; the banner delay is off unless it sets one.
 async fn start(limits: &str, verify: Offline) -> Queue {
+    let limits = if limits.contains("banner_delay") {
+        limits.to_owned()
+    } else if limits.contains("[relay.limits]") {
+        limits.replace("[relay.limits]", "[relay.limits]\nbanner_delay = \"0s\"")
+    } else {
+        "[relay.limits]\nbanner_delay = \"0s\"".to_owned()
+    };
     let dir = tempfile::tempdir().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -266,4 +274,26 @@ async fn full_queue_says_try_later() {
     );
     let r = c.send("b@other.test", "shop@example.org", MSG).await;
     assert!(r.starts_with("452"), "{r}");
+}
+
+#[tokio::test]
+async fn a_client_that_talks_first_is_refused() {
+    let q = start(
+        "[relay.limits]\nbanner_delay = \"300ms\"",
+        Offline::default(),
+    )
+    .await;
+    let (r, mut w) = TcpStream::connect(("127.0.0.1", q.port))
+        .await
+        .unwrap()
+        .into_split();
+    w.write_all(b"EHLO eager.test\r\n").await.unwrap();
+    let mut line = String::new();
+    BufReader::new(r).read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("554 5.5.1"), "{line}");
+
+    // One that waits is greeted.
+    let start = std::time::Instant::now();
+    let _c = Client::connect(&q).await;
+    assert!(start.elapsed() >= Duration::from_millis(300));
 }

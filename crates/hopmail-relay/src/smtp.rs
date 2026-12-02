@@ -179,6 +179,8 @@ enum Ended {
     Quit,
     Closed,
     Idle,
+    Pregreet,
+    TooLong,
     Errors,
     Shutdown,
     Io(#[expect(dead_code, reason = "read through Debug in the session-end log")] String),
@@ -294,12 +296,33 @@ impl Session {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Ended {
         let host = self.ctx.cfg.hostname.clone();
+        let limits = &self.ctx.cfg.limits;
+        let session_end = tokio::time::Instant::now() + limits.session_timeout.get();
+        let delay = limits.banner_delay.get();
+        if !delay.is_zero() {
+            let mut probe = [0u8; 1];
+            tokio::select! {
+                r = tokio::time::timeout(delay, stream.read(&mut probe)) => match r {
+                    Err(_) => {}
+                    Ok(Ok(0)) => return Ended::Closed,
+                    Ok(Ok(_)) => {
+                        self.refuse("connect", 554, "5.5.1", &format!("{host} You talked before the greeting"), "pregreet");
+                        let _ = self.flush(&mut stream).await;
+                        return Ended::Pregreet;
+                    }
+                    Ok(Err(e)) => return Ended::Io(e.to_string()),
+                },
+                _ = shutdown.changed() => return Ended::Shutdown,
+            }
+        }
         self.out
             .extend_from_slice(format!("220 {host} ESMTP hopmail\r\n").as_bytes());
         let mut rx = RequestReceiver::default();
         let mut phase = Phase::Command;
         let mut buf = Zeroizing::new(vec![0u8; 16 * 1024]);
-        let idle = self.ctx.cfg.limits.idle_timeout.get();
+        let idle = limits.idle_timeout.get();
+        let data_timeout = limits.data_timeout.get();
+        let mut data_end: Option<tokio::time::Instant> = None;
         loop {
             if let Err(e) = self.flush(&mut stream).await {
                 return Ended::Io(e.to_string());
@@ -362,8 +385,19 @@ impl Session {
                 continue;
             }
             let between_messages = matches!(phase, Phase::Command) && self.body.is_none();
+            if between_messages {
+                data_end = None;
+            } else if data_end.is_none() {
+                data_end = Some(tokio::time::Instant::now() + data_timeout);
+            }
+            let deadline = data_end.map_or(session_end, |d| d.min(session_end));
             let read = tokio::select! {
                 r = tokio::time::timeout(idle, stream.read(&mut buf)) => r,
+                () = tokio::time::sleep_until(deadline) => {
+                    self.refuse("session", 421, "4.4.2", &format!("{host} Session too long, closing"), "too_long");
+                    let _ = self.flush(&mut stream).await;
+                    return Ended::TooLong;
+                }
                 _ = shutdown.changed(), if between_messages => {
                     reply(&mut self.out, 421, "4.3.2", &format!("{host} Shutting down, try again later"));
                     let _ = self.flush(&mut stream).await;

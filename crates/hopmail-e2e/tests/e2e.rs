@@ -217,6 +217,7 @@ listen = "127.0.0.1:{smtp}"
 data_dir = "{data}"
 default_target = "me@mail.internal"
 seal = {{ recipients = ["{rcpt}"] }}
+limits = {{ banner_delay = "0s" }}
 
 [relay.link]
 listen = "127.0.0.1:{link}"

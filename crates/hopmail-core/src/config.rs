@@ -401,6 +401,14 @@ pub struct Limits {
     pub max_unknown_recipients: u32,
     /// Idle time before a session is closed.
     pub idle_timeout: Span,
+    /// How long the relay waits before its greeting. A client that talks first is a spam engine
+    /// that doesn't wait for the server (pregreeting); it gets 554 and is disconnected. `0s` turns
+    /// it off.
+    pub banner_delay: Span,
+    /// The longest a session may last in all, however busy.
+    pub session_timeout: Span,
+    /// The longest one message's DATA or BDAT may take, against a sender that trickles it.
+    pub data_timeout: Span,
 }
 
 impl Default for Limits {
@@ -420,6 +428,9 @@ impl Default for Limits {
             max_recipients: 50,
             max_unknown_recipients: 10,
             idle_timeout: Span(std::time::Duration::from_secs(300)),
+            banner_delay: Span(std::time::Duration::from_secs(2)),
+            session_timeout: Span(std::time::Duration::from_mins(30)),
+            data_timeout: Span(std::time::Duration::from_mins(20)),
         }
     }
 }
