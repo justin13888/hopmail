@@ -8,6 +8,7 @@ format = "pretty"
 listen = "127.0.0.1:9091"
 
 [drain]
+data_dir = "/state/drain"
 identities = ["/state/drain.key"]
 expect_stanzas = 1
 deliver = { smtp = "127.0.0.1:1025" }

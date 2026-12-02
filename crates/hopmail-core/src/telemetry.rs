@@ -15,8 +15,10 @@ use crate::config::{LogConfig, LogFormat, TelemetryConfig};
 
 /// Stable values of the `kind` field on warnings and errors. Alert on these.
 pub mod kind {
-    /// The spool couldn't be written or synced.
+    /// The relay's spool or the drain's custody couldn't be written or synced.
     pub const SPOOL_IO: &str = "spool_io";
+    /// A message that was answered `250`, or taken into custody, is gone.
+    pub const LOST: &str = "lost";
     /// The state database failed.
     pub const STATE_DB: &str = "state_db";
     /// A message couldn't be sealed.
@@ -27,7 +29,7 @@ pub mod kind {
     pub const PINNING: &str = "pinning";
     /// Downstream refused or failed a delivery.
     pub const DELIVERY: &str = "delivery";
-    /// The queue couldn't be reached by the drain, or vice versa.
+    /// The link between relay and drain failed, or an offer didn't go through.
     pub const HANDOFF: &str = "handoff";
     /// A TLS certificate couldn't be loaded or reloaded.
     pub const TLS: &str = "tls";

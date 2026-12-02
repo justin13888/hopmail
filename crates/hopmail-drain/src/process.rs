@@ -1,31 +1,31 @@
-//! What the drain does with one sealed message: open it, check the key pinning, and deliver a
-//! copy per recipient with hopmail's trace headers in front.
+//! What the drain does with one sealed message from custody: open it, check the key pinning,
+//! and deliver a copy per recipient with hopmail's trace headers in front, skipping recipients
+//! custody says already have it.
 
 use hopmail_core::secret::{SecretVec, Zeroizing};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use std::fmt::Write as _;
 
 use base64::Engine as _;
-use hopmail_core::id::MessageId;
 use hopmail_core::seal::{Meta, Opener, SealError};
 use hopmail_core::telemetry::kind;
 use tracing::{error, info, warn};
 
+use crate::custody::Custody;
 use crate::deliver::{Downstream, Outcome, Reply};
 use crate::metrics::{DrainMetrics, inc};
 
 /// The result for a whole message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Handled {
-    /// Every recipient has it: safe to ack.
+    /// Every recipient has it: delete it from custody.
     Delivered(Reply),
-    /// At least one recipient failed temporarily: leave it queued.
+    /// At least one recipient failed temporarily: try again later.
     Retry(Reply),
-    /// At least one recipient was refused permanently: leave it queued and alert.
+    /// At least one recipient was refused permanently: keep it and alert.
     Refused(Reply),
-    /// The seal can't be opened, or the pinning check failed: leave it queued and alert.
+    /// The seal can't be opened, or the pinning check failed: keep it and alert.
     Unopenable(String),
 }
 
@@ -36,9 +36,6 @@ pub struct Processor {
     junk_header: String,
     add_headers: Vec<(String, String)>,
     metrics: DrainMetrics,
-    /// Recipients already delivered for messages not yet acked, so a retry after a partial
-    /// failure doesn't duplicate. Lost on restart, which at worst duplicates (at-least-once).
-    done: Mutex<HashMap<MessageId, HashSet<String>>>,
 }
 
 impl std::fmt::Debug for Processor {
@@ -81,16 +78,7 @@ impl Processor {
             junk_header,
             add_headers,
             metrics,
-            done: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Forgets partial-delivery state for an acked message.
-    pub fn forget(&self, id: MessageId) {
-        self.done
-            .lock()
-            .expect("done lock is never poisoned")
-            .remove(&id);
     }
 
     fn note_for_domain(&self, sealed_note: Option<&str>) -> Option<String> {
@@ -152,8 +140,9 @@ impl Processor {
         out
     }
 
-    /// Opens and delivers one sealed message.
-    pub async fn handle(&self, sealed: &[u8]) -> Handled {
+    /// Opens and delivers the sealed message `id` from custody, recording each recipient that
+    /// gets it.
+    pub async fn handle(&self, custody: &Custody, id: &str, sealed: &[u8]) -> Handled {
         let opened = match self.opener.open(sealed) {
             Ok(o) => o,
             Err(e) => {
@@ -162,27 +151,29 @@ impl Processor {
                     _ => kind::OPEN,
                 };
                 self.metrics.error(k);
-                inc(&self.metrics.messages, &[("result", "unopenable")]);
-                error!(kind = k, error = %e, "can't open a sealed message; it stays queued");
+                error!(kind = k, error = %e, "can't open a sealed message; it stays in custody");
                 return Handled::Unopenable(e.to_string());
             }
         };
         let meta = &opened.meta;
-        let id = meta.id;
-        let span = tracing::info_span!("message", msg = %id);
-        let _enter = span.enter();
-        let already: HashSet<String> = self
-            .done
-            .lock()
-            .expect("done lock is never poisoned")
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
+        if meta.id.to_string() != id {
+            self.metrics.error(kind::OPEN);
+            error!(kind = kind::OPEN, sealed_id = %meta.id, "the sealed message's id isn't the one it was offered under; it stays in custody");
+            return Handled::Unopenable("id mismatch".into());
+        }
+        let already = {
+            let (c, id) = (custody.clone(), id.to_owned());
+            match tokio::task::spawn_blocking(move || c.delivered(&id)).await {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => return self.custody_failed(&e.to_string()),
+                Err(e) => return self.custody_failed(&e.to_string()),
+            }
+        };
         let mut worst: Option<Handled> = None;
         let mut last_ok = None;
         for r in &meta.recipients {
-            let key = format!("{}\0{}", r.original, r.target);
-            if already.contains(&key) {
+            let who = format!("{}\0{}", r.original, r.target);
+            if already.contains(&Custody::recipient_key(id, &who)) {
                 continue;
             }
             let headers = self.headers(meta, &r.original, r.note.as_deref(), r.state == "disabled");
@@ -193,12 +184,17 @@ impl Processor {
             match &outcome {
                 Outcome::Delivered(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "delivered")]);
-                    self.done
-                        .lock()
-                        .expect("done lock is never poisoned")
-                        .entry(id)
-                        .or_default()
-                        .insert(key);
+                    let (c, id2) = (custody.clone(), id.to_owned());
+                    let marked =
+                        tokio::task::spawn_blocking(move || c.mark_delivered(&id2, &who)).await;
+                    if !matches!(marked, Ok(Ok(()))) {
+                        // Delivered, but not recorded: the next attempt delivers it again.
+                        self.metrics.error(kind::SPOOL_IO);
+                        error!(
+                            kind = kind::SPOOL_IO,
+                            "couldn't record a delivery; that recipient may get the message twice"
+                        );
+                    }
                     last_ok = Some(reply.clone());
                 }
                 Outcome::TempFail(reply) => {
@@ -211,16 +207,14 @@ impl Processor {
                 Outcome::PermFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "permfail")]);
                     self.metrics.error(kind::DELIVERY);
-                    error!(kind = kind::DELIVERY, reply = %reply, "downstream refused; the message stays queued (hopmail never bounces)");
+                    error!(kind = kind::DELIVERY, reply = %reply, "downstream refused; the message stays in custody (hopmail never bounces)");
                     worst = Some(Handled::Refused(reply.clone()));
                 }
             }
         }
         if let Some(w) = worst {
-            inc(&self.metrics.messages, &[("result", "retry")]);
             w
         } else {
-            self.forget(id);
             info!(rcpts = meta.recipients.len(), "delivered");
             Handled::Delivered(last_ok.unwrap_or(Reply {
                 code: 250,
@@ -228,6 +222,16 @@ impl Processor {
                 text: "already delivered".into(),
             }))
         }
+    }
+
+    fn custody_failed(&self, e: &str) -> Handled {
+        self.metrics.error(kind::SPOOL_IO);
+        error!(kind = kind::SPOOL_IO, error = %e, "reading custody failed");
+        Handled::Retry(Reply {
+            code: 451,
+            enhanced: "4.3.0".into(),
+            text: "custody unavailable".into(),
+        })
     }
 
     /// Shared handle.

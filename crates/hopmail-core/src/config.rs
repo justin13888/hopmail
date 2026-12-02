@@ -627,6 +627,9 @@ fn default_retry() -> Span {
 pub struct DrainConfig {
     /// The link to the relay.
     pub link: DrainLink,
+    /// Where messages in custody live: `custody/` (sealed files) and `custody.redb`. Must be on a
+    /// filesystem where fsync means durable.
+    pub data_dir: PathBuf,
     /// File(s) holding the age identities that open messages (`AGE-SECRET-KEY-PQ-1…`).
     pub identities: Vec<PathBuf>,
     /// How many recipient stanzas a message must carry, normally 2 (drain + recovery). A message
@@ -634,9 +637,12 @@ pub struct DrainConfig {
     pub expect_stanzas: usize,
     /// Downstream delivery.
     pub deliver: Deliver,
-    /// Messages handled at once.
+    /// Messages delivered at once, and offers taken from the relay at once.
     #[serde(default = "default_concurrency")]
     pub concurrency: u32,
+    /// Wait after downstream defers a message, doubling with each attempt up to an hour.
+    #[serde(default = "default_retry")]
+    pub retry_interval: Span,
     /// Header added to messages for `disabled` aliases, so the mail server files them as junk.
     #[serde(default = "default_junk_header")]
     pub junk_header: String,

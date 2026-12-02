@@ -114,8 +114,14 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
 
 fn serve(path: &Path, cfg: DrainFile, verbosity: i8) -> Result<(), String> {
     let d = cfg.drain.clone();
+    // The sandbox only grants paths that exist.
+    std::fs::create_dir_all(&d.data_dir)
+        .map_err(|e| format!("drain.data_dir {}: {e}", d.data_dir.display()))?;
     // Before the runtime starts any thread, so every thread is inside the sandbox.
-    let sandbox = match cfg.sandbox.build(path, &d.files(), &[]) {
+    let sandbox = match cfg
+        .sandbox
+        .build(path, &d.files(), std::slice::from_ref(&d.data_dir))
+    {
         Some(sb) => sb.apply()?,
         None => hopmail_core::harden::SandboxStatus::Off,
     };

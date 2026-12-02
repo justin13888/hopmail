@@ -9,6 +9,7 @@ listen = "[::]:9091"
 # otlp_endpoint = "http://otel-collector:4318"
 
 [drain]
+data_dir = "/var/lib/hopmail"
 identities = ["/etc/hopmail/keys/drain.key"]
 expect_stanzas = 2
 # LMTP or SMTP. `starttls = "require"` verifies against `ca`, or the system roots; `timeout`

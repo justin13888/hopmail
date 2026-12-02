@@ -40,7 +40,8 @@
     "prometheusRule": {
       "type": "object",
       "properties": {
-        "enabled": { "type": "boolean" }
+        "enabled": { "type": "boolean" },
+        "custodyAgeSeconds": { "type": "integer", "minimum": 60 }
       }
     }
   }

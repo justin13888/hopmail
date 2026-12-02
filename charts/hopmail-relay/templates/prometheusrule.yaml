@@ -23,7 +23,7 @@ spec:
           labels: {severity: critical}
           annotations:
             summary: "Mail has waited in the hopmail relay's spool for over {{ .Values.prometheusRule.spoolAgeSeconds }}s"
-            description: "The drain isn't taking mail, or downstream is refusing it."
+            description: "The drain isn't taking mail: check hopmail_relay_link_up and the drain's logs."
         - alert: HopmailRelayNoDrain
           expr: max(hopmail_relay_link_up{ {{- $sel -}} }) == 0
           for: {{ .Values.prometheusRule.noDrainFor }}

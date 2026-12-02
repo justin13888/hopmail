@@ -39,6 +39,10 @@ rustls-platform-verifier.workspace = true
 base64.workspace = true
 prometheus-client.workspace = true
 quinn.workspace = true
+redb.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

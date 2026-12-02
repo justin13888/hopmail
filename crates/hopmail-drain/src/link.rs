@@ -1,13 +1,11 @@
 //! The drain's end of the link ([`hopmail_core::link`]): dials the relay, keeps one connection
-//! up, and handles each message the relay offers on its own stream.
+//! up, and takes each message the relay offers, on its own stream, into custody.
 //!
-//! The drain answers `delivered` only after downstream said 2xx for every recipient; the relay
-//! deletes its copy on that answer and on nothing else. If the link drops mid-message, the
-//! delivery in hand still finishes, and when the relay offers the message again the processor
-//! skips the recipients that already have it.
+//! The drain answers `durable` only once the message is fsynced in custody; the relay deletes its
+//! copy on that answer and on nothing else. A repeated offer (the answer was lost) finds the
+//! message already in custody and is answered `durable` again.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use hopmail_core::config::DrainLink;
@@ -16,8 +14,8 @@ use hopmail_core::telemetry::kind;
 use tokio::sync::watch;
 use tracing::{Instrument as _, debug, info, warn};
 
-use crate::metrics::{DrainMetrics, inc};
-use crate::process::{Handled, Processor};
+use crate::custody::Custody;
+use crate::metrics::DrainMetrics;
 
 /// The largest sealed message accepted: well above any sane `max_message_size` plus sealing
 /// overhead.
@@ -47,7 +45,7 @@ pub fn prepare(cfg: &DrainLink, concurrency: u32) -> Result<quinn::ClientConfig,
 pub async fn run(
     client: quinn::ClientConfig,
     cfg: DrainLink,
-    proc: Arc<Processor>,
+    custody: Custody,
     metrics: DrainMetrics,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -66,7 +64,7 @@ pub async fn run(
                 metrics.connected.set(1);
                 metrics.touch();
                 backoff = Duration::from_secs(1);
-                let stopping = serve(&conn, &proc, &metrics, &mut shutdown).await;
+                let stopping = serve(&conn, &custody, &metrics, &mut shutdown).await;
                 metrics.connected.set(0);
                 if stopping {
                     conn.close(0u32.into(), b"drain stopping");
@@ -135,7 +133,7 @@ async fn connect_to(
 /// Handles offers until the connection ends (false) or `shutdown` (true).
 async fn serve(
     conn: &quinn::Connection,
-    proc: &Arc<Processor>,
+    custody: &Custody,
     metrics: &DrainMetrics,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -145,7 +143,7 @@ async fn serve(
             s = conn.accept_bi() => match s {
                 Ok((send, recv)) => {
                     let span = tracing::info_span!("offer", stream = %send.id());
-                    tasks.spawn(handle(send, recv, Arc::clone(proc), metrics.clone()).instrument(span));
+                    tasks.spawn(handle(send, recv, custody.clone(), metrics.clone()).instrument(span));
                 }
                 Err(e) => {
                     metrics.error(kind::HANDOFF);
@@ -161,8 +159,8 @@ async fn serve(
         info!(in_hand = tasks.len(), "finishing messages in hand");
         while tasks.join_next().await.is_some() {}
     } else {
-        // Deliveries in hand finish on their own; the relay offers them again.
-        tasks.detach_all();
+        // Receives in hand can't be answered any more; the relay offers them again.
+        tasks.abort_all();
     }
     stopping
 }
@@ -170,7 +168,7 @@ async fn serve(
 async fn handle(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    proc: Arc<Processor>,
+    custody: Custody,
     metrics: DrainMetrics,
 ) {
     let offer: Offer = match link::read_frame(&mut recv).await {
@@ -184,7 +182,7 @@ async fn handle(
         metrics.error(kind::OPEN);
         tracing::error!(kind = kind::OPEN, msg = %offer.id, size = offer.size, "offered a sealed message over the size limit");
         Verdict {
-            outcome: Outcome::Unopenable,
+            outcome: Outcome::Rejected,
             detail: format!("over the drain's {MAX_SEALED}-byte limit"),
         }
     } else {
@@ -195,27 +193,22 @@ async fn handle(
             return;
         }
         metrics.touch();
-        debug!(msg = %offer.id, size = offer.size, "received");
-        match proc.handle(&sealed).await {
-            Handled::Delivered(r) => {
-                inc(&metrics.messages, &[("result", "delivered")]);
+        match custody.receive(&offer.id, &sealed).await {
+            Ok(()) => {
+                debug!(msg = %offer.id, size = offer.size, "in custody");
                 Verdict {
-                    outcome: Outcome::Delivered,
-                    detail: r.to_string(),
+                    outcome: Outcome::Durable,
+                    detail: String::new(),
                 }
             }
-            Handled::Retry(r) => Verdict {
-                outcome: Outcome::Retry,
-                detail: r.to_string(),
-            },
-            Handled::Refused(r) => Verdict {
-                outcome: Outcome::Refused,
-                detail: r.to_string(),
-            },
-            Handled::Unopenable(e) => Verdict {
-                outcome: Outcome::Unopenable,
-                detail: e,
-            },
+            Err(e) => {
+                metrics.error(kind::SPOOL_IO);
+                tracing::error!(kind = kind::SPOOL_IO, msg = %offer.id, error = %e, "couldn't take custody");
+                Verdict {
+                    outcome: Outcome::Deferred,
+                    detail: e.to_string(),
+                }
+            }
         }
     };
     let sent = async {

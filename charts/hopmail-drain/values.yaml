@@ -88,3 +88,5 @@ serviceMonitor:
 prometheusRule:
   enabled: false
   labels: {}
+  # A message in custody longer than this isn't getting delivered.
+  custodyAgeSeconds: 3600

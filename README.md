@@ -42,9 +42,9 @@ The drain dials out, so the private site needs no open port.
 
 - **`250` means durable.** The relay answers `250` only after the sealed message is on disk and fsynced, file and directory. A crash before then leaves no file, and the sender retries.
 - **Plaintext never touches the relay's disk.** The message is sealed while it streams in. Envelope addresses and authentication results go inside the seal. On disk outside the seal: an internal id, size, arrival time, a keyed hash of each recipient and of the sender's domain, and the counters the limits need.
-- **Nothing is deleted until downstream says `250`.** The relay deletes a message only when the drain answers `delivered`. A broken link, or no answer within `link.timeout`, and it's offered again.
-- **At-least-once.** A crash between the mail server's `250` and the relay hearing `delivered` can deliver a message twice. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
-- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays spooled and alerts; nothing accepted is dropped, by age or otherwise.
+- **Always on disk somewhere.** The relay deletes a message only when the drain answers `durable`: it's fsynced in the drain's custody, still sealed. The drain deletes it only after the mail server accepted it for every recipient. A broken link, or no answer within `link.timeout`, and the relay offers it again; the drain recognises a repeat.
+- **At-least-once.** Each recipient the mail server accepts is recorded before the next is tried, so a crash re-delivers at most to the recipient in hand. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
+- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise.
 
 ## The link
 
@@ -139,7 +139,7 @@ Memory is bounded by concurrency times a fixed per-session buffer, not by messag
 - **What's sealed:** the complete message as received, byte for byte, so DKIM still verifies downstream; with it the envelope, connection facts, TLS details, authentication results and the handoff verdict.
 - **Format:** [age](https://age-encryption.org), with post-quantum hybrid recipients (ML-KEM-768 with X25519, `age1pq1…`). It streams, takes several recipients, and has a maintained Rust implementation by one of its designers. `seal.none = true` stores plaintext, for operators who trust the relay host's disk.
 - **To whom:** every key in `seal.recipients`: normally the drain's key plus an offline recovery key. Any one of them opens the message. `hopmail-drain keygen --out drain.key` writes a private key (mode 0600) and prints its public key.
-- **Pinning:** `drain.expect_stanzas` is how many recipients a message must be sealed to. A message sealed to more is refused and alerted on: the relay may be sealing to a key of its own. It stays spooled for you to look at.
+- **Pinning:** `drain.expect_stanzas` is how many recipients a message must be sealed to. A message sealed to more is refused and alerted on: the relay may be sealing to a key of its own. It stays in custody for you to look at.
 - **Rotation:** add the new public key to `seal.recipients` and raise `expect_stanzas`; give the drain both private keys in `identities`; once the relay holds nothing sealed to the old key, remove it and lower `expect_stanzas`.
 - **Recovery:** the recovery key opens any spooled message with the `age` CLI. The plaintext is `HOPMAIL1`, the message exactly as received, the metadata as JSON, its length (u32, big-endian) and `HOPMEND1`.
 
@@ -281,9 +281,11 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 
 | Key | Default | |
 | --- | --- | --- |
+| `data_dir` | required | Custody: `custody/` (sealed files) and `custody.redb`. Must be a filesystem where fsync means durable |
 | `identities` | required | Files of `AGE-SECRET-KEY-PQ-1…` keys |
 | `expect_stanzas` | required | Recipients every message is sealed to; see [pinning](#sealing-and-keys) |
-| `concurrency` | `4` | Messages handled at once |
+| `concurrency` | `4` | Deliveries at once, and offers taken from the relay at once |
+| `retry_interval` | `1m` | Wait after downstream defers a message, doubling per attempt up to an hour. Refused or unopenable messages are retried hourly |
 | `link.relay` | required | The relay's link address, `host:port` |
 | `link.key` | required | The drain's link key; `hopmail-drain link-key` makes one |
 | `link.relay_key` | required | The relay's link public key, `ed25519:…` |
@@ -324,12 +326,13 @@ The user, alias, token and status commands talk to the running relay through `da
 | `hopmail_relay_spool_oldest_seconds > 3600` | The drain isn't taking mail | Check `hopmail_relay_link_up` and the drain's logs |
 | `hopmail_relay_spool_refusing == 1` | Spool above high water; senders get `452` | Drain is down or slow, or a flood: `hopmail_relay_smtp_refusals_total` by `reason` |
 | `hopmail_drain_link_up == 0` for 10m | The drain can't reach the relay | DNS, UDP blocked, or a link key that doesn't match the other side's pin (`kind="handoff"`) |
-| `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays spooled | The drain logs downstream's reply |
+| `hopmail_drain_custody_oldest_seconds > 3600` | Something in custody isn't getting delivered | `hopmail_drain_messages_total` by `result`, and the drain's logs |
+| `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays in custody | The drain logs downstream's reply |
 | `hopmail_drain_messages_total{result="unopenable"}` | A message the drain can't open, or sealed to an extra key (`kind="pinning"`) | Treat pinning as a possible relay compromise |
 
-The charts' `prometheusRule` installs the first five, and `hopmail_relay_link_up == 0` for 15m. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
+The charts' `prometheusRule` installs the first six, and `hopmail_relay_link_up == 0` for 15m. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
 
-**Backups**: the spool is ciphertext and safe to back up anywhere; `state.redb` holds aliases, users and token hashes, and `hash.key` the key behind the hashed recipients. The recovery key belongs offline.
+**Backups**: the relay's spool and the drain's custody are ciphertext and safe to back up anywhere; the relay's `state.redb` holds aliases, users and token hashes, and `hash.key` the key behind the hashed recipients. The recovery key belongs offline.
 
 **Outbound connections**: the relay makes DNS queries and connects to the OIDC provider. It never sends mail, and never connects to the drain; the drain dials it.
 

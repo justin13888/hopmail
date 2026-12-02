@@ -2,6 +2,7 @@ config: |
   [telemetry]
   listen = "0.0.0.0:9091"
   [drain]
+  data_dir = "/var/lib/hopmail"
   identities = ["/etc/hopmail/keys/drain.key"]
   expect_stanzas = 2
   deliver = { lmtp = "mail.mail.svc:24" }

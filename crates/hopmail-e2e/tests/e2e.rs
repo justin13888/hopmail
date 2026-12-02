@@ -237,6 +237,8 @@ drain_key = "{drain}"
         let toml = format!(
             r#"
 [drain]
+data_dir = "{data}"
+retry_interval = "300ms"
 identities = ["{id}"]
 expect_stanzas = 1
 deliver = {{ lmtp = "{sink}", timeout = "5s" }}
@@ -246,6 +248,7 @@ relay = "127.0.0.1:{link}"
 key = "{key}"
 relay_key = "{relay}"
 "#,
+            data = self.p("drain-data").display(),
             id = self.p("drain.key").display(),
             sink = self.sink,
             link = self.link,
@@ -348,21 +351,41 @@ async fn handoff_over_the_link() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn deferred_by_downstream_then_delivered() {
+async fn the_drain_keeps_it_while_downstream_defers() {
     let mut w = World::new().await;
     *w.sink_reply.lock().unwrap() = "451 4.3.0 try later";
-    let spool = w.start_relay(w.relay("retry_interval = \"300ms\"")).await;
+    let spool = w.start_relay(w.relay("")).await;
     w.start_drain(w.drain("drain-link.key"));
     let reply = send(w.smtp, "shop@example.org", "Subject: later\r\n\r\nbody").await;
     assert!(reply.starts_with("250"), "{reply}");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(spool.usage().messages, 1, "kept while downstream defers");
+    // The drain takes custody at once, and the relay's copy goes.
+    wait_until("the relay's spool is empty", || spool.usage().messages == 0).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        w.delivered.try_recv().is_err(),
+        "not delivered while deferred"
+    );
+    assert_eq!(custody(&w), 1, "in the drain's custody");
 
     *w.sink_reply.lock().unwrap() = "250 2.0.0 delivered";
     let (_, msg) = w.delivered().await;
     assert!(msg.contains("Subject: later"), "{msg}");
-    wait_until("the spool is empty", || spool.usage().messages == 0).await;
+    wait_until("custody is empty", || custody(&w) == 0).await;
     w.stop.send(true).unwrap();
+}
+
+/// Sealed files in the drain's custody.
+fn custody(w: &World) -> usize {
+    std::fs::read_dir(w.p("drain-data/custody"))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "hop")
+        })
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

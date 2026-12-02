@@ -464,15 +464,13 @@ pub struct Offer {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
-    /// Every recipient has it; the relay deletes its copy.
-    Delivered,
-    /// Downstream deferred it; offer it again later.
-    Retry,
-    /// Downstream refused it; it stays, and an operator is alerted.
-    Refused,
-    /// The drain couldn't open it (wrong key, pinning); it stays, and an operator is alerted.
-    Unopenable,
-    /// Anything a newer drain may say that this relay doesn't know: treated as `retry`.
+    /// The drain has it on disk, fsynced: the relay deletes its copy.
+    Durable,
+    /// The drain can't take it now (its disk, a receive in progress); offer it again later.
+    Deferred,
+    /// The drain will never take it (over its size limit); it stays, and an operator is alerted.
+    Rejected,
+    /// Anything a newer drain may say that this relay doesn't know: treated as `deferred`.
     #[serde(other)]
     Unknown,
 }
@@ -482,7 +480,7 @@ pub enum Outcome {
 pub struct Verdict {
     /// The outcome.
     pub outcome: Outcome,
-    /// Downstream's reply, or why there was none.
+    /// Why, when it isn't `durable`.
     #[serde(default)]
     pub detail: String,
 }
@@ -606,13 +604,13 @@ mod tests {
         assert_eq!(&body, b"abc");
         write_frame(
             &mut send,
-            &serde_json::json!({"outcome": "delivered", "detail": "250 ok", "later": 1}),
+            &serde_json::json!({"outcome": "durable", "later": 1}),
         )
         .await
         .unwrap();
         send.finish().unwrap();
         let (v, _relay) = relay_side.await.unwrap();
-        assert_eq!(v.outcome, Outcome::Delivered, "unknown fields are ignored");
+        assert_eq!(v.outcome, Outcome::Durable, "unknown fields are ignored");
 
         // The relay grants the drain no streams of its own.
         let blocked = tokio::time::timeout(Duration::from_millis(300), drain.open_bi()).await;
@@ -635,7 +633,7 @@ mod tests {
 
     #[test]
     fn unknown_outcomes_read_as_unknown() {
-        let v: Verdict = serde_json::from_str(r#"{"outcome":"durable"}"#).unwrap();
+        let v: Verdict = serde_json::from_str(r#"{"outcome":"delivered"}"#).unwrap();
         assert_eq!(v.outcome, Outcome::Unknown);
     }
 }

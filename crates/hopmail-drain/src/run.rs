@@ -12,6 +12,8 @@ use tracing::{error, info};
 pub struct Prepared {
     /// Opens and delivers.
     pub proc: Arc<Processor>,
+    /// Messages taken from the relay, not yet delivered.
+    pub custody: Custody,
     /// Metrics.
     pub metrics: DrainMetrics,
     /// The QUIC client config for the link.
@@ -24,6 +26,7 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
+use crate::custody::Custody;
 use crate::deliver::Downstream;
 use crate::metrics::DrainMetrics;
 use crate::process::Processor;
@@ -49,8 +52,12 @@ pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, S
     )
     .shared();
     let link = crate::link::prepare(&cfg.link, cfg.concurrency)?;
+    std::fs::create_dir_all(&cfg.data_dir)
+        .map_err(|e| format!("drain.data_dir {}: {e}", cfg.data_dir.display()))?;
+    let custody = Custody::open(&cfg.data_dir).map_err(|e| e.to_string())?;
     Ok(Prepared {
         proc,
+        custody,
         metrics,
         link,
     })
@@ -66,14 +73,23 @@ pub async fn run(
 ) -> Result<(), String> {
     let Prepared {
         proc,
+        custody,
         metrics,
         link,
     } = prepared;
     let mut tasks = tokio::task::JoinSet::new();
     {
-        let stop = shutdown.clone();
+        let (stop, custody, metrics) = (shutdown.clone(), custody.clone(), metrics.clone());
         tasks.spawn(async move {
-            crate::link::run(link, cfg.link, proc, metrics, stop).await;
+            crate::link::run(link, cfg.link, custody, metrics, stop).await;
+            Ok(())
+        });
+    }
+    {
+        let stop = shutdown.clone();
+        let (n, retry) = (cfg.concurrency as usize, cfg.retry_interval.get());
+        tasks.spawn(async move {
+            crate::worker::run(custody, proc, n, retry, metrics, stop).await;
             Ok(())
         });
     }

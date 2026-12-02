@@ -1,10 +1,10 @@
 //! The relay's end of the link ([`hopmail_core::link`]): accepts the drain's connection and
 //! offers it every spooled message, oldest first, one stream each.
 //!
-//! A message is deleted only when the drain answers `delivered`. Any other answer holds it back
-//! for `retry_interval`. A broken link offers it again as soon as a drain is connected; no answer
-//! within `timeout` holds it back like a `retry`. The lease in the index keeps two offers of one
-//! message from overlapping.
+//! A message is deleted only when the drain answers `durable`: it's fsynced in the drain's
+//! custody. Any other answer holds it back for `retry_interval`. A broken link offers it again as
+//! soon as a drain is connected; no answer within `timeout` holds it back like a deferral. The
+//! lease in the index keeps two offers of one message from overlapping.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,29 +201,36 @@ async fn offer(
             return;
         }
         Err(_) => Verdict {
-            outcome: Outcome::Retry,
+            outcome: Outcome::Deferred,
             detail: format!("no answer within {:?}", cfg.timeout.get()),
         },
     };
     let label = match verdict.outcome {
-        Outcome::Delivered => "delivered",
-        Outcome::Retry => "retry",
-        Outcome::Refused => "refused",
-        Outcome::Unopenable => "unopenable",
+        Outcome::Durable => "durable",
+        Outcome::Deferred => "deferred",
+        Outcome::Rejected => "rejected",
         Outcome::Unknown => "unknown",
     };
     inc(&metrics.handoff, &[("result", label)]);
-    if verdict.outcome == Outcome::Delivered {
-        match spool.remove(id).await {
-            Ok(()) => info!("delivered; deleted"),
-            Err(e) => {
-                metrics.error(kind::SPOOL_IO);
-                tracing::error!(kind = kind::SPOOL_IO, error = %e, "delivered but couldn't delete; it'll be offered again");
+    match verdict.outcome {
+        Outcome::Durable => {
+            match spool.remove(id).await {
+                Ok(()) => info!("the drain has it; deleted"),
+                Err(e) => {
+                    metrics.error(kind::SPOOL_IO);
+                    tracing::error!(kind = kind::SPOOL_IO, error = %e, "the drain has it, but deleting failed; it'll be offered again");
+                }
             }
+            return;
         }
-        return;
+        Outcome::Rejected => {
+            metrics.error(kind::HANDOFF);
+            tracing::error!(kind = kind::HANDOFF, detail = %verdict.detail, "the drain won't take this message; it stays spooled");
+        }
+        Outcome::Deferred | Outcome::Unknown => {
+            warn!(kind = kind::HANDOFF, outcome = label, detail = %verdict.detail, "the drain didn't take it; holding it back");
+        }
     }
-    warn!(kind = kind::HANDOFF, outcome = label, detail = %verdict.detail, "the drain didn't deliver it; holding it back");
     let until = later();
     if let Err(e) = spool.store().run(move |s| s.defer(id, until)).await {
         warn!(kind = kind::STATE_DB, error = %e, "updating the lease");

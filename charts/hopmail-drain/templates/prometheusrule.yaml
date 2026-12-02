@@ -24,6 +24,13 @@ spec:
           annotations:
             summary: "hopmail-drain hasn't been connected to the relay for 10 minutes"
             description: "Its logs say why (kind=handoff): DNS, UDP blocked, or a link key that doesn't match the other side's pin."
+        - alert: HopmailDrainCustodyStuck
+          expr: max(hopmail_drain_custody_oldest_seconds{ {{- $sel -}} }) > {{ .Values.prometheusRule.custodyAgeSeconds }}
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: "A message has waited in the drain's custody for over {{ .Values.prometheusRule.custodyAgeSeconds }}s"
+            description: "The mail server is deferring or refusing it, or it can't be opened: hopmail_drain_messages_total by result."
         - alert: HopmailDeliveryRefused
           expr: sum(increase(hopmail_drain_deliveries_total{ {{- $sel -}}, result="permfail"}[30m])) > 0
           labels: {severity: warning}

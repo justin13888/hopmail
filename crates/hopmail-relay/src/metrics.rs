@@ -47,7 +47,7 @@ pub struct RelayMetrics {
     /// `hopmail_relay_spool_oldest_seconds`: age of the oldest queued message.
     pub queue_oldest_seconds: Gauge,
     /// `hopmail_relay_handoff_total{result}`: what the drain said about an offered message
-    /// (`delivered`, `retry`, `refused`, `unopenable`), or `link_error`.
+    /// (`durable`, `deferred`, `rejected`), or `link_error`.
     pub handoff: Counters,
     /// `hopmail_relay_link_up`: 1 while a drain is connected.
     pub link_up: Gauge,
