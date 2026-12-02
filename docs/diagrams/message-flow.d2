@@ -1,0 +1,33 @@
+# One message, start to finish. Rendered by scripts/diagrams.sh.
+shape: sequence_diagram
+
+classes: {
+  ext: {style: {fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#334155"}}
+  pub: {style: {fill: "#fff7ed"; stroke: "#ea580c"; font-color: "#7c2d12"; bold: true}}
+  priv: {style: {fill: "#ecfdf5"; stroke: "#059669"; font-color: "#064e3b"; bold: true}}
+}
+
+s: Sender {class: ext}
+q: hopmail queue {class: pub}
+d: hopmail drain {class: priv}
+m: Mail server {class: priv}
+
+session: SMTP session {
+  style: {fill: "#fff7ed"; stroke: "#fdba74"}
+  s -> q: "EHLO, STARTTLS, MAIL FROM, RCPT TO"
+  q -> s: "250, or 4xx/5xx refused in session" {style.stroke-dash: 3}
+  s -> q: "DATA, streamed and sealed chunk by chunk"
+  q -> q: "SPF, DKIM, DMARC, ARC · limits · fsync ciphertext"
+  q -> s: "250 queued" {style.stroke-dash: 3}
+}
+
+handoff: Handoff, whenever the drain is reachable {
+  style: {fill: "#ecfdf5"; stroke: "#6ee7b7"}
+  d -> q: "lease next message"
+  q -> d: "sealed message, lease id" {style.stroke-dash: 3}
+  d -> d: "open seal · check key pinning"
+  d -> m: "LMTP or SMTP delivery"
+  m -> d: "250" {style.stroke-dash: 3}
+  d -> q: "ack lease id"
+  q -> q: "delete ciphertext"
+}
