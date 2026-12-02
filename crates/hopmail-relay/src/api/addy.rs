@@ -96,6 +96,7 @@ pub(super) async fn create(
         state: Some(AliasState::Pending),
         note,
         created_by: "bitwarden".into(),
+        by: who.credential.clone(),
         ..NewAlias::default()
     };
     let alias = ctx

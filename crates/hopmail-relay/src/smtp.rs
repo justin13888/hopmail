@@ -198,6 +198,8 @@ struct Rcpt {
     original: String,
     target: String,
     alias_email: String,
+    alias_id: String,
+    owner: String,
     state: AliasState,
     note: Option<String>,
     system: bool,
@@ -872,6 +874,8 @@ impl Session {
             original: address.to_owned(),
             target,
             alias_email: alias.email.clone(),
+            alias_id: alias.id.clone(),
+            owner: alias.owner.clone(),
             state: alias.state,
             note: alias.sealed_note.clone(),
             system: alias.class == "system",
@@ -1030,6 +1034,11 @@ impl Session {
             mail_from: &tx.from,
         };
         let verdict = self.ctx.verify.verify(env, &tx.spf, body.auth).await;
+        let dmarc = verdict
+            .results
+            .iter()
+            .find(|(m, _)| *m == "dmarc")
+            .map_or("none", |r| r.1);
         for (method, result) in &verdict.results {
             inc(
                 &self.ctx.metrics.auth,
@@ -1130,7 +1139,7 @@ impl Session {
                     Ok(()) => {
                         self.ctx.spool.ledger().settled(seq);
                         draft.abort().await;
-                        self.accepted(&tx, size).await;
+                        self.accepted(&tx, size, dmarc).await;
                         info!(size, rcpts = tx.rcpts.len(), "handed to the drain");
                         reply(&mut self.out, 250, "2.0.0", &format!("Queued as {id}"));
                         return;
@@ -1145,7 +1154,7 @@ impl Session {
                 .await
             {
                 Ok(id) => {
-                    self.accepted(&tx, size).await;
+                    self.accepted(&tx, size, dmarc).await;
                     info!(size, rcpts = tx.rcpts.len(), "spooled");
                     reply(&mut self.out, 250, "2.0.0", &format!("Queued as {id}"));
                 }
@@ -1160,17 +1169,22 @@ impl Session {
         .await;
     }
 
-    async fn accepted(&mut self, tx: &Tx, size: u64) {
+    async fn accepted(&mut self, tx: &Tx, size: u64, dmarc: &str) {
         self.ctx.metrics.accepted.inc();
         #[allow(clippy::cast_precision_loss)]
         self.ctx.metrics.message_size.observe(size as f64);
         let mut seen = std::collections::HashSet::new();
         for r in tx.rcpts.iter().filter(|r| !r.system) {
-            if seen.insert(r.alias_email.clone())
-                && let Err(e) = self.ctx.aliases.record_delivery(&r.alias_email).await
-            {
+            if !seen.insert(r.alias_email.clone()) {
+                continue;
+            }
+            if let Err(e) = self.ctx.aliases.record_delivery(&r.alias_email).await {
                 warn!(kind = kind::STATE_DB, error = %e, "recording delivery on the alias failed");
             }
+            self.ctx
+                .aliases
+                .history()
+                .arrival(&r.owner, &r.alias_id, size, dmarc);
         }
     }
 }

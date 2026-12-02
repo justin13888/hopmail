@@ -523,3 +523,7 @@ table.list {
     display: none;
   }
 }
+
+.nowrap {
+  white-space: nowrap;
+}

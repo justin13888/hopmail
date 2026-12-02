@@ -255,6 +255,7 @@ fn opt_string(v: &Value, k: &str) -> Result<Option<String>, String> {
 fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, String> {
     let mut req = NewAlias {
         created_by: "jmap".into(),
+        by: who.credential.clone(),
         ..NewAlias::default()
     };
     for (k, v) in args {
@@ -294,6 +295,7 @@ fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, Str
 fn patch_of(args: &Map<String, Value>, who: &Principal) -> Result<AliasPatch, String> {
     let mut p = AliasPatch {
         note: note_of(args)?,
+        by: who.credential.clone(),
         ..AliasPatch::default()
     };
     for (k, v) in args {
@@ -544,6 +546,7 @@ async fn set(
     for id in destroy {
         let patch = AliasPatch {
             state: Some(AliasState::Deleted),
+            by: who.credential.clone(),
             ..AliasPatch::default()
         };
         match ctx.parts.aliases.update(Some(&who.user), &id, patch).await {
@@ -682,6 +685,7 @@ mod tests {
             user: "local:me".into(),
             scope,
             admin: false,
+            credential: "web session".into(),
         }
     }
 

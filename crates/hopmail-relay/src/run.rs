@@ -240,8 +240,8 @@ pub async fn run(
     first_err.map_or(Ok(()), Err)
 }
 
-/// Periodic upkeep: gauges, the age alert, pending-alias expiry, session purge, and a spool
-/// write probe for readiness.
+/// Periodic upkeep: gauges, the age alert, pending-alias expiry, session purge, hourly history
+/// arrivals, and a spool write probe for readiness.
 async fn housekeeping(parts: Parts, healthy: Arc<AtomicBool>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     let mut n: u64 = 0;
@@ -250,9 +250,16 @@ async fn housekeeping(parts: Parts, healthy: Arc<AtomicBool>, mut shutdown: watc
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            _ = shutdown.changed() => return,
+            _ = shutdown.changed() => {
+                parts.aliases.history().flush().await;
+                return;
+            }
         }
         n += 1;
+        // Hourly: arrival counts become one sealed history record per user.
+        if n.is_multiple_of(240) {
+            parts.aliases.history().flush().await;
+        }
         let now = now_ms();
         match parts.spool.usage_with_oldest().await {
             Ok(u) => {

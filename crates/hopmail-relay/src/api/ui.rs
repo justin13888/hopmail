@@ -77,6 +77,36 @@ pub struct AccountKeyBody {
     pub recovery: String,
 }
 
+/// Which history to fetch.
+#[derive(Debug, Schema, QueryParams, Deserialize)]
+pub struct HistoryQuery {
+    /// Only records before this sequence number (for paging back).
+    pub before: Option<u64>,
+    /// At most this many, up to 500 (default 200).
+    pub limit: Option<u32>,
+}
+
+/// A page of the user's history, sealed: the browser opens `keys` with the account key, then
+/// each entry with its key. See `crate::history` for the format.
+#[derive(Debug, Schema, Serialize)]
+pub struct HistoryPage {
+    /// Key id → the history key, an age file sealed to the account key (base64).
+    pub keys: std::collections::BTreeMap<String, String>,
+    /// Oldest first.
+    pub entries: Vec<HistoryEntry>,
+}
+
+/// One sealed history record.
+#[derive(Debug, Schema, Serialize)]
+pub struct HistoryEntry {
+    /// Sequence number; pass as `before` for older ones.
+    pub seq: u64,
+    /// Which key in `keys`.
+    pub key: String,
+    /// XChaCha20-Poly1305: a 24-byte nonce, then the ciphertext (base64).
+    pub data: String,
+}
+
 /// The largest wrapping accepted: a hybrid identity is under 100 characters, so this leaves room
 /// for the format's growth without letting the row become storage.
 const MAX_WRAPPED: usize = 4096;
@@ -221,6 +251,51 @@ pub(super) async fn get_account_key(
         public: k.public,
         passphrase: k.passphrase,
         recovery: k.recovery,
+    }))
+}
+
+/// The signed-in user's history, sealed to their account key.
+#[kynos::get("/api/ui/history", operation_id = "history")]
+pub(super) async fn history(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<HistoryPage>, UiError> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let user = who.into_inner().user;
+    let limit = q.limit.unwrap_or(200).clamp(1, 500) as usize;
+    let (rows, keys) = ctx
+        .parts
+        .aliases
+        .store()
+        .run(move |s| {
+            let rows = s.history(&user, q.before, limit)?;
+            let mut keys = std::collections::BTreeMap::new();
+            for r in &rows {
+                if let std::collections::btree_map::Entry::Vacant(e) = keys.entry(r.key)
+                    && let Some(k) = s.history_key(&user, r.key)?
+                {
+                    e.insert(k);
+                }
+            }
+            Ok((rows, keys))
+        })
+        .await
+        .map_err(|e| storage(&e))?;
+    Ok(Json(HistoryPage {
+        keys: keys
+            .into_iter()
+            .map(|(id, k)| (id.to_string(), b64.encode(k)))
+            .collect(),
+        entries: rows
+            .into_iter()
+            .map(|r| HistoryEntry {
+                seq: r.seq,
+                key: r.key.to_string(),
+                data: b64.encode(r.data),
+            })
+            .collect(),
     }))
 }
 

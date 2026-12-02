@@ -227,6 +227,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 state: Some(state.unwrap_or(AliasState::Enabled)),
                 target,
                 created_by: "cli".into(),
+                by: "control socket".into(),
                 ..NewAlias::default()
             };
             aliases
@@ -260,6 +261,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                     &a.id,
                     AliasPatch {
                         state: Some(state),
+                        by: "control socket".into(),
                         ..AliasPatch::default()
                     },
                 )

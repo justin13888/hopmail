@@ -24,6 +24,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | aws-lc-rs | Generating link keys (Ed25519) | The crypto library rustls already runs on; nothing new in the build | exempt |
 | base64 | Tokens and ids, JWT segments, sealed alias notes | The ecosystem's standard | exempt |
 | bytes | Zero-copy buffers through SMTP and HTTP | tokio's buffer type; what kynos and reqwest take | exempt |
+| chacha20poly1305 | Sealing history records under each day's key | RustCrypto; already in the build under age, which uses it for the same job | trusted |
 | clap | The command line | Derive API, help text from doc comments, env fallbacks | exempt |
 | hex | Hash and id rendering | Small, no dependencies | audited |
 | hmac | Keyed hashes of addresses for logs and indexes | RustCrypto | exempt |

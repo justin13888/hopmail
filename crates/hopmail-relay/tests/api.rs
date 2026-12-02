@@ -442,5 +442,24 @@ async fn the_account_key_is_set_once_and_then_only_rewrapped() {
         )
         .await;
     assert!(got[0][1]["list"][0]["sealedEmail"].is_string());
+    let id = got[0][1]["list"][0]["id"].as_str().unwrap().to_owned();
+    a.jmap(
+        &a.manage,
+        json!([["MaskedEmail/set", {"accountId": a.account, "update": {id: {"state": "paused"}}}, "0"]]),
+    )
+    .await;
+
+    // Both are in the history, sealed: one key for the day, two records.
+    let r = a
+        .client
+        .get("/api/ui/history")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .send()
+        .await;
+    r.assert_status(StatusCode::OK);
+    let page: Value = r.json();
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["keys"].as_object().unwrap().len(), 1, "{page}");
+    assert!(!page.to_string().contains("paused"), "sealed");
     a.client.assert_conformance();
 }

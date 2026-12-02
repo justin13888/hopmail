@@ -7,6 +7,7 @@ pub mod api;
 pub mod auth;
 pub mod control;
 pub mod dane;
+pub mod history;
 pub mod ledger;
 pub mod limits;
 pub mod link;

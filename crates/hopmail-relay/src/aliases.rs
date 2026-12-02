@@ -80,6 +80,9 @@ pub struct NewAlias {
     pub note: Note,
     /// `bitwarden`, `jmap`, `web` or `cli`.
     pub created_by: String,
+    /// The credential used, for the owner's history: `token "<name>"`, `web session` or
+    /// `control socket`.
+    pub by: String,
     /// Optional limits.
     pub expires_at: Option<Millis>,
     /// Optional limits.
@@ -105,6 +108,36 @@ pub struct AliasPatch {
     pub rate: Option<Option<String>>,
     /// `Some(None)` clears.
     pub target: Option<Option<String>>,
+    /// The credential used, for the owner's history.
+    pub by: String,
+}
+
+impl AliasPatch {
+    /// What the patch changes, for the history: values for state and limits, just the field for
+    /// the note and the target.
+    fn changes(&self) -> Vec<String> {
+        let opt = |v: Option<String>| v.unwrap_or_else(|| "none".into());
+        let mut out = Vec::new();
+        if let Some(s) = self.state {
+            out.push(format!("state: {}", s.as_str()));
+        }
+        if self.note.is_some() {
+            out.push("note replaced".into());
+        }
+        if let Some(v) = self.expires_at {
+            out.push(format!("expires: {}", opt(v.map(crate::model::rfc3339))));
+        }
+        if let Some(v) = self.max_messages {
+            out.push(format!("max messages: {}", opt(v.map(|n| n.to_string()))));
+        }
+        if let Some(v) = &self.rate {
+            out.push(format!("rate: {}", opt(v.clone())));
+        }
+        if self.target.is_some() {
+            out.push("target changed".into());
+        }
+        out
+    }
 }
 
 /// Why an alias operation was refused.
@@ -143,6 +176,7 @@ pub enum AliasError {
 #[derive(Clone, Debug)]
 pub struct Aliases {
     store: Store,
+    history: crate::history::History,
     domains: Arc<Vec<String>>,
     classes: Arc<Vec<String>>,
     seal: Recipients,
@@ -157,6 +191,7 @@ impl Aliases {
             .map(|d| d.to_ascii_lowercase())
             .collect();
         Self {
+            history: crate::history::History::new(store.clone()),
             store,
             domains: Arc::new(domains),
             classes: Arc::new(classes),
@@ -172,6 +207,11 @@ impl Aliases {
     /// The store.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// The owners' history.
+    pub fn history(&self) -> &crate::history::History {
+        &self.history
     }
 
     fn check_domain(&self, domain: &str) -> Result<String, AliasError> {
@@ -288,6 +328,23 @@ impl Aliases {
                 .await?;
             if let Some(a) = inserted {
                 tracing::info!(alias = %a.id, created_by = %a.created_by, "alias created");
+                let n = req.note;
+                self.history
+                    .record(
+                        owner,
+                        crate::history::Event::Created {
+                            alias: a.id.clone(),
+                            email: a.email.clone(),
+                            via: a.created_by.clone(),
+                            by: req.by,
+                            class: a.class.clone(),
+                            for_domain: n.for_domain,
+                            url: n.url,
+                            description: n.description,
+                            tag: n.tag,
+                        },
+                    )
+                    .await;
                 return Ok(a);
             }
             if explicit {
@@ -327,6 +384,8 @@ impl Aliases {
             None => None,
         };
         let id = existing.id.clone();
+        let changes = patch.changes();
+        let by = patch.by.clone();
         let updated = self
             .store
             .run(move |s| {
@@ -355,6 +414,18 @@ impl Aliases {
             .await?
             .ok_or(AliasError::NotFound)?;
         tracing::info!(alias = %updated.id, state = updated.state.as_str(), "alias updated");
+        if !changes.is_empty() {
+            self.history
+                .record(
+                    &existing.owner,
+                    crate::history::Event::Changed {
+                        alias: updated.id.clone(),
+                        by,
+                        changes,
+                    },
+                )
+                .await;
+        }
         Ok(updated)
     }
 

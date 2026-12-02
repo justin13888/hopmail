@@ -29,6 +29,8 @@ Each user's account key is an age hybrid identity (ML-KEM-768 + X25519) made in 
 
 Both bind the public key as associated data. The unwrapped key lives in the page's memory only; a reload locks it. The public half can't be replaced once set (`409`), since what was sealed to it would become unreadable; the wrappings can, to change the passphrase or the recovery key.
 
+History is sealed per user under a random key per day (and per relay start), itself sealed to the account key; records are XChaCha20-Poly1305 with the user and key id as associated data. The relay holds the day's key in memory, so a live compromise reads that day's history as it would read the mail; a copy of the disk reads none. Arrival counts are kept in memory for an hour before they're written, so the disk shows at most one record per user per hour.
+
 A session thief can't read sealed addresses, but can replace both wrappings with ones it made, locking the owner out of what's already sealed. The relay serves the script that unwraps the key, so a compromised relay can also serve a script that sends the key away the next time it's unlocked. The account key protects against the disk being copied and the relay's operator browsing it, not against a relay that is compromised while the owner keeps using it.
 
 ### Cross-site requests without CSRF tokens

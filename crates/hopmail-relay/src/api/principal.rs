@@ -28,6 +28,8 @@ pub struct Principal {
     pub scope: Scope,
     /// The user is an admin (sessions only; tokens never carry admin rights).
     pub admin: bool,
+    /// Which credential, for the owner's history: `token "<name>"` or `web session`.
+    pub credential: String,
 }
 
 /// An API token, as issued by `hopmail-relay token create` or the web UI.
@@ -94,6 +96,7 @@ impl<C: Sync> Authenticator<ApiToken, C> for Tokens {
             user: user.id,
             scope: token.scope,
             admin: false,
+            credential: format!("token {:?}", token.name),
         })
     }
 }
@@ -143,6 +146,7 @@ impl<C: Sync> Authenticator<SessionCookie, C> for Sessions {
             user: user.id,
             scope: Scope::Manage,
             admin: user.admin,
+            credential: "web session".into(),
         })
     }
 }

@@ -163,6 +163,7 @@ macro_rules! router {
                 ui::me,
                 ui::get_account_key,
                 ui::put_account_key,
+                ui::history,
                 ui::list_tokens,
                 ui::create_token,
                 ui::revoke_token,

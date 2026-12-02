@@ -11,13 +11,14 @@ import { Account } from "./Account";
 import { Admin } from "./Admin";
 import { Aliases } from "./Aliases";
 import { api, call, type Me, SignedOut } from "./api";
+import { History } from "./History";
 import { Tokens } from "./Tokens";
 
-type Page = "aliases" | "tokens" | "account" | "admin";
+type Page = "aliases" | "history" | "tokens" | "account" | "admin";
 
 function currentPage(): Page {
   const h = location.hash.slice(1);
-  return h === "tokens" || h === "admin" || h === "account" ? h : "aliases";
+  return h === "tokens" || h === "admin" || h === "account" || h === "history" ? h : "aliases";
 }
 
 export function App() {
@@ -80,6 +81,7 @@ function Shell(props: { me: Me; page: Page; onChange: () => void }) {
         <span class="brand">hopmail</span>
         <nav>
           {link("aliases", "Aliases")}
+          {link("history", "History")}
           {link("tokens", "Tokens")}
           {link("account", "Account")}
           <Show when={props.me.admin}>{link("admin", "Admin")}</Show>
@@ -105,6 +107,9 @@ function Shell(props: { me: Me; page: Page; onChange: () => void }) {
             </Match>
             <Match when={props.page === "tokens"}>
               <Tokens me={props.me} />
+            </Match>
+            <Match when={props.page === "history"}>
+              <History me={props.me} />
             </Match>
             <Match when={props.page === "account"}>
               <Account me={props.me} onChange={props.onChange} />

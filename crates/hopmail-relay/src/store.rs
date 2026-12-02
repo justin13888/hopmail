@@ -26,6 +26,10 @@ const ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");
 /// Alias id → directory key.
 const ALIAS_IDS: TableDefinition<&str, &str> = TableDefinition::new("alias_ids");
 const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
+/// `(user, key id)` → a history key, sealed to the user's account key (see [`crate::history`]).
+const HISTORY_KEYS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("history_keys");
+/// `(user, seq)` → key id (8 bytes, big-endian), then a sealed history record.
+const HISTORY: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("history");
 /// User id → [`AccountKey`].
 const ACCOUNT_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("account_keys");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
@@ -75,6 +79,17 @@ db_err!(
 
 type Result<T> = std::result::Result<T, StoreError>;
 
+/// A sealed history record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryRow {
+    /// Sequence number, increasing.
+    pub seq: u64,
+    /// The id of the history key it's sealed with.
+    pub key: u64,
+    /// Nonce (24 bytes), then ciphertext.
+    pub data: Vec<u8>,
+}
+
 /// What [`Store::put_account_key`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutKey {
@@ -121,6 +136,8 @@ impl Store {
         tx.open_table(ALIAS_IDS)?;
         tx.open_table(TOKENS)?;
         tx.open_table(ACCOUNT_KEYS)?;
+        tx.open_table(HISTORY_KEYS)?;
+        tx.open_table(HISTORY)?;
         tx.open_table(SESSIONS)?;
         tx.open_table(LOGINS)?;
         tx.open_table(SPOOL)?;
@@ -196,6 +213,17 @@ impl Store {
         let tx = self.db.begin_write()?;
         let existed = tx.open_table(USERS)?.remove(id)?.is_some();
         tx.open_table(ACCOUNT_KEYS)?.remove(id)?;
+        for table in [HISTORY_KEYS, HISTORY] {
+            let mut t = tx.open_table(table)?;
+            let keys: Vec<u64> = t
+                .range((id, 0)..=(id, u64::MAX))?
+                .filter_map(std::result::Result::ok)
+                .map(|(k, _)| k.value().1)
+                .collect();
+            for k in keys {
+                t.remove((id, k))?;
+            }
+        }
         {
             let mut tokens = tx.open_table(TOKENS)?;
             let doomed: Vec<String> = tokens
@@ -273,6 +301,77 @@ impl Store {
         }
         tx.commit()?;
         Ok(PutKey::Stored)
+    }
+
+    // --- history -------------------------------------------------------------------------------
+
+    /// Stores a sealed history key; returns its id.
+    pub fn put_history_key(&self, user: &str, sealed: &[u8]) -> Result<u64> {
+        let tx = self.db.begin_write()?;
+        let id = {
+            let mut meta = tx.open_table(META)?;
+            let id = meta.get("history_key")?.map_or(0, |v| v.value()) + 1;
+            meta.insert("history_key", id)?;
+            id
+        };
+        tx.open_table(HISTORY_KEYS)?.insert((user, id), sealed)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// A sealed history key.
+    pub fn history_key(&self, user: &str, id: u64) -> Result<Option<Vec<u8>>> {
+        let tx = self.db.begin_read()?;
+        Ok(tx
+            .open_table(HISTORY_KEYS)?
+            .get((user, id))?
+            .map(|v| v.value().to_vec()))
+    }
+
+    /// Appends a sealed record; returns its sequence number.
+    pub fn append_history(&self, user: &str, key: u64, sealed: &[u8]) -> Result<u64> {
+        let tx = self.db.begin_write()?;
+        let seq = {
+            let mut meta = tx.open_table(META)?;
+            let seq = meta.get("history_seq")?.map_or(0, |v| v.value()) + 1;
+            meta.insert("history_seq", seq)?;
+            seq
+        };
+        let mut row = Vec::with_capacity(8 + sealed.len());
+        row.extend_from_slice(&key.to_be_bytes());
+        row.extend_from_slice(sealed);
+        tx.open_table(HISTORY)?
+            .insert((user, seq), row.as_slice())?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Up to `limit` of a user's records before `before` (all when `None`), oldest first.
+    pub fn history(
+        &self,
+        user: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRow>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(HISTORY)?;
+        let end = before.unwrap_or(u64::MAX);
+        let mut out = Vec::new();
+        for r in t.range((user, 0)..(user, end))?.rev().take(limit) {
+            let (k, v) = r?;
+            let v = v.value();
+            if v.len() < 8 {
+                continue;
+            }
+            let (key, data) = v.split_at(8);
+            out.push(HistoryRow {
+                seq: k.value().1,
+                key: u64::from_be_bytes(key.try_into().expect("8 bytes")),
+                data: data.to_vec(),
+            });
+        }
+        out.reverse();
+        Ok(out)
     }
 
     // --- aliases -------------------------------------------------------------------------------

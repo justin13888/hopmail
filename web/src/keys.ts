@@ -245,3 +245,61 @@ export function openSealed(sealed: string): Promise<string | null> {
   }
   return p;
 }
+
+/** A history page as the relay serves it (`/api/ui/history`). */
+export interface SealedHistory {
+  keys: Record<string, string>;
+  entries: { seq: number; key: string; data: string }[];
+}
+
+/** One opened history record; `type` says which fields are set. */
+export interface HistoryRecord {
+  seq: number;
+  at: string;
+  type: "created" | "changed" | "arrivals";
+  alias?: string;
+  email?: string;
+  via?: string;
+  by?: string;
+  class?: string;
+  forDomain?: string;
+  url?: string;
+  description?: string;
+  tag?: string;
+  changes?: string[];
+  from?: string;
+  aliases?: { alias: string; messages: number; bytes: number; dmarc: Record<string, number> }[];
+}
+
+/**
+ * Opens a page of history: each day's key with the account key, then each record with its key
+ * (XChaCha20-Poly1305, bound to the user and key id). Records that don't open are skipped.
+ */
+export async function openHistory(user: string, page: SealedHistory): Promise<HistoryRecord[]> {
+  const id = identity();
+  if (!id) return [];
+  const d = new age.Decrypter();
+  d.addIdentity(id);
+  const keys = new Map<string, Uint8Array>();
+  for (const [k, sealed] of Object.entries(page.keys)) {
+    try {
+      keys.set(k, await d.decrypt(unb64(sealed)));
+    } catch {
+      // Sealed to another key: skip its records.
+    }
+  }
+  const out: HistoryRecord[] = [];
+  for (const e of page.entries) {
+    const key = keys.get(e.key);
+    if (!key) continue;
+    const raw = unb64(e.data);
+    try {
+      const aad = enc.encode(`hopmail history v1\0${user}\0${e.key}`);
+      const pt = xchacha20poly1305(key, raw.subarray(0, 24), aad).decrypt(raw.subarray(24));
+      out.push({ seq: e.seq, ...(JSON.parse(dec.decode(pt)) as Omit<HistoryRecord, "seq">) });
+    } catch {
+      // Tampered or truncated: skip.
+    }
+  }
+  return out;
+}

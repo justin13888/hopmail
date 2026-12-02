@@ -107,6 +107,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The signed-in user's history, sealed to their account key. */
+        get: operations["history"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/tokens": {
         parameters: {
             query?: never;
@@ -364,6 +381,30 @@ export interface components {
             passphrase: string;
             /** @description The private key wrapped under the recovery key. */
             recovery: string;
+        };
+        /** @description One sealed history record. */
+        HistoryEntry: {
+            /**
+             * Format: uint64
+             * @description Sequence number; pass as `before` for older ones.
+             */
+            seq: number;
+            /** @description Which key in `keys`. */
+            key: string;
+            /** @description XChaCha20-Poly1305: a 24-byte nonce, then the ciphertext (base64). */
+            data: string;
+        };
+        /**
+         * @description A page of the user's history, sealed: the browser opens `keys` with the account key, then
+         *     each entry with its key. See `crate::history` for the format.
+         */
+        HistoryPage: {
+            /** @description Key id → the history key, an age file sealed to the account key (base64). */
+            keys: {
+                [key: string]: string;
+            };
+            /** @description Oldest first. */
+            entries: components["schemas"]["HistoryEntry"][];
         };
         /** @description An API token, without its secret. */
         TokenInfo: {
@@ -1326,6 +1367,157 @@ export interface operations {
                             pointer: string;
                             detail: string;
                         }[];
+                    };
+                };
+            };
+            /** @description Service Unavailable; Storage unavailable */
+            503: {
+                headers: {
+                    /** @description How long to wait before retrying, in seconds or as an HTTP-date */
+                    "Retry-After"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+        };
+    };
+    history: {
+        parameters: {
+            query?: {
+                /** @description Only records before this sequence number (for paging back). */
+                before?: number;
+                /** @description At most this many, up to 500 (default 200). */
+                limit?: number;
+            };
+            header?: {
+                /** @description `same-origin`, `same-site`, `cross-site` or `none`. */
+                "Sec-Fetch-Site"?: string;
+                /** @description The page's origin, on cross-origin and unsafe requests. */
+                Origin?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryPage"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                        errors?: {
+                            /** Format: json-pointer */
+                            pointer: string;
+                            detail: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    /**
+                     * @description The challenge the client must answer, per RFC 9110 section 11.6.1.
+                     * @example ApiKey
+                     */
+                    "WWW-Authenticate": string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description the request body exceeds the configured limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Invalid request */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
                     };
                 };
             };
