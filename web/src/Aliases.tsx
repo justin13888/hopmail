@@ -1,0 +1,245 @@
+import { createMemo, createResource, createSignal, For, Show } from "solid-js";
+import {
+  type AliasState,
+  createAlias,
+  listAliases,
+  type MaskedEmail,
+  type Me,
+  updateAlias,
+} from "./api";
+
+const STATES: AliasState[] = ["enabled", "pending", "paused", "disabled", "deleted"];
+
+const HELP: Record<AliasState, string> = {
+  pending: "Created; enabled by its first message, removed if none arrives in time",
+  enabled: "Delivered normally",
+  disabled: "Delivered to junk",
+  paused: "Refused for now; senders retry later",
+  deleted: "Refused for good; the address is never reused",
+};
+
+function when(iso: string | null): string {
+  if (!iso) return "never";
+  const d = new Date(iso);
+  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+export function Aliases(props: { me: Me }) {
+  const account = () => props.me.accountId;
+  const [aliases, { mutate, refetch }] = createResource(account, listAliases);
+  const [filter, setFilter] = createSignal<AliasState | "all">("all");
+  const [query, setQuery] = createSignal("");
+  const [error, setError] = createSignal("");
+  const [copied, setCopied] = createSignal("");
+
+  const shown = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    return (aliases() ?? []).filter(
+      (a) =>
+        (filter() === "all" ? a.state !== "deleted" : a.state === filter()) &&
+        (!q || a.email.includes(q)),
+    );
+  });
+
+  const act = async (f: () => Promise<unknown>) => {
+    setError("");
+    try {
+      await f();
+      await refetch();
+    } catch (e) {
+      setError(String(e instanceof Error ? e.message : e));
+    }
+  };
+
+  const setState = (a: MaskedEmail, state: AliasState) => {
+    if (state === "deleted" && !confirm(`Delete ${a.email} for good? Mail to it will bounce.`)) {
+      return;
+    }
+    // Optimistic: the row moves at once, and the refetch corrects it if the server disagreed.
+    mutate((list) => list?.map((x) => (x.id === a.id ? { ...x, state } : x)));
+    act(() => updateAlias(account(), a.id, { state }));
+  };
+
+  const copy = async (email: string) => {
+    await navigator.clipboard.writeText(email);
+    setCopied(email);
+    setTimeout(() => setCopied(""), 1500);
+  };
+
+  return (
+    <section>
+      <div class="heading">
+        <h2>Aliases</h2>
+        <CreateAlias me={props.me} onCreate={(a) => act(async () => copy(a.email))} />
+      </div>
+      <Show when={error()}>
+        <p class="error">{error()}</p>
+      </Show>
+      <div class="toolbar">
+        <input
+          type="search"
+          placeholder="Search"
+          value={query()}
+          onInput={(e) => setQuery(e.currentTarget.value)}
+        />
+        <div class="chips">
+          <For each={["all", ...STATES] as const}>
+            {(s) => (
+              <button
+                type="button"
+                classList={{ chip: true, on: filter() === s }}
+                onClick={() => setFilter(s)}
+              >
+                {s}
+              </button>
+            )}
+          </For>
+        </div>
+      </div>
+      <Show when={!aliases.loading} fallback={<p class="muted">Loading…</p>}>
+        <Show when={shown().length > 0} fallback={<p class="muted empty">No aliases here.</p>}>
+          <table class="list">
+            <thead>
+              <tr>
+                <th>Address</th>
+                <th>State</th>
+                <th class="num">Messages</th>
+                <th>Last message</th>
+                <th>Created</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              <For each={shown()}>
+                {(a) => (
+                  <tr classList={{ dim: a.state === "deleted" }}>
+                    <td>
+                      <button
+                        type="button"
+                        class="address"
+                        title="Copy"
+                        onClick={() => copy(a.email)}
+                      >
+                        {a.email}
+                      </button>
+                      <Show when={copied() === a.email}>
+                        <span class="toast">copied</span>
+                      </Show>
+                      <Show when={a.class !== "direct"}>
+                        <span class="tag">{a.class}</span>
+                      </Show>
+                    </td>
+                    <td>
+                      <span class={`state ${a.state}`} title={HELP[a.state]}>
+                        {a.state}
+                      </span>
+                    </td>
+                    <td class="num">{a.messageCount}</td>
+                    <td>{when(a.lastMessageAt)}</td>
+                    <td title={`by ${a.createdBy}`}>{when(a.createdAt)}</td>
+                    <td class="actions">
+                      <Show when={a.state !== "deleted"}>
+                        <select
+                          aria-label="Change state"
+                          onChange={(e) => {
+                            const v = e.currentTarget.value as AliasState;
+                            e.currentTarget.value = "";
+                            if (v) setState(a, v);
+                          }}
+                        >
+                          <option value="" disabled selected>
+                            Change…
+                          </option>
+                          <For each={STATES.filter((s) => s !== a.state && s !== "pending")}>
+                            {(s) => <option value={s}>{s}</option>}
+                          </For>
+                        </select>
+                      </Show>
+                    </td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </Show>
+      </Show>
+    </section>
+  );
+}
+
+function CreateAlias(props: { me: Me; onCreate: (a: MaskedEmail) => void }) {
+  const [open, setOpen] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal("");
+
+  const submit = async (e: SubmitEvent) => {
+    e.preventDefault();
+    const f = new FormData(e.currentTarget as HTMLFormElement);
+    const fields: Record<string, unknown> = { state: "enabled" };
+    for (const k of ["domain", "class", "forDomain", "description"]) {
+      const v = String(f.get(k) ?? "").trim();
+      if (v && !(k === "class" && v === "direct")) fields[k] = v;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      props.onCreate(await createAlias(props.me.accountId, fields));
+      setOpen(false);
+    } catch (err) {
+      setError(String(err instanceof Error ? err.message : err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Show
+      when={open()}
+      fallback={
+        <button type="button" class="primary" onClick={() => setOpen(true)}>
+          New alias
+        </button>
+      }
+    >
+      <form class="card create" onSubmit={submit}>
+        <label>
+          Domain
+          <select name="domain">
+            <For each={props.me.domains}>{(d) => <option value={d}>{d}</option>}</For>
+          </select>
+        </label>
+        <Show when={props.me.classes.length > 0}>
+          <label>
+            Class
+            <select name="class">
+              <option value="direct">direct</option>
+              <For each={props.me.classes}>{(c) => <option value={c}>{c}</option>}</For>
+            </select>
+          </label>
+        </Show>
+        <label>
+          For site
+          <input name="forDomain" placeholder="shop.example" autocomplete="off" />
+        </label>
+        <label>
+          Note
+          <input name="description" placeholder="optional" autocomplete="off" />
+        </label>
+        <p class="muted small">
+          The site and note are sealed to your drain's key: this server can't read them back.
+        </p>
+        <Show when={error()}>
+          <p class="error">{error()}</p>
+        </Show>
+        <div class="row">
+          <button type="submit" class="primary" disabled={busy()}>
+            Create and copy
+          </button>
+          <button type="button" class="ghost" onClick={() => setOpen(false)}>
+            Cancel
+          </button>
+        </div>
+      </form>
+    </Show>
+  );
+}

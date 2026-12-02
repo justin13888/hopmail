@@ -35,6 +35,7 @@ kynos = { version = "0.6.2", default-features = false, features = [
   "json",
   "trace",
   "cookie",
+  "assets",
   "tls",
 ] }
 mail-auth = { version = "0.16", default-features = false, features = ["aws-lc-rs", "dns-hickory", "arc"] }

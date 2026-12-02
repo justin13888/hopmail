@@ -22,6 +22,13 @@ use self::principal::{ApiToken, Principal, SessionCookie, Sessions, Tokens};
 use crate::model::Alias;
 use crate::run::Parts;
 
+kynos::assets! {
+    /// The web UI: `web/`, built by `mise run web:build` into `web-dist/` and compiled in.
+    pub struct WebUi;
+    dir = "web-dist",
+    warn_over = "1MiB",
+}
+
 /// Largest request body, in bytes.
 pub const MAX_REQUEST: u64 = 1 << 20;
 
@@ -138,6 +145,7 @@ macro_rules! router {
             .intercept(kynos::middleware::limits::body_size::BodySize::new(MAX_REQUEST))
             // Bearer tokens aren't ambient, so any origin may call with one (Bitwarden's web vault
             // does). No credentials: the session cookie never crosses origins.
+            .intercept(kynos::middleware::security_headers::SecurityHeaders::new().deny_framing())
             .intercept(
                 kynos::middleware::cors::Cors::new()
                     .allow_any_origin()
@@ -158,13 +166,19 @@ pub fn service(
         store: store.clone(),
         origin: principal::origin_of(&api.public_url),
     };
-    router!()
-        .build(PublicApi {
-            ctx: Ctx { parts, api, oidc },
-            tokens: Tokens { store },
-            sessions,
-        })
-        .map_err(|e| e.to_string())
+    let web_ui = api.web_ui;
+    let context = PublicApi {
+        ctx: Ctx { parts, api, oidc },
+        tokens: Tokens { store },
+        sessions,
+    };
+    // The UI's files aren't in the OpenAPI document: they change with every UI build.
+    let built = if web_ui {
+        router!().mount(WebUi::assets()).build(context)
+    } else {
+        router!().build(context)
+    };
+    built.map_err(|e| e.to_string())
 }
 
 /// The OpenAPI 3.1 document, as JSON.

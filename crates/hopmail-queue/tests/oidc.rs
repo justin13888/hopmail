@@ -134,6 +134,12 @@ user_group = "mail"
     let client =
         TestClient::new(hopmail_queue::api::service(parts, Arc::new(api), Some(oidc)).unwrap());
 
+    // web_ui is on: the UI is served, and can't be framed.
+    let r = client.get("/").send().await;
+    r.assert_status(StatusCode::OK);
+    assert!(r.text().contains("Content-Security-Policy"), "{}", r.text());
+    assert_eq!(r.header("x-frame-options"), Some("DENY"));
+
     // Login redirects to the provider with PKCE, and binds the state to this browser.
     let r = client.get("/auth/login").send().await;
     r.assert_status(StatusCode::SEE_OTHER);
