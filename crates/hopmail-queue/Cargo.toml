@@ -40,4 +40,5 @@ tokio-util.workspace = true
 
 reqwest.workspace = true
 [dev-dependencies]
+kynos = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

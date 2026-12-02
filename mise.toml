@@ -111,12 +111,12 @@ description = "Fail if a committed SVG differs from what its .d2 source renders"
 run = "scripts/diagrams.sh --check"
 
 [tasks.openapi]
-description = "Write openapi/hopmail.openapi.json from the code"
-run = "cargo run --quiet --locked -p hopmail -- openapi > openapi/hopmail.openapi.json"
+description = "Write the OpenAPI documents in openapi/ from the code"
+run = "scripts/openapi.sh"
 
 [tasks."openapi:check"]
-description = "Fail if the committed OpenAPI document differs from what the code produces"
-run = "cargo run --quiet --locked -p hopmail -- openapi | diff -u openapi/hopmail.openapi.json -"
+description = "Fail if a committed OpenAPI document differs from what the code produces"
+run = "scripts/openapi.sh --check"
 
 [tasks."web:build"]
 description = "Generate the API types, build the web UI and copy it where the queue crate embeds it"

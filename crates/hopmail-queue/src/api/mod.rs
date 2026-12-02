@@ -1,24 +1,189 @@
-//! The public HTTP API: JMAP MaskedEmail, the addy.io shim, and the web UI with its OIDC sign-in.
+//! The public HTTP API: JMAP MaskedEmail, the addy.io shim, and what the web UI needs.
+//!
+//! Plain HTTP: it's meant to sit behind a TLS-terminating reverse proxy at `api.public_url`.
 
+pub mod addy;
+pub mod jmap;
+pub mod principal;
+pub mod ui;
+
+use std::sync::Arc;
+
+use hopmail_core::config::ApiConfig;
+use kynos::prelude::*;
+use kynos::security::Authenticates;
+use kynos::security::auth::Auth;
+use kynos::security::requirement::{AnyOf, Either2};
+use sha2::Digest as _;
 use tokio::sync::watch;
 
+use self::principal::{ApiToken, Principal, SessionCookie, Sessions, Tokens};
+use crate::model::Alias;
 use crate::run::Parts;
 
-/// Serves the public API until `shutdown`.
-#[allow(
-    clippy::unused_async,
-    reason = "placeholder until the public API lands"
-)]
-pub async fn serve(
+/// Largest request body, in bytes.
+pub const MAX_REQUEST: u64 = 1 << 20;
+
+/// What handlers share.
+#[derive(Clone)]
+pub struct Ctx {
+    pub(crate) parts: Parts,
+    pub(crate) api: Arc<ApiConfig>,
+}
+
+impl Ctx {
+    /// The JMAP state: the store's change counter.
+    async fn state(&self) -> Result<u64, ()> {
+        self.parts.aliases.store().run(super::store::Store::modseq).await.map_err(|e| {
+            tracing::error!(kind = hopmail_core::telemetry::kind::STATE_DB, error = %e, "reading the state counter");
+        })
+    }
+
+    /// The state and the user's aliases, read together.
+    async fn mine(&self, user: &str) -> Result<(u64, Vec<Alias>), jmap::JmapError> {
+        let user = user.to_owned();
+        self.parts.aliases.store().run(move |s| Ok((s.modseq()?, s.aliases(Some(&user))?))).await.map_err(|e| {
+            tracing::error!(kind = hopmail_core::telemetry::kind::STATE_DB, error = %e, "reading aliases");
+            jmap::JmapError::Storage
+        })
+    }
+}
+
+/// The public API's context.
+#[derive(Provider)]
+pub struct PublicApi {
+    ctx: Ctx,
+    #[provide(skip)]
+    tokens: Tokens,
+    #[provide(skip)]
+    sessions: Sessions,
+}
+
+impl Authenticates<ApiToken> for PublicApi {
+    type Authenticator = Tokens;
+    fn authenticator(&self) -> &Tokens {
+        &self.tokens
+    }
+}
+
+impl Authenticates<SessionCookie> for PublicApi {
+    type Authenticator = Sessions;
+    fn authenticator(&self) -> &Sessions {
+        &self.sessions
+    }
+}
+
+/// The JMAP account id for a user: opaque, stable, and in JMAP's id alphabet.
+pub fn account_id(user: &str) -> String {
+    let d = sha2::Sha256::digest(user.as_bytes());
+    format!("u{}", hex::encode(&d[..10]))
+}
+
+fn either(who: Either2<Principal, Principal>) -> Principal {
+    match who {
+        Either2::First(p) | Either2::Second(p) => p,
+    }
+}
+
+/// The JMAP session resource.
+#[kynos::get("/.well-known/jmap", operation_id = "jmapSession")]
+async fn jmap_session(
+    who: Auth<AnyOf<(ApiToken, SessionCookie)>>,
+    Inject(ctx): Inject<Ctx>,
+) -> Result<Json<jmap::Session>, jmap::JmapError> {
+    let who = either(who.into_inner());
+    let id = who.user.clone();
+    let (state, user) = ctx
+        .parts
+        .aliases
+        .store()
+        .run(move |s| Ok((s.modseq()?, s.user(&id)?)))
+        .await
+        .map_err(|_| jmap::JmapError::Storage)?;
+    let name = user.map_or_else(|| who.user.clone(), |u| u.name);
+    Ok(Json(jmap::session(&ctx, &who, name, state)))
+}
+
+/// A JMAP request.
+#[kynos::post("/jmap/api/", operation_id = "jmap")]
+async fn jmap_api(
+    who: Auth<AnyOf<(ApiToken, SessionCookie)>>,
+    Inject(ctx): Inject<Ctx>,
+    Json(req): Json<jmap::Request>,
+) -> Result<Json<jmap::Response>, jmap::JmapError> {
+    let who = either(who.into_inner());
+    jmap::run(&ctx, &who, req).await.map(Json)
+}
+
+macro_rules! router {
+    () => {
+        Router::<PublicApi>::new()
+            .info(kynos::openapi::Info::new("hopmail", hopmail_core::API_VERSION))
+            .mount(kynos::routes![
+                jmap_session,
+                jmap_api,
+                addy::create,
+                ui::me,
+                ui::list_tokens,
+                ui::create_token,
+                ui::revoke_token,
+                ui::queue_status,
+                ui::list_users,
+            ])
+            .intercept(kynos::middleware::limits::body_size::BodySize::new(MAX_REQUEST))
+            // Bearer tokens aren't ambient, so any origin may call with one (Bitwarden's web vault
+            // does). No credentials: the session cookie never crosses origins.
+            .intercept(
+                kynos::middleware::cors::Cors::new()
+                    .allow_any_origin()
+                    .allow_headers(["authorization", "content-type"])
+                    .max_age(std::time::Duration::from_secs(3600)),
+            )
+    };
+}
+
+/// Builds the service.
+pub fn service(
     parts: Parts,
-    api: hopmail_core::config::ApiConfig,
-    shutdown: watch::Receiver<bool>,
-) -> Result<(), String> {
-    let _ = (parts, api, shutdown);
-    Ok(())
+    api: Arc<ApiConfig>,
+) -> Result<kynos::router::service::Service<PublicApi>, String> {
+    let store = parts.aliases.store().clone();
+    let sessions = Sessions {
+        store: store.clone(),
+        origin: principal::origin_of(&api.public_url),
+    };
+    router!()
+        .build(PublicApi {
+            ctx: Ctx { parts, api },
+            tokens: Tokens { store },
+            sessions,
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// The OpenAPI 3.1 document, as JSON.
 pub fn openapi() -> Result<String, String> {
-    Err("the public API isn't built yet".into())
+    router!()
+        .openapi()
+        .map_err(|e| e.to_string())?
+        .to_json()
+        .map_err(|e| e.to_string())
+}
+
+/// Serves the public API until `shutdown`.
+pub async fn serve(
+    parts: Parts,
+    api: ApiConfig,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let api = Arc::new(api);
+    let listen = api.listen;
+    hopmail_core::http::serve(
+        "api",
+        hopmail_core::http::Listen::Addr(listen),
+        None,
+        || service(parts.clone(), Arc::clone(&api)),
+        shutdown,
+    )
+    .await
 }

@@ -11,3 +11,7 @@ pub mod seal;
 pub mod telemetry;
 pub mod tls;
 pub mod units;
+
+/// The HTTP APIs' version, in their OpenAPI documents and paths. Changes only on a breaking change
+/// to an API, not with every release.
+pub const API_VERSION: &str = "v1";

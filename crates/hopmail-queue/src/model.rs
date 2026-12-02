@@ -184,14 +184,12 @@ pub struct Token {
     pub last_used_at: Option<Millis>,
 }
 
-/// A signed-in browser session (the BFF holds the OIDC tokens; the browser holds only an opaque
-/// cookie). Only the session id's SHA-256 is stored.
+/// A signed-in browser session: the browser holds only an opaque cookie, and only its SHA-256 is
+/// stored. Cross-site use is refused by the API (see `api::principal`), so there's no CSRF token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     /// The user.
     pub user: String,
-    /// The CSRF token the UI must echo in `X-CSRF-Token`.
-    pub csrf: String,
     /// Expiry.
     pub expires_at: Millis,
 }
