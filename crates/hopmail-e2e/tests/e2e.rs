@@ -10,6 +10,8 @@ use std::time::Duration;
 use hopmail_core::config::{DrainConfig, DrainFile, RelayConfig, RelayFile};
 use hopmail_core::link::{LinkKey, PublicKey};
 use hopmail_core::secret::ExposeSecret as _;
+use hopmail_drain::custody::Custody;
+use hopmail_drain::metrics::DrainMetrics;
 use hopmail_relay::aliases::NewAlias;
 use hopmail_relay::model::{AliasState, User};
 use hopmail_relay::spool::Spool;
@@ -291,9 +293,10 @@ relay_key = "{relay}"
         spool
     }
 
-    fn start_drain(&self, d: DrainConfig) {
+    fn start_drain(&self, d: DrainConfig) -> (Custody, DrainMetrics) {
         let mut reg = prometheus_client::registry::Registry::default();
         let prepared = hopmail_drain::run::prepare(&d, &mut reg).unwrap();
+        let out = (prepared.custody.clone(), prepared.metrics.clone());
         tokio::spawn(hopmail_drain::run::run(
             d,
             prepared,
@@ -301,6 +304,7 @@ relay_key = "{relay}"
             None,
             self.stop.subscribe(),
         ));
+        out
     }
 
     async fn delivered(&mut self) -> (String, String) {
@@ -325,7 +329,7 @@ async fn handoff_over_the_link() {
     assert!(reply.starts_with("250"), "{reply}");
     assert_eq!(spool.usage().messages, 1, "spooled before the drain runs");
 
-    w.start_drain(w.drain("drain-link.key"));
+    let (custody, metrics) = w.start_drain(w.drain("drain-link.key"));
     let (to, msg) = w.delivered().await;
     assert_eq!(to, "me@mail.internal");
     assert!(msg.starts_with("Received: from client.test"), "{msg}");
@@ -358,6 +362,17 @@ async fn handoff_over_the_link() {
     assert!(msg.contains("Subject: next"), "{msg}");
     wait_until("the spool is empty", || spool.usage().messages == 0).await;
     assert!(w.delivered.try_recv().is_err(), "each delivered once");
+
+    // The relay sent its ledger status on connecting, and nothing was missing.
+    wait_until("the drain recorded a status", || {
+        custody.ledger_baseline().unwrap().is_some()
+    })
+    .await;
+    let mut text = String::new();
+    let mut reg = prometheus_client::registry::Registry::default();
+    reg.register("gaps", "", metrics.ledger_gaps.clone());
+    prometheus_client::encoding::text::encode(&mut text, &reg).unwrap();
+    assert!(!text.contains("class="), "no gaps: {text}");
     w.stop.send(true).unwrap();
 }
 
@@ -366,7 +381,7 @@ async fn the_drain_keeps_it_while_downstream_defers() {
     let mut w = World::new().await;
     *w.sink_reply.lock().unwrap() = "451 4.3.0 try later";
     let spool = w.start_relay(w.relay("")).await;
-    w.start_drain(w.drain("drain-link.key"));
+    let _ = w.start_drain(w.drain("drain-link.key"));
     let reply = send(w.smtp, "shop@example.org", "Subject: later\r\n\r\nbody").await;
     assert!(reply.starts_with("250"), "{reply}");
     // The drain takes custody at once, and the relay's copy goes.
@@ -407,7 +422,7 @@ async fn a_drain_with_another_key_gets_nothing() {
     assert!(reply.starts_with("250"), "{reply}");
 
     link_key(&w.p("impostor.key"));
-    w.start_drain(w.drain("impostor.key"));
+    let _ = w.start_drain(w.drain("impostor.key"));
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(w.delivered.try_recv().is_err(), "nothing delivered");
     assert_eq!(spool.usage().messages, 1, "still spooled");

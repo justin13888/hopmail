@@ -302,6 +302,15 @@ impl Custody {
         Ok(())
     }
 
+    /// The relay epoch of the first status this drain recorded, if it has had one.
+    pub fn ledger_baseline(&self) -> Result<Option<u64>> {
+        let tx = self.db.begin_read()?;
+        Ok(tx
+            .open_table(ledger::LEDGER_META)?
+            .get("baseline")?
+            .map(|v| v.value()))
+    }
+
     /// Checks the ledger against the relay's status; see [`crate::ledger`].
     pub fn reconcile_ledger(&self, status: &Status) -> Result<Gaps> {
         let tx = self.db.begin_write()?;
