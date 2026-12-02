@@ -1,0 +1,11 @@
+hopmail {{ .Values.role }} is installed as {{ include "hopmail.name" . }}.
+
+{{- if eq .Values.role "queue" }}
+
+SMTP:     kubectl -n {{ .Release.Namespace }} get svc {{ include "hopmail.name" . }}-smtp
+          Point your MX record at its external address, port 25.
+{{- end }}
+Status:   kubectl -n {{ .Release.Namespace }} logs {{ ternary "statefulset" "deployment" (eq .Values.role "queue") }}/{{ include "hopmail.name" . }}
+{{- if eq .Values.role "queue" }}
+Manage:   kubectl -n {{ .Release.Namespace }} exec {{ include "hopmail.name" . }}-0 -- hopmail status
+{{- end }}

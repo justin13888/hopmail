@@ -1,0 +1,18 @@
+# The drain for `mise run dev`: pulls from the queue and delivers to Mailpit.
+[log]
+level = "debug"
+format = "pretty"
+
+[telemetry]
+listen = "127.0.0.1:9091"
+
+[drain]
+transport = "pull"
+queue = "https://127.0.0.1:8443"
+queue_ca = "/state/pki/ca.crt"
+cert = "/state/pki/drain.crt"
+key = "/state/pki/drain.key"
+identities = ["/state/drain.key"]
+expect_stanzas = 1
+poll_interval = "1s"
+deliver = { smtp = "127.0.0.1:1025" }

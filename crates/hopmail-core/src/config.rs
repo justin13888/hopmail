@@ -141,7 +141,8 @@ pub enum ConfigError {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LogConfig {
-    /// A `tracing` filter such as `info` or `info,hopmail_queue::smtp=debug`. `RUST_LOG` and `-v`
+    /// A `tracing` filter such as `info` or `info,hopmail_queue::smtp=debug`. A bare `debug` or
+    /// `trace` applies to hopmail's crates only, dependencies stay at `info`. `RUST_LOG` and `-v`
     /// override it.
     pub level: String,
     /// `json` (one object per line, for collectors) or `pretty` (for a terminal).

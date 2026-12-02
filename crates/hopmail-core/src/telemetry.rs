@@ -70,8 +70,10 @@ pub fn filter(log: &LogConfig, verbosity: i8) -> Result<EnvFilter, String> {
         1 => "debug".to_owned(),
         _ => "trace".to_owned(),
     };
-    // Dependencies are noisy at debug and below; keep them at info unless asked by name.
-    let base = if verbosity > 0 {
+    // Dependencies are noisy at debug and below; keep them at info unless asked by name. A full
+    // directive (`hickory_net=debug,info`) is taken as written.
+    let bare_verbose = matches!(base.trim(), "debug" | "trace");
+    let base = if bare_verbose {
         format!("info,hopmail={base},hopmail_core={base},hopmail_queue={base},hopmail_drain={base}")
     } else {
         base
@@ -210,6 +212,23 @@ mod tests {
                 .contains("hopmail_queue=debug")
         );
         assert_eq!(filter(&log, -2).unwrap().to_string(), "error");
+        let debug = LogConfig {
+            level: "debug".into(),
+            ..LogConfig::default()
+        };
+        let f = filter(&debug, 0).unwrap().to_string();
+        assert!(
+            f.contains("hopmail_drain=debug") && f.contains("info"),
+            "{f}"
+        );
+        let exact = LogConfig {
+            level: "hickory_net=debug,warn".into(),
+            ..LogConfig::default()
+        };
+        assert_eq!(
+            filter(&exact, 0).unwrap().to_string(),
+            "hickory_net=debug,warn"
+        );
         let bad = LogConfig {
             level: "info,=[".into(),
             ..LogConfig::default()

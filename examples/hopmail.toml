@@ -71,4 +71,6 @@ cert = "/etc/hopmail/tls/drain.crt"
 key = "/etc/hopmail/tls/drain.key"
 identities = ["/etc/hopmail/keys/drain.key"]
 expect_stanzas = 2
+# LMTP or SMTP. `starttls = "require"` verifies against `ca`, or the system roots; `timeout`
+# bounds each delivery (default 2m).
 deliver = { lmtp = "mail.internal.example.org:24" }

@@ -1,0 +1,50 @@
+# A whole hopmail on one machine: `mise run dev` (which runs scripts/dev.sh first).
+#
+#   SMTP in     127.0.0.1:2525    swaks --server 127.0.0.1:2525 --to shop@example.test
+#   Web UI      http://localhost:8080   (sign in through Dex's mock connector)
+#   Mailpit     http://127.0.0.1:8025   (what the drain delivered)
+#   Metrics     http://127.0.0.1:9090/metrics (queue), :9091 (drain)
+#
+# Mail to an address with no alias is refused, so make one first:
+#
+#   podman compose -f compose.dev.yaml exec queue hopmail user add me --admin
+#   podman compose -f compose.dev.yaml exec queue hopmail alias add --user local:me shop@example.test
+#
+# Host networking, so the browser, the queue and the drain all reach Dex at the same loopback
+# issuer URL. Linux only. Services run as container root, which rootless Podman maps to you, so
+# they can read the keys in .dev/.
+
+services:
+  queue:
+    build: {context: ., dockerfile: Containerfile}
+    image: localhost/hopmail:dev
+    command: [queue]
+    network_mode: host
+    user: "0:0"
+    environment: {HOPMAIL_CONFIG: /etc/hopmail/hopmail.toml}
+    volumes:
+      - ./dev/queue.toml:/etc/hopmail/hopmail.toml:ro,z
+      - ./.dev:/state:z
+    depends_on: [dex]
+
+  drain:
+    image: localhost/hopmail:dev
+    command: [drain]
+    network_mode: host
+    user: "0:0"
+    environment: {HOPMAIL_CONFIG: /etc/hopmail/hopmail.toml}
+    volumes:
+      - ./dev/drain.toml:/etc/hopmail/hopmail.toml:ro,z
+      - ./.dev:/state:z
+    depends_on: [queue, mailpit]
+
+  dex:
+    image: docker.io/dexidp/dex:v2.44.0@sha256:5d0656fce7d453c0e3b2706abf40c0d0ce5b371fb0b73b3cf714d05f35fa5f86
+    command: [dex, serve, /etc/dex/config.yaml]
+    network_mode: host
+    volumes: [./dev/dex.yaml:/etc/dex/config.yaml:ro,z]
+
+  mailpit:
+    image: docker.io/axllent/mailpit:v1.28@sha256:c6cf0b06eb516a0b80a8a5251f945c131e6beb8396112964404f62856487f5bd
+    network_mode: host
+    environment: {MP_SMTP_BIND_ADDR: "127.0.0.1:1025", MP_UI_BIND_ADDR: "127.0.0.1:8025"}

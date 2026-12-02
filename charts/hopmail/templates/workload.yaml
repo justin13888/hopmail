@@ -1,0 +1,101 @@
+{{- $queue := eq .Values.role "queue" }}
+apiVersion: apps/v1
+kind: {{ ternary "StatefulSet" "Deployment" $queue }}
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  {{- if $queue }}
+  serviceName: {{ include "hopmail.name" . }}
+  {{- else }}
+  strategy:
+    type: RollingUpdate
+  {{- end }}
+  selector:
+    matchLabels: {{- include "hopmail.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hopmail.selector" . | nindent 8 }}
+        {{- with .Values.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      annotations:
+        checksum/config: {{ .Values.config | sha256sum }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if $queue }}
+      # In-flight SMTP sessions finish, or are told 421 to retry, before the pod goes.
+      terminationGracePeriodSeconds: 60
+      {{- end }}
+      containers:
+        - name: hopmail
+          image: {{ include "hopmail.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [{{ .Values.role | quote }}{{ range .Values.args }}, {{ . | quote }}{{ end }}]
+          env:
+            - name: HOPMAIL_CONFIG
+              value: /etc/hopmail/config/hopmail.toml
+            {{- with .Values.env }}{{ toYaml . | nindent 12 }}{{ end }}
+          ports:
+            {{- range $name, $port := .Values.ports }}
+            - name: {{ $name }}
+              containerPort: {{ $port }}
+              protocol: TCP
+            {{- end }}
+          {{- if .Values.probes.enabled }}
+          startupProbe:
+            httpGet: {path: /healthz, port: {{ .Values.probes.port }}}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: {{ .Values.probes.port }}}
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: {{ .Values.probes.port }}}
+            periodSeconds: 10
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/hopmail/config
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/hopmail
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.volumeMounts }}{{ toYaml . | nindent 12 }}{{ end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "hopmail.name" . }}
+        - name: tmp
+          emptyDir: {}
+        {{- if not (and $queue .Values.persistence.enabled) }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- with .Values.volumes }}{{ toYaml . | nindent 8 }}{{ end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if and $queue .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

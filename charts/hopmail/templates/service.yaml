@@ -1,0 +1,43 @@
+{{- if hasKey .Values.ports "smtp" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hopmail.name" . }}-smtp
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+  {{- with .Values.smtpService.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.smtpService.type }}
+  {{- if ne .Values.smtpService.type "ClusterIP" }}
+  externalTrafficPolicy: {{ .Values.smtpService.externalTrafficPolicy }}
+  {{- end }}
+  {{- with .Values.smtpService.loadBalancerClass }}
+  loadBalancerClass: {{ . }}
+  {{- end }}
+  selector: {{- include "hopmail.selector" . | nindent 4 }}
+  ports:
+    - name: smtp
+      port: 25
+      targetPort: smtp
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: {{- include "hopmail.selector" . | nindent 4 }}
+  ports:
+    {{- range $name, $port := .Values.ports }}
+    {{- if ne $name "smtp" }}
+    - name: {{ $name }}
+      port: {{ $port }}
+      targetPort: {{ $name }}
+    {{- end }}
+    {{- end }}

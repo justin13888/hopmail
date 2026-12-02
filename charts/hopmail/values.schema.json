@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["role", "config", "image", "ports"],
+  "properties": {
+    "role": { "enum": ["queue", "drain"] },
+    "config": { "type": "string", "minLength": 1, "description": "hopmail.toml, verbatim" },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "tag": { "type": "string" },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "args": { "type": "array", "items": { "type": "string" } },
+    "ports": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 65535 }
+    },
+    "probes": {
+      "type": "object",
+      "properties": { "enabled": { "type": "boolean" }, "port": { "type": "string" } }
+    },
+    "persistence": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "size": { "type": "string" },
+        "storageClassName": { "type": "string" },
+        "accessModes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "smtpService": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+        "externalTrafficPolicy": { "enum": ["Local", "Cluster"] }
+      }
+    },
+    "volumes": { "type": "array" },
+    "volumeMounts": { "type": "array" },
+    "networkPolicy": {
+      "type": "object",
+      "properties": { "enabled": { "type": "boolean" }, "ingress": { "type": "object" } }
+    },
+    "prometheusRule": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "queueAgeSeconds": { "type": "integer", "minimum": 60 }
+      }
+    }
+  }
+}

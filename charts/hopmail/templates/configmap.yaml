@@ -1,0 +1,14 @@
+{{- if not .Values.config }}
+{{- fail "set `config` to the contents of hopmail.toml" }}
+{{- end }}
+{{- if not (has .Values.role (list "queue" "drain")) }}
+{{- fail "role must be queue or drain" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+data:
+  hopmail.toml: |
+    {{- .Values.config | nindent 4 }}

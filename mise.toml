@@ -140,7 +140,7 @@ run = "podman build -f Containerfile -t localhost/hopmail:dev ."
 
 [tasks.dev]
 description = "Run queue, drain, Dex and an LMTP sink locally"
-run = "podman compose -f compose.dev.yaml up --build"
+run = ["scripts/dev.sh", "podman compose -f compose.dev.yaml up --build"]
 
 [tasks."ci:light"]
 description = "What every pull request runs"
