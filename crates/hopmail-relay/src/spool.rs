@@ -1,8 +1,11 @@
 //! The spool: one sealed file per message, plus its row in the state index.
 //!
-//! A message becomes durable in this order, and the relay answers 250 only after the last step:
+//! A message is sealed into a [`Draft`] held in memory, within the `limits.inflight_memory`
+//! budget; a message that doesn't fit goes to `spool/tmp/<id>` instead, unsynced. Most drafts are
+//! handed straight to the drain and never touch the disk. One that isn't is spilled: it becomes
+//! durable in this order, and the relay answers 250 only after the last step:
 //!
-//! 1. ciphertext streams into `spool/tmp/<id>`;
+//! 1. the ciphertext is in `spool/tmp/<id>`;
 //! 2. the file is fsynced, renamed to `spool/<id>.hop`, and the directory fsynced;
 //! 3. the index row commits (redb fsyncs).
 //!
@@ -12,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hopmail_core::config::Limits;
@@ -113,15 +117,62 @@ pub struct Spool {
     limits: Arc<Limits>,
     stats: Arc<Mutex<Stats>>,
     added: Arc<tokio::sync::Notify>,
+    memory: Arc<Budget>,
 }
 
-/// A message being written.
+/// The memory drafts may hold, all together.
+#[derive(Debug)]
+struct Budget {
+    used: AtomicU64,
+    max: u64,
+}
+
+impl Budget {
+    /// Reserves `n` bytes if they fit.
+    fn take(&self, n: u64) -> bool {
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(n).filter(|t| *t <= self.max) else {
+                return false;
+            };
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn give(&self, n: u64) {
+        self.used.fetch_sub(n, Ordering::AcqRel);
+    }
+}
+
+/// Where a draft's ciphertext is.
+#[derive(Debug)]
+enum Body {
+    Memory(Vec<u8>),
+    File(tokio::fs::File),
+}
+
+/// A message being written: in memory while it fits the budget, else in `spool/tmp/`.
 #[derive(Debug)]
 pub struct Draft {
     id: MessageId,
     path: PathBuf,
-    file: tokio::fs::File,
+    body: Body,
     written: u64,
+    memory: Arc<Budget>,
+    /// Bytes of `memory` this draft holds.
+    reserved: u64,
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        self.memory.give(self.reserved);
+    }
 }
 
 impl Draft {
@@ -130,11 +181,47 @@ impl Draft {
         self.id
     }
 
-    /// Appends ciphertext.
+    /// Appends ciphertext. Moves the draft to a file when the memory budget runs out, or when it
+    /// grows past a quarter of the budget (one large message shouldn't starve the rest).
     pub async fn write(&mut self, buf: &[u8]) -> Result<(), SpoolError> {
-        self.file.write_all(buf).await?;
-        self.written += buf.len() as u64;
+        let n = buf.len() as u64;
+        if let Body::Memory(v) = &mut self.body {
+            if self.reserved + n <= self.memory.max / 4 && self.memory.take(n) {
+                self.reserved += n;
+                v.extend_from_slice(buf);
+                self.written += n;
+                return Ok(());
+            }
+            self.move_to_file().await?;
+        }
+        if let Body::File(f) = &mut self.body {
+            f.write_all(buf).await?;
+        }
+        self.written += n;
         Ok(())
+    }
+
+    async fn move_to_file(&mut self) -> Result<(), SpoolError> {
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.path)
+            .await?;
+        if let Body::Memory(v) = &self.body {
+            f.write_all(v).await?;
+        }
+        self.body = Body::File(f);
+        self.memory.give(self.reserved);
+        self.reserved = 0;
+        Ok(())
+    }
+
+    /// The ciphertext, if it's all in memory.
+    pub fn in_memory(&self) -> Option<&[u8]> {
+        match &self.body {
+            Body::Memory(v) => Some(v),
+            Body::File(_) => None,
+        }
     }
 
     /// Bytes written so far.
@@ -147,10 +234,11 @@ impl Draft {
         self.written == 0
     }
 
-    /// Deletes the temporary file.
+    /// Discards the draft: frees its memory, or deletes its temporary file.
     pub async fn abort(self) {
-        drop(self.file);
-        if let Err(e) = tokio::fs::remove_file(&self.path).await {
+        if matches!(self.body, Body::File(_))
+            && let Err(e) = tokio::fs::remove_file(&self.path).await
+        {
             tracing::warn!(kind = hopmail_core::telemetry::kind::SPOOL_IO, error = %e, "removing an aborted draft");
         }
     }
@@ -189,6 +277,7 @@ impl Spool {
             tracing::warn!(msg = %orphan, "unindexed spool file from an interrupted write; deleting (the sender got no 250)");
             std::fs::remove_file(dir.join(format!("{orphan}.hop")))?;
         }
+        let memory_max = limits.inflight_memory.bytes();
         let this = Self {
             dir,
             tmp,
@@ -196,6 +285,10 @@ impl Spool {
             limits,
             stats: Arc::new(Mutex::new(stats)),
             added: Arc::new(tokio::sync::Notify::new()),
+            memory: Arc::new(Budget {
+                used: AtomicU64::new(0),
+                max: memory_max,
+            }),
         };
         this.update_refusing();
         Ok(this)
@@ -210,21 +303,22 @@ impl Spool {
         self.path(id)
     }
 
-    /// Starts writing a new message.
-    pub async fn begin(&self) -> Result<Draft, SpoolError> {
+    /// Starts a new message, in memory.
+    pub fn begin(&self) -> Draft {
         let id = MessageId::new();
-        let path = self.tmp.join(id.to_string());
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await?;
-        Ok(Draft {
+        Draft {
             id,
-            path,
-            file,
+            path: self.tmp.join(id.to_string()),
+            body: Body::Memory(Vec::new()),
             written: 0,
-        })
+            memory: Arc::clone(&self.memory),
+            reserved: 0,
+        }
+    }
+
+    /// Bytes of ciphertext drafts hold in memory now.
+    pub fn inflight_memory(&self) -> u64 {
+        self.memory.used.load(Ordering::Acquire)
     }
 
     /// Makes a draft durable and indexes it. On success the relay may answer 250.
@@ -234,9 +328,14 @@ impl Spool {
         rcpt_hashes: Vec<String>,
         sender_domain_hash: String,
     ) -> Result<MessageId, SpoolError> {
-        draft.file.flush().await?;
-        draft.file.sync_all().await?;
-        drop(draft.file);
+        if matches!(draft.body, Body::Memory(_)) {
+            draft.move_to_file().await?;
+        }
+        if let Body::File(f) = &mut draft.body {
+            f.flush().await?;
+            f.sync_all().await?;
+        }
+        draft.body = Body::Memory(Vec::new());
         let dest = self.path(draft.id);
         tokio::fs::rename(&draft.path, &dest).await?;
         sync_dir(&self.dir).await?;
@@ -404,7 +503,7 @@ mod tests {
     }
 
     async fn put(s: &Spool, bytes: usize, rcpt: &str, sender: &str) -> MessageId {
-        let mut d = s.begin().await.unwrap();
+        let mut d = s.begin();
         d.write(&vec![b'x'; bytes]).await.unwrap();
         s.commit(d, vec![rcpt.into()], sender.into()).await.unwrap()
     }
@@ -436,6 +535,32 @@ mod tests {
             "b.hop and tmp/"
         );
         assert!(s.open_message(b).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn drafts_stay_in_memory_within_the_budget() {
+        let limits = Limits {
+            inflight_memory: ByteSize(4_000),
+            ..Limits::default()
+        };
+        let (dir, s) = spool(limits);
+        let mut small = s.begin();
+        small.write(&[1; 500]).await.unwrap();
+        assert!(small.in_memory().is_some());
+        assert_eq!(s.inflight_memory(), 500);
+
+        // Past a quarter of the budget, a draft moves to tmp/ and gives its memory back.
+        let mut big = s.begin();
+        big.write(&[2; 900]).await.unwrap();
+        big.write(&[3; 200]).await.unwrap();
+        assert!(big.in_memory().is_none());
+        assert_eq!(s.inflight_memory(), 500);
+        assert!(dir.path().join(format!("spool/tmp/{}", big.id())).exists());
+
+        let id = s.commit(big, vec![], String::new()).await.unwrap();
+        assert_eq!(std::fs::read(s.path_of(id)).unwrap().len(), 1_100);
+        small.abort().await;
+        assert_eq!(s.inflight_memory(), 0, "freed on abort");
     }
 
     #[tokio::test]

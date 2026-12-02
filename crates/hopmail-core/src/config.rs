@@ -374,6 +374,10 @@ pub struct Limits {
     pub max_message_size: ByteSize,
     /// Spool size ceiling.
     pub max_bytes: ByteSize,
+    /// Memory for sealed messages on their way to the drain, all sessions together. A message
+    /// that doesn't fit, or would take more than a quarter of it, is written to the spool's
+    /// `tmp/` as it arrives instead.
+    pub inflight_memory: ByteSize,
     /// Spool message-count ceiling.
     pub max_messages: u64,
     /// Above this fraction of either ceiling, new mail gets 452.
@@ -401,6 +405,7 @@ impl Default for Limits {
         Self {
             max_message_size: ByteSize(25 << 20),
             max_bytes: ByteSize(4 << 30),
+            inflight_memory: ByteSize(64 << 20),
             max_messages: 50_000,
             high_water: 0.9,
             low_water: 0.8,
@@ -606,7 +611,12 @@ pub struct RelayLink {
     /// Start path MTU discovery here instead of 1200 bytes, on a path known to carry larger
     /// datagrams (e.g. 1380 inside a `WireGuard` tunnel). Unset is right almost everywhere.
     pub initial_mtu: Option<u16>,
-    /// How long the drain gets to answer for one message before it's offered again.
+    /// How long an SMTP session waits at the end of DATA for the drain to take the message.
+    /// After that, or with no drain connected, the message is fsynced to the spool and offered
+    /// later. Only the sender's wait depends on it, never safety.
+    #[serde(default = "default_handoff_timeout")]
+    pub handoff_timeout: Span,
+    /// How long the drain gets to answer for one spooled message before it's offered again.
     #[serde(default = "default_link_timeout")]
     pub timeout: Span,
     /// After the drain couldn't deliver a message, wait this long before offering it again.
@@ -614,6 +624,9 @@ pub struct RelayLink {
     pub retry_interval: Span,
 }
 
+fn default_handoff_timeout() -> Span {
+    Span(std::time::Duration::from_secs(5))
+}
 fn default_link_timeout() -> Span {
     Span(std::time::Duration::from_secs(600))
 }

@@ -1,5 +1,11 @@
-//! The relay's end of the link ([`hopmail_core::link`]): accepts the drain's connection and
-//! offers it every spooled message, oldest first, one stream each.
+//! The relay's end of the link ([`hopmail_core::link`]): accepts the drain's connection, hands
+//! it each new message at the end of DATA ([`Link::hand_over`]), and offers it every spooled
+//! message, oldest first, one stream each.
+//!
+//! At the end of DATA the session waits up to `handoff_timeout` for the drain's `durable`, and
+//! then answers 250 having written nothing. Without a link, or without an answer in time, the
+//! message is spilled to the spool and offered later; a late `durable` makes that later offer a
+//! repeat the drain recognises.
 //!
 //! A message is deleted only when the drain answers `durable`: it's fsynced in the drain's
 //! custody. Any other answer holds it back for `retry_interval`. A broken link offers it again as
@@ -41,14 +47,66 @@ pub fn prepare(cfg: &RelayLink) -> Result<quinn::ServerConfig, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Listens for the drain and offers it mail until `shutdown`.
-pub async fn serve(
-    server: quinn::ServerConfig,
-    cfg: RelayLink,
-    spool: Spool,
+/// The connection to the drain, if one is up, shared by the sessions and the offer loop.
+#[derive(Clone, Debug)]
+pub struct Link {
+    current: watch::Sender<Option<quinn::Connection>>,
+    cfg: Arc<RelayLink>,
     metrics: RelayMetrics,
+}
+
+impl Link {
+    /// No drain connected yet.
+    #[must_use]
+    pub fn new(cfg: RelayLink, metrics: RelayMetrics) -> Self {
+        Self {
+            current: watch::Sender::new(None),
+            cfg: Arc::new(cfg),
+            metrics,
+        }
+    }
+
+    /// Hands a sealed message to the drain and waits up to `handoff_timeout` for `durable`.
+    /// `Err` names why not, for `hopmail_relay_spills_total{reason}`; the caller spills it.
+    pub async fn hand_over(&self, id: MessageId, sealed: &[u8]) -> Result<(), &'static str> {
+        let Some(conn) = self.current.borrow().clone() else {
+            return Err("link_down");
+        };
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            self.cfg.handoff_timeout.get(),
+            exchange(&conn, id, sealed.len() as u64, Source::Bytes(sealed)),
+        )
+        .await;
+        self.metrics
+            .handoff_seconds
+            .observe(start.elapsed().as_secs_f64());
+        match res {
+            Ok(Ok(v)) if v.outcome == Outcome::Durable => {
+                inc(&self.metrics.handoff, &[("result", "durable")]);
+                Ok(())
+            }
+            Ok(Ok(v)) => {
+                debug!(outcome = ?v.outcome, detail = %v.detail, "the drain didn't take it at once");
+                Err("deferred")
+            }
+            Ok(Err(e)) => {
+                debug!(error = %e, "handing over failed");
+                Err("link_error")
+            }
+            Err(_) => Err("timeout"),
+        }
+    }
+}
+
+/// Listens for the drain and offers it spooled mail until `shutdown`.
+pub async fn serve(
+    link: Link,
+    server: quinn::ServerConfig,
+    spool: Spool,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let (cfg, metrics) = (Arc::clone(&link.cfg), link.metrics.clone());
     let endpoint = quinn::Endpoint::server(server, cfg.listen)
         .map_err(|e| format!("link listener {}: {e}", cfg.listen))?;
     info!(addr = %cfg.listen, "link listening");
@@ -58,9 +116,13 @@ pub async fn serve(
         .run(crate::store::Store::release_all)
         .await
         .map_err(|e| format!("clearing old leases: {e}"))?;
-    let (current, conn) = watch::channel(None);
-    let acceptor = tokio::spawn(accept(endpoint.clone(), current, metrics.clone()));
-    offer_loop(conn, Arc::new(cfg), &spool, &metrics, &mut shutdown).await;
+    let conn = link.current.subscribe();
+    let acceptor = tokio::spawn(accept(
+        endpoint.clone(),
+        link.current.clone(),
+        metrics.clone(),
+    ));
+    offer_loop(conn, cfg, &spool, &metrics, &mut shutdown).await;
     acceptor.abort();
     endpoint.close(0u32.into(), b"relay stopping");
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
@@ -182,7 +244,11 @@ async fn offer(
             i64::try_from(cfg.retry_interval.get().as_millis()).unwrap_or(i64::MAX / 2),
         )
     };
-    let res = tokio::time::timeout(cfg.timeout.get(), exchange(&conn, &spool, id, size)).await;
+    let res = async {
+        let file = spool.open_message(id).await.map_err(|e| e.to_string())?;
+        exchange(&conn, id, size, Source::File(file)).await
+    };
+    let res = tokio::time::timeout(cfg.timeout.get(), res).await;
     let verdict = match res {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
@@ -237,15 +303,20 @@ async fn offer(
     }
 }
 
+/// Where an offer's sealed bytes come from.
+enum Source<'a> {
+    File(tokio::fs::File),
+    Bytes(&'a [u8]),
+}
+
 /// Sends the offer and the sealed bytes, and reads the verdict.
 async fn exchange(
     conn: &quinn::Connection,
-    spool: &Spool,
     id: MessageId,
     size: u64,
+    src: Source<'_>,
 ) -> Result<Verdict, String> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-    let mut file = spool.open_message(id).await.map_err(|e| e.to_string())?;
     link::write_frame(
         &mut send,
         &Offer {
@@ -254,9 +325,15 @@ async fn exchange(
         },
     )
     .await?;
-    let sent = tokio::io::copy(&mut file, &mut send)
-        .await
-        .map_err(|e| e.to_string())?;
+    let sent = match src {
+        Source::File(mut f) => tokio::io::copy(&mut f, &mut send)
+            .await
+            .map_err(|e| e.to_string())?,
+        Source::Bytes(b) => {
+            send.write_all(b).await.map_err(|e| e.to_string())?;
+            b.len() as u64
+        }
+    };
     if sent != size {
         return Err(format!(
             "the spool file holds {sent} bytes, the index says {size}"

@@ -19,17 +19,23 @@ session: SMTP session {
   style: {fill: "#fff7ed"; stroke: "#fdba74"}
   s -> q: "EHLO, STARTTLS, MAIL FROM, RCPT TO"
   q -> s: "250, or 4xx/5xx refused in session" {style.stroke-dash: 3}
-  s -> q: "DATA, streamed and sealed chunk by chunk"
-  q -> q: "SPF, DKIM, DMARC, ARC · limits · fsync ciphertext"
+  s -> q: "DATA, sealed chunk by chunk, held in memory"
+  q -> q: "SPF, DKIM, DMARC, ARC · limits"
+  q -> d: "offer the sealed message over the link"
+  d -> d: "fsync into custody"
+  d -> q: "durable" {style.stroke-dash: 3}
   q -> s: "250 queued" {style.stroke-dash: 3}
 }
 
-handoff: Handoff, over the link the drain keeps open {
+spill: "No drain, or no answer in 5s" {
+  style: {fill: "#fff7ed"; stroke: "#fdba74"}
+  q -> q: "fsync to the spool, then 250; offered again once the drain is there"
+}
+
+delivery: Delivery, at the drain's pace {
   style: {fill: "#ecfdf5"; stroke: "#6ee7b7"}
-  q -> d: "new stream: offer, sealed message"
   d -> d: "open seal · check key pinning"
-  d -> m: "LMTP or SMTP delivery"
+  d -> m: "LMTP or SMTP, per recipient"
   m -> d: "250" {style.stroke-dash: 3}
-  d -> q: "delivered" {style.stroke-dash: 3}
-  q -> q: "delete ciphertext"
+  d -> d: "record the recipient · delete once all have it"
 }

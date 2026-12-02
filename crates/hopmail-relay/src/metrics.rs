@@ -51,6 +51,13 @@ pub struct RelayMetrics {
     pub handoff: Counters,
     /// `hopmail_relay_link_up`: 1 while a drain is connected.
     pub link_up: Gauge,
+    /// `hopmail_relay_handoff_seconds`: end of DATA to the drain's answer, or giving up.
+    pub handoff_seconds: Histogram,
+    /// `hopmail_relay_spills_total{reason}`: messages written to the spool instead of handed
+    /// over: `link_down`, `timeout`, `deferred`, `link_error`, `memory` (too large for memory).
+    pub spills: Counters,
+    /// `hopmail_relay_inflight_memory_bytes`: sealed bytes held in memory by sessions.
+    pub inflight_memory: Gauge,
     /// `hopmail_errors_total{kind}`: the `kind` of every logged error.
     pub errors: Counters,
     /// `hopmail_relay_aliases_created_total{via}`.
@@ -76,6 +83,11 @@ impl RelayMetrics {
             queue_oldest_seconds: Gauge::default(),
             handoff: Counters::default(),
             link_up: Gauge::default(),
+            handoff_seconds: Histogram::new([
+                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+            ]),
+            spills: Counters::default(),
+            inflight_memory: Gauge::default(),
             errors: Counters::default(),
             aliases_created: Counters::default(),
         };
@@ -153,6 +165,21 @@ impl RelayMetrics {
             "hopmail_relay_link_up",
             "1 while a drain is connected",
             m.link_up.clone(),
+        );
+        r.register(
+            "hopmail_relay_handoff_seconds",
+            "End of DATA to the drain's answer",
+            m.handoff_seconds.clone(),
+        );
+        r.register(
+            "hopmail_relay_spills",
+            "Messages spooled instead of handed straight to the drain, by reason",
+            m.spills.clone(),
+        );
+        r.register(
+            "hopmail_relay_inflight_memory_bytes",
+            "Sealed bytes held in memory by sessions",
+            m.inflight_memory.clone(),
         );
         r.register("hopmail_errors", "Logged errors, by kind", m.errors.clone());
         r.register(

@@ -340,9 +340,20 @@ async fn handoff_over_the_link() {
     );
     wait_until("the spool is empty", || spool.usage().messages == 0).await;
 
-    // With the link up, a new message goes straight through.
+    // With the link up, a new message is handed over before the 250, and never spooled.
     let reply = send(w.smtp, "shop@example.org", "Subject: next\r\n\r\nbody").await;
     assert!(reply.starts_with("250"), "{reply}");
+    assert_eq!(spool.usage().messages, 0, "not spooled");
+    let spooled = std::fs::read_dir(w.p("data/spool"))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name() != "tmp")
+        .count();
+    assert_eq!(spooled, 0, "no spool file");
+    assert_eq!(
+        std::fs::read_dir(w.p("data/spool/tmp")).unwrap().count(),
+        0,
+        "no draft file"
+    );
     let (_, msg) = w.delivered().await;
     assert!(msg.contains("Subject: next"), "{msg}");
     wait_until("the spool is empty", || spool.usage().messages == 0).await;

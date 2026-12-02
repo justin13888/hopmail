@@ -109,7 +109,8 @@ pub async fn run(
         warn!("relay.tls is unset: STARTTLS isn't offered and mail arrives in the clear");
         None
     };
-    let link = crate::link::prepare(&cfg.link)?;
+    let link_server = crate::link::prepare(&cfg.link)?;
+    let link = crate::link::Link::new(cfg.link.clone(), parts.metrics.clone());
     let ctx = Arc::new(Context {
         cfg: Arc::clone(&cfg),
         spool: parts.spool.clone(),
@@ -120,6 +121,7 @@ pub async fn run(
         hash,
         seal: parts.seal.clone(),
         tls,
+        link: Some(link.clone()),
     });
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -135,13 +137,8 @@ pub async fn run(
         });
     }
     {
-        let (spool, metrics, stop, lc) = (
-            parts.spool.clone(),
-            parts.metrics.clone(),
-            shutdown.clone(),
-            cfg.link.clone(),
-        );
-        tasks.spawn(async move { crate::link::serve(link, lc, spool, metrics, stop).await });
+        let (spool, stop) = (parts.spool.clone(), shutdown.clone());
+        tasks.spawn(async move { crate::link::serve(link, link_server, spool, stop).await });
     }
     if let Some(api) = &cfg.api {
         let (parts, stop, api) = (parts.clone(), shutdown.clone(), api.clone());
@@ -230,6 +227,10 @@ async fn housekeeping(parts: Parts, healthy: Arc<AtomicBool>, mut shutdown: watc
         match parts.spool.usage_with_oldest().await {
             Ok(u) => {
                 parts.metrics.observe_usage(&u, now);
+                parts
+                    .metrics
+                    .inflight_memory
+                    .set(i64::try_from(parts.spool.inflight_memory()).unwrap_or(i64::MAX));
                 let max_age =
                     i64::try_from(parts.cfg.limits.max_age.get().as_millis()).unwrap_or(i64::MAX);
                 if let Some(a) = u.oldest_arrival

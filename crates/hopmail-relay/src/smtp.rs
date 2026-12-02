@@ -52,6 +52,8 @@ pub struct Context {
     pub seal: Recipients,
     /// STARTTLS, if configured.
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// The drain, to hand new messages to. `None` spools every message (tests).
+    pub link: Option<crate::link::Link>,
 }
 
 impl std::fmt::Debug for Context {
@@ -568,11 +570,11 @@ impl Session {
             }
             Request::Mail { from } => self.mail(from).await,
             Request::Rcpt { to } => self.rcpt(&to.address).await,
-            Request::Data => return self.data(false, 0, false).await,
+            Request::Data => return self.data(false, 0, false),
             Request::Bdat {
                 chunk_size,
                 is_last,
-            } => return self.data(true, chunk_size, is_last).await,
+            } => return self.data(true, chunk_size, is_last),
             Request::Rset => {
                 self.reset().await;
                 reply(&mut self.out, 250, "2.0.0", "Reset");
@@ -844,7 +846,7 @@ impl Session {
         reply(&mut self.out, 250, "2.1.5", "Recipient OK");
     }
 
-    async fn data(&mut self, bdat: bool, chunk: usize, last: bool) -> Option<Phase> {
+    fn data(&mut self, bdat: bool, chunk: usize, last: bool) -> Option<Phase> {
         let ready = self.tx.as_ref().is_some_and(|t| !t.rcpts.is_empty());
         if !ready {
             if bdat {
@@ -864,15 +866,7 @@ impl Session {
                     return bdat.then(|| Phase::BdatDiscard(BdatReceiver::new(chunk, last)));
                 }
             };
-            match self.ctx.spool.begin().await {
-                Ok(d) => self.draft = Some(d),
-                Err(e) => {
-                    self.ctx.metrics.error(kind::SPOOL_IO);
-                    tracing::error!(kind = kind::SPOOL_IO, error = %e, "can't start a spool file");
-                    self.refuse("data", 451, "4.3.0", "Temporary local problem", "spool");
-                    return bdat.then(|| Phase::BdatDiscard(BdatReceiver::new(chunk, last)));
-                }
-            }
+            self.draft = Some(self.ctx.spool.begin());
             self.body = Some(Body {
                 sealer,
                 auth: Accumulator::new(),
@@ -1092,10 +1086,26 @@ impl Session {
         let id = draft.id();
         let span = tracing::info_span!("message", msg = %id);
         async {
+            if let Some(link) = self.ctx.link.clone() {
+                let handed = match draft.in_memory() {
+                    Some(sealed) => link.hand_over(id, sealed).await,
+                    None => Err("memory"),
+                };
+                match handed {
+                    Ok(()) => {
+                        draft.abort().await;
+                        self.accepted(&tx, size).await;
+                        info!(size, rcpts = tx.rcpts.len(), "handed to the drain");
+                        reply(&mut self.out, 250, "2.0.0", &format!("Queued as {id}"));
+                        return;
+                    }
+                    Err(reason) => inc(&self.ctx.metrics.spills, &[("reason", reason)]),
+                }
+            }
             match self.ctx.spool.commit(draft, hashes, tx.sender_domain_hash.clone()).await {
                 Ok(id) => {
                     self.accepted(&tx, size).await;
-                    info!(size, rcpts = tx.rcpts.len(), "queued");
+                    info!(size, rcpts = tx.rcpts.len(), "spooled");
                     reply(&mut self.out, 250, "2.0.0", &format!("Queued as {id}"));
                 }
                 Err(e) => {

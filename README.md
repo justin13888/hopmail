@@ -36,19 +36,19 @@ The drain dials out, so the private site needs no open port.
 
 ### One message, start to finish
 
-![Sequence: the sender's session ends with 250 only after the sealed message is fsynced; over the link, the relay offers it to the drain, which opens it, delivers it and answers delivered, and only then does the relay delete it.](docs/diagrams/message-flow.svg)
+![Sequence: at the end of DATA the relay offers the sealed message to the drain, which fsyncs it into custody and answers durable, and only then does the sender get 250; without a drain or an answer in time, the relay fsyncs it to its spool instead and offers it later. The drain then opens and delivers it at its own pace.](docs/diagrams/message-flow.svg)
 
 ## Guarantees
 
-- **`250` means durable.** The relay answers `250` only after the sealed message is on disk and fsynced, file and directory. A crash before then leaves no file, and the sender retries.
-- **Plaintext never touches the relay's disk.** The message is sealed while it streams in. Envelope addresses and authentication results go inside the seal. On disk outside the seal: an internal id, size, arrival time, a keyed hash of each recipient and of the sender's domain, and the counters the limits need.
+- **`250` means durable.** The relay answers `250` only once the sealed message is fsynced, file and directory, somewhere: in the drain's custody, or, when the drain doesn't take it within `link.handoff_timeout`, in the relay's own spool. A crash before then leaves nothing, and the sender retries.
+- **Plaintext never touches the relay's disk, and usually nothing does.** The message is sealed while it streams in, held in memory, and handed to the drain at the end of DATA; the relay writes it only when the drain is away or slow. Envelope addresses and authentication results go inside the seal. On disk outside the seal: an internal id, size, arrival time, a keyed hash of each recipient and of the sender's domain, and the counters the limits need.
 - **Always on disk somewhere.** The relay deletes a message only when the drain answers `durable`: it's fsynced in the drain's custody, still sealed. The drain deletes it only after the mail server accepted it for every recipient. A broken link, or no answer within `link.timeout`, and the relay offers it again; the drain recognises a repeat.
 - **At-least-once.** Each recipient the mail server accepts is recorded before the next is tried, so a crash re-delivers at most to the recipient in hand. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
 - **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise.
 
 ## The link
 
-The drain dials the relay over QUIC and keeps the connection up; the relay offers each spooled message on its own stream, so one slow message never holds up the rest. Each side has an Ed25519 link key and pins the other's public key (raw public keys, RFC 7250): no certificates, no CA, and a peer with any other key fails the handshake. The cryptography is fixed: TLS 1.3 with `TLS_AES_256_GCM_SHA384`, post-quantum hybrid key exchange `X25519MLKEM768`, Ed25519 signatures.
+The drain dials the relay over QUIC and keeps the connection up; the relay hands over each new message, and each spooled one, on its own stream, so one slow message never holds up the rest. Each side has an Ed25519 link key and pins the other's public key (raw public keys, RFC 7250): no certificates, no CA, and a peer with any other key fails the handshake. The cryptography is fixed: TLS 1.3 with `TLS_AES_256_GCM_SHA384`, post-quantum hybrid key exchange `X25519MLKEM768`, Ed25519 signatures.
 
 The link key only proves who is talking; it can't open mail. Whoever steals the relay's key can pose as the relay to the drain, and whoever steals the drain's can receive sealed mail, still unopenable without the sealing key.
 
@@ -247,7 +247,9 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `high_water`, `low_water` | `0.9`, `0.8` | `per_source.rate` | `20/min` |
 | `share.per_recipient` | `0.25` | `max_recipients` | `50` |
 | `share.per_sender_domain` | `0.25` | `max_unknown_recipients` | `10` per hour |
-| `idle_timeout` | `5m` | | |
+| `idle_timeout` | `5m` | `inflight_memory` | `64MiB` |
+
+`inflight_memory` is what sessions may hold, together, of sealed messages on their way to the drain; a message that doesn't fit, or would take over a quarter of it, is written to the spool's `tmp/` as it arrives.
 
 **`[[relay.class]]`**: `name`, `kind = "handoff"`, and `require.spf_domain` and/or `require.dkim_domain`; either passing is enough.
 
@@ -274,7 +276,8 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `key` | required | The relay's link key; `hopmail-relay link-key` makes one |
 | `drain_key` | required | The drain's link public key, `ed25519:…` |
 | `initial_mtu` | unset | See [the link](#the-link) |
-| `timeout` | `10m` | How long the drain gets to answer for a message before it's held back and offered again |
+| `handoff_timeout` | `5s` | How long the session waits at the end of DATA for the drain to take a message before spooling it. Only the sender's wait depends on it |
+| `timeout` | `10m` | How long the drain gets to answer for a spooled message before it's held back and offered again |
 | `retry_interval` | `1m` | How long a message the drain didn't deliver waits before it's offered again |
 
 **`[drain]`**
@@ -329,6 +332,7 @@ The user, alias, token and status commands talk to the running relay through `da
 | `hopmail_drain_custody_oldest_seconds > 3600` | Something in custody isn't getting delivered | `hopmail_drain_messages_total` by `result`, and the drain's logs |
 | `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays in custody | The drain logs downstream's reply |
 | `hopmail_drain_messages_total{result="unopenable"}` | A message the drain can't open, or sealed to an extra key (`kind="pinning"`) | Treat pinning as a possible relay compromise |
+| `rate(hopmail_relay_spills_total[15m]) > 0` with the link up | The drain is slow to take custody; senders wait up to `handoff_timeout` | `hopmail_relay_handoff_seconds`, and the drain's disk |
 
 The charts' `prometheusRule` installs the first six, and `hopmail_relay_link_up == 0` for 15m. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
 
