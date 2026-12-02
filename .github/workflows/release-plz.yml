@@ -1,3 +1,4 @@
+# Off until the repository variable HOPMAIL_RELEASES is `true` (CONTRIBUTING.md).
 # On every push to master: open or update the release pull request, and when that pull request
 # has merged, publish the crates and push the `v*` tag (which starts release.yml).
 #
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   pr:
-    if: github.repository_owner == 'justin13888'
+    if: github.repository_owner == 'justin13888' && vars.HOPMAIL_RELEASES == 'true'
     runs-on: ubuntu-24.04
     steps:
       - id: app
@@ -43,7 +44,7 @@ jobs:
         run: release-plz release-pr --git-token "$GITHUB_TOKEN"
 
   release:
-    if: github.repository_owner == 'justin13888'
+    if: github.repository_owner == 'justin13888' && vars.HOPMAIL_RELEASES == 'true'
     runs-on: ubuntu-24.04
     environment: crates-io
     permissions:

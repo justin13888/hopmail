@@ -45,12 +45,10 @@ Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` 
 
 Versions: `0.1.0-alpha.N` while [STABILIZATION.md](STABILIZATION.md) stage 1 runs (release-plz bumps `N`), then `0.1.0`. To leave alpha, run `release-plz set-version hopmail@0.1.0 hopmail-core@0.1.0 hopmail-queue@0.1.0 hopmail-drain@0.1.0` on the release branch.
 
-### One-time repository setup
+### Before the first release
 
-1. **A GitHub App** for release-plz. Pull requests and tags made with the default `GITHUB_TOKEN` start no workflows, so CI wouldn't run on release pull requests and tags wouldn't release.
-   - Create it under the owner's settings → Developer settings → GitHub Apps, with no webhook and repository permissions **Contents: read and write** and **Pull requests: read and write**.
-   - Install it on this repository only.
-   - Add repository secrets `HOPMAIL_APP_ID` (the App ID) and `HOPMAIL_APP_PRIVATE_KEY` (a generated private key, the whole PEM).
-2. **crates.io**: publish each crate once by hand, in order `hopmail-core`, `hopmail-queue`, `hopmail-drain`, `hopmail`. Then add a trusted publisher on crates.io for each (this repository, workflow `release-plz.yml`, environment `crates-io`), and create that environment here. No registry token is stored.
+Releases are off: release-plz runs only when the repository variable `HOPMAIL_RELEASES` is `true`. To turn them on:
+
+1. **crates.io**: publish each crate once by hand, in order `hopmail-core`, `hopmail-queue`, `hopmail-drain`, `hopmail`. Then add a trusted publisher on crates.io for each (this repository, workflow `release-plz.yml`, environment `crates-io`), and create that environment here. No registry token is stored.
+2. Set `HOPMAIL_RELEASES` to `true`.
 3. **Packages**: after the first release, set the `hopmail` image and `charts/hopmail` packages on GHCR to public and link them to this repository.
-4. **Branch protection on master**: require `ci-success`, allow squash merging only, and enable private vulnerability reporting.
