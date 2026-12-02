@@ -229,16 +229,16 @@ pub async fn run(
         });
     }
     if let Some(addr) = ops {
-        let spool = parts.spool.clone();
+        // Ready means able to serve. Not "below high water": that's answered in-session with
+        // 452, and an unready pod leaves its Service, which would also cut off the drain API,
+        // the one thing that empties a full queue.
         let healthy = Arc::clone(&healthy);
         let ready: hopmail_core::ops::ReadyCheck = Arc::new(move || {
-            if !healthy.load(Ordering::Relaxed) {
-                return Err("spool not writable".into());
+            if healthy.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err("spool not writable".into())
             }
-            if spool.usage().refusing {
-                return Err("queue above high water".into());
-            }
-            Ok(())
         });
         let mut stop = shutdown.clone();
         let registry = Arc::new(registry);
