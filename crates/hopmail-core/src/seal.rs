@@ -14,14 +14,14 @@
 //! (ML-KEM-768 + X25519, stanza tag `mlkem768x25519`). With `[queue.seal] none = true` the frame
 //! is stored as-is.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use age::secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
 use crate::id::MessageId;
+use crate::secret::{SecretString, SecretVec, Zeroizing};
 
 const HEAD: &[u8; 8] = b"HOPMAIL1";
 const TAIL: &[u8; 8] = b"HOPMEND1";
@@ -29,8 +29,9 @@ const AGE_MAGIC: &[u8] = b"age-encryption.org/v1";
 /// The age stanza tag of a post-quantum hybrid recipient.
 pub const PQ_TAG: &str = "mlkem768x25519";
 
-/// Everything the queue knows about a message besides its bytes. Sealed with it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Everything the relay knows about a message besides its bytes. Sealed with it. Its `Debug`
+/// shows only the id and counts: the rest is what sealing protects.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     /// Stable id; becomes the `X-Hopmail-Id` header.
     pub id: MessageId,
@@ -54,8 +55,17 @@ pub struct Meta {
     pub handoff: Option<String>,
 }
 
-/// An accepted recipient.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+impl std::fmt::Debug for Meta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meta")
+            .field("id", &self.id)
+            .field("recipients", &self.recipients.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An accepted recipient. Its `Debug` shows nothing but the state.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SealedRecipient {
     /// The address the sender used.
     pub original: String,
@@ -65,6 +75,14 @@ pub struct SealedRecipient {
     pub state: String,
     /// The alias's site note, if any.
     pub note: Option<String>,
+}
+
+impl std::fmt::Debug for SealedRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedRecipient")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A set of recipients to seal to, or none.
@@ -263,13 +281,13 @@ impl std::fmt::Debug for Opener {
     }
 }
 
-/// An opened message.
+/// An opened message. The plaintext is zeroed when it's dropped.
 #[derive(Debug)]
 pub struct Opened {
     /// The sealed metadata.
     pub meta: Meta,
     /// The message exactly as received.
-    pub message: Vec<u8>,
+    pub message: SecretVec,
 }
 
 impl Opener {
@@ -279,8 +297,10 @@ impl Opener {
         let mut identities = Vec::new();
         for p in paths {
             let p = p.as_ref();
-            let text = std::fs::read_to_string(p)
-                .map_err(|e| SealError::Key(format!("reading {}: {e}", p.display())))?;
+            let text = Zeroizing::new(
+                std::fs::read_to_string(p)
+                    .map_err(|e| SealError::Key(format!("reading {}: {e}", p.display())))?,
+            );
             for line in text
                 .lines()
                 .map(str::trim)
@@ -328,10 +348,9 @@ impl Opener {
                 .decrypt(ids)
                 .map_err(|e| SealError::Open(e.to_string()))?;
             self.check_pinning(&recorder.0.lock().expect("recorder lock is never poisoned"))?;
-            let mut out = Vec::with_capacity(sealed.len());
-            reader
-                .read_to_end(&mut out)
-                .map_err(|e| SealError::Open(e.to_string()))?;
+            // The plaintext is never longer than the ciphertext, so this never reallocates.
+            let mut out = SecretVec::with_capacity(sealed.len());
+            std::io::copy(&mut reader, &mut out).map_err(|e| SealError::Open(e.to_string()))?;
             out
         } else if sealed.starts_with(HEAD) {
             if self.expect_stanzas != 0 {
@@ -339,11 +358,13 @@ impl Opener {
                     "message is plaintext but the drain expects sealed messages".into(),
                 ));
             }
-            sealed.to_vec()
+            let mut out = SecretVec::with_capacity(sealed.len());
+            out.extend_from_slice(sealed);
+            out
         } else {
             return Err(SealError::Open("not a hopmail frame".into()));
         };
-        parse_frame(frame)
+        parse_frame(&frame)
     }
 
     fn check_pinning(&self, stanzas: &[(String, usize)]) -> Result<(), SealError> {
@@ -355,7 +376,7 @@ impl Opener {
             .collect();
         if stanzas.len() != self.expect_stanzas {
             return Err(SealError::Pinning(format!(
-                "sealed to {} keys, expected {}: the queue may be sealing to a key it shouldn't",
+                "sealed to {} keys, expected {}: the relay may be sealing to a key it shouldn't",
                 stanzas.len(),
                 self.expect_stanzas
             )));
@@ -391,7 +412,7 @@ impl age::Identity for StanzaRecorder {
     }
 }
 
-fn parse_frame(mut frame: Vec<u8>) -> Result<Opened, SealError> {
+fn parse_frame(frame: &SecretVec) -> Result<Opened, SealError> {
     let bad = || SealError::Open("truncated or malformed frame".into());
     if frame.len() < HEAD.len() + 4 + TAIL.len()
         || !frame.starts_with(HEAD)
@@ -409,18 +430,15 @@ fn parse_frame(mut frame: Vec<u8>) -> Result<Opened, SealError> {
         .ok_or_else(bad)?;
     let meta: Meta = serde_json::from_slice(&frame[meta_start..meta_end])
         .map_err(|e| SealError::Open(format!("metadata: {e}")))?;
-    frame.truncate(meta_start);
-    frame.drain(..HEAD.len());
-    Ok(Opened {
-        meta,
-        message: frame,
-    })
+    let mut message = SecretVec::with_capacity(meta_start - HEAD.len());
+    message.extend_from_slice(&frame[HEAD.len()..meta_start]);
+    Ok(Opened { meta, message })
 }
 
 /// A new identity and its public recipient, in age's text form.
 pub struct Keypair {
     /// `AGE-SECRET-KEY-PQ-1…`
-    pub identity: String,
+    pub identity: SecretString,
     /// `age1pq1…`
     pub recipient: String,
 }
@@ -429,7 +447,7 @@ pub struct Keypair {
 pub fn generate() -> Keypair {
     let id = age::pq::Identity::generate();
     Keypair {
-        identity: id.to_string().expose_secret().to_owned(),
+        identity: id.to_string(),
         recipient: id.to_public().to_string(),
     }
 }
@@ -470,6 +488,7 @@ impl SealError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secret::ExposeSecret as _;
 
     fn meta() -> Meta {
         Meta {
@@ -519,7 +538,7 @@ mod tests {
         let recovery = ids.pop().unwrap();
         for id in [recovery, ids.pop().unwrap()] {
             let opened = Opener::new(vec![id], 2).unwrap().open(&sealed).unwrap();
-            assert_eq!(opened.message, msg);
+            assert_eq!(opened.message.as_slice(), msg.as_slice());
             assert_eq!(opened.meta, m);
         }
     }
@@ -555,7 +574,8 @@ mod tests {
                 .unwrap()
                 .open(&sealed)
                 .unwrap()
-                .message,
+                .message
+                .as_slice(),
             b"hello\r\n"
         );
         let (ids, _) = keys(1);
@@ -579,9 +599,34 @@ mod tests {
     }
 
     #[test]
+    fn debug_never_shows_contents() {
+        let m = meta();
+        let shown = format!("{m:?}");
+        assert!(shown.contains("recipients: 1"), "{shown}");
+        for secret in [
+            &m.mail_from,
+            &m.recipients[0].original,
+            &m.client_ip,
+            &m.helo,
+        ] {
+            assert!(!shown.contains(secret.as_str()), "{shown}");
+        }
+        let opened = Opened {
+            meta: m,
+            message: SecretVec::from_vec(b"Subject: private".to_vec()),
+        };
+        assert!(!format!("{opened:?}").contains("private"));
+        assert!(!format!("{:?}", generate().identity).contains("AGE-SECRET"));
+    }
+
+    #[test]
     fn keypair_parses() {
         let kp = generate();
-        assert!(kp.identity.starts_with("AGE-SECRET-KEY-PQ-1"));
+        assert!(
+            kp.identity
+                .expose_secret()
+                .starts_with("AGE-SECRET-KEY-PQ-1")
+        );
         assert!(Recipients::load(&[kp.recipient]).is_ok());
     }
 }

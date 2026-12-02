@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hopmail_core::config::{DrainConfig, DrainFile, RelayConfig, RelayFile};
+use hopmail_core::secret::ExposeSecret as _;
 use hopmail_relay::aliases::NewAlias;
 use hopmail_relay::model::{AliasState, User};
 use hopmail_relay::spool::Spool;
@@ -180,7 +181,11 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         pki(dir.path());
         let kp = hopmail_core::seal::generate();
-        std::fs::write(dir.path().join("drain.key"), format!("{}\n", kp.identity)).unwrap();
+        std::fs::write(
+            dir.path().join("drain.key"),
+            format!("{}\n", kp.identity.expose_secret()),
+        )
+        .unwrap();
         let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sink_addr = sink.local_addr().unwrap();
         let (tx, delivered) = mpsc::unbounded_channel();

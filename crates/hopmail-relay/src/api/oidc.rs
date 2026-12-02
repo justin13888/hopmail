@@ -9,6 +9,7 @@
 //! A sign-in is bound to the browser that started it by a short-lived `SameSite=Lax` cookie
 //! holding the `state`, so a callback URL can't be replayed in someone else's browser.
 
+use hopmail_core::secret::{ExposeSecret as _, SecretString, Zeroizing};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,7 +48,7 @@ struct Discovery {
 /// mail) while the provider is down.
 pub struct Oidc {
     cfg: OidcConfig,
-    secret: String,
+    secret: SecretString,
     redirect_uri: String,
     http: reqwest::Client,
     discovery: OnceCell<Discovery>,
@@ -64,15 +65,15 @@ impl std::fmt::Debug for Oidc {
 impl Oidc {
     /// Reads the client secret and builds the HTTP client.
     pub fn new(cfg: &OidcConfig, public_url: &str) -> Result<Self, String> {
-        let secret = std::fs::read_to_string(&cfg.client_secret_file)
-            .map_err(|e| {
+        let file = Zeroizing::new(std::fs::read_to_string(&cfg.client_secret_file).map_err(
+            |e| {
                 format!(
-                    "queue.api.oidc.client_secret_file {}: {e}",
+                    "relay.api.oidc.client_secret_file {}: {e}",
                     cfg.client_secret_file.display()
                 )
-            })?
-            .trim()
-            .to_owned();
+            },
+        )?);
+        let secret = SecretString::from(file.trim());
 
         let tls = rustls::ClientConfig::builder_with_provider(hopmail_core::tls::provider())
             .with_safe_default_protocol_versions()
@@ -346,7 +347,7 @@ pub(super) async fn callback(
     let resp = o
         .http
         .post(&d.token_endpoint)
-        .basic_auth(&o.cfg.client_id, Some(&o.secret))
+        .basic_auth(&o.cfg.client_id, Some(o.secret.expose_secret()))
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", &code),

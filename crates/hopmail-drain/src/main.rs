@@ -59,6 +59,10 @@ enum ConfigCmd {
 }
 
 fn main() -> ExitCode {
+    if let Err(e) = hopmail_core::harden::process() {
+        hopmail_core::cli::err("hopmail-drain", &e);
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
     let verbosity = hopmail_core::cli::verbosity(cli.verbose, cli.quiet);
     match run(cli, verbosity) {
@@ -77,8 +81,12 @@ fn load(path: &Path) -> Result<DrainFile, String> {
 fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
     match cli.cmd {
         Cmd::Keygen { out: path } => {
+            use hopmail_core::secret::{ExposeSecret as _, SecretVec};
             let kp = hopmail_core::seal::generate();
-            hopmail_core::cli::write_private(&path, format!("{}\n", kp.identity).as_bytes())
+            let mut file = SecretVec::with_capacity(kp.identity.expose_secret().len() + 1);
+            file.extend_from_slice(kp.identity.expose_secret().as_bytes());
+            file.extend_from_slice(b"\n");
+            hopmail_core::cli::write_private(&path, &file)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             out(&kp.recipient);
             Ok(())
@@ -94,12 +102,17 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
             out("drain: ok");
             Ok(())
         }
-        Cmd::Run => serve(load(&cli.config)?, verbosity),
+        Cmd::Run => serve(&cli.config, load(&cli.config)?, verbosity),
     }
 }
 
-fn serve(cfg: DrainFile, verbosity: i8) -> Result<(), String> {
+fn serve(path: &Path, cfg: DrainFile, verbosity: i8) -> Result<(), String> {
     let d = cfg.drain.clone();
+    // Before the runtime starts any thread, so every thread is inside the sandbox.
+    let sandbox = match cfg.sandbox.build(path, &d.files(), &[]) {
+        Some(sb) => sb.apply()?,
+        None => hopmail_core::harden::SandboxStatus::Off,
+    };
     let rt = hopmail_core::cli::runtime()?;
     rt.block_on(async move {
         let _guard =
@@ -108,6 +121,7 @@ fn serve(cfg: DrainFile, verbosity: i8) -> Result<(), String> {
             version = env!("CARGO_PKG_VERSION"),
             "hopmail drain starting"
         );
+        hopmail_core::harden::report(sandbox);
         let mut registry = prometheus_client::registry::Registry::default();
         hopmail_core::ops::register_build_info(&mut registry);
         let (proc, metrics) = hopmail_drain::run::prepare(&d, &mut registry)?;

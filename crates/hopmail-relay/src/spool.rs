@@ -318,13 +318,13 @@ impl Spool {
                     kind = hopmail_core::telemetry::kind::QUEUE_FULL,
                     bytes = s.bytes,
                     messages = s.messages,
-                    "queue above high water; refusing new mail with 452"
+                    "spool above high water; refusing new mail with 452"
                 );
             } else {
                 tracing::info!(
                     bytes = s.bytes,
                     messages = s.messages,
-                    "queue below low water; accepting again"
+                    "spool below low water; accepting again"
                 );
             }
         }

@@ -61,7 +61,7 @@ pub async fn run(
             }
             Err(e) => {
                 metrics.error(kind::HANDOFF);
-                warn!(kind = kind::HANDOFF, error = %e, retry_in = ?backoff, "can't reach the queue");
+                warn!(kind = kind::HANDOFF, error = %e, retry_in = ?backoff, "can't reach the relay");
                 if sleep_or_stop(&mut shutdown, backoff).await {
                     return;
                 }

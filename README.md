@@ -167,7 +167,9 @@ Residual: TLS between senders and the queue is only as post-quantum as the sende
 | Helm charts | `oci://ghcr.io/justin13888/charts/hopmail-relay` and `…/hopmail-drain` |
 | From source | `cargo install hopmail-relay --locked`, `cargo install hopmail-drain --locked` |
 
-**Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the images are distroless (glibc, CA certificates, no shell) and runs as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The queue's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
+**Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the images are distroless (glibc, CA certificates, no shell) and run as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The relay's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
+
+**Hardening.** Both binaries turn off core dumps and make themselves undumpable before reading a key, abort on panic (logging where, never what), and confine themselves with Landlock (Linux 5.13+) to their own files and `data_dir`. Plaintext and keys in memory are zeroed when dropped. Run hosts without swap: memory hopmail can't reach (a dependency's buffers, the kernel's) could otherwise be paged to disk.
 
 ### Quickstart
 
@@ -203,7 +205,7 @@ The relay runs as a one-replica StatefulSet with its `data_dir` on a volume, SMT
 
 One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml` unless `-c` or `HOPMAIL_CONFIG` says otherwise. Unknown keys are errors. Durations are like `30s`, `5m`, `7d`; sizes like `25MiB`; rates like `20/min`. [`examples/`](examples) has every table.
 
-**`[log]`, `[telemetry]`** (both)
+**`[log]`, `[telemetry]`, `[sandbox]`** (both)
 
 | Key | Default | |
 | --- | --- | --- |
@@ -212,6 +214,8 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `telemetry.listen` | off | `/metrics`, `/healthz`, `/readyz`. Unauthenticated: keep it private |
 | `telemetry.otlp_endpoint` | off | OTLP/HTTP traces, e.g. `http://otel-collector:4318` |
 | `telemetry.otlp_sample_ratio` | `1.0` | Fraction of traces kept |
+| `sandbox.enabled` | `true` | Landlock; turn off only to rule it out while debugging |
+| `sandbox.read` | `[]` | Extra paths to allow reading, beyond the files the config names |
 
 **`[relay]`**
 
@@ -300,7 +304,7 @@ The user, alias, token and status commands talk to the running relay through `da
 
 ## Operations
 
-**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`.
+**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
 
 **Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the queue fails when the spool isn't writable.
 

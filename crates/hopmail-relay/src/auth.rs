@@ -132,7 +132,7 @@ impl Dns {
             "quad9" => MessageAuthenticator::new_quad9(),
             other => {
                 return Err(format!(
-                    "queue.auth.resolver `{other}`: use system, cloudflare, google or quad9"
+                    "relay.auth.resolver `{other}`: use system, cloudflare, google or quad9"
                 ));
             }
         }

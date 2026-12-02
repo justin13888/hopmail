@@ -51,7 +51,7 @@ impl DrainMetrics {
         r.register("hopmail_errors", "Logged errors, by kind", m.errors.clone());
         r.register(
             "hopmail_drain_last_success_timestamp_seconds",
-            "Unix time of the last successful exchange with the queue",
+            "Unix time of the last successful exchange with the relay",
             m.last_success.clone(),
         );
         m

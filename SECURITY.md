@@ -36,6 +36,10 @@ The UI is served with a same-origin Content Security Policy and `X-Frame-Options
 - **Drain API and push listener**: mutual TLS against a CA you configure for that link alone. Don't reuse a public CA.
 - **Ops listener** (`/metrics`, `/healthz`, `/readyz`): unauthenticated. Bind it to a private address.
 
+### The processes
+
+Both binaries set `RLIMIT_CORE` to 0 and `PR_SET_DUMPABLE` to 0 before reading a key, so a crash writes nothing and same-uid processes can't attach or read their memory. They then confine themselves with Landlock to the files their config names, the system files they need, and `data_dir`; a warning of kind `sandbox` says when the kernel can't enforce it. Panics abort and log only their location: a panic message can carry whatever the code held. Keys are `secrecy` types and plaintext buffers are zeroed on drop and on growth (`hopmail_core::secret`); what remains in dependencies' buffers is why hosts should run without swap.
+
 ### Supply chain
 
 Every Rust dependency is checked by cargo-deny and cargo-vet, and every direct dependency is justified in [DEPENDENCIES.md](DEPENDENCIES.md). Web packages must be a week old before pnpm installs them, and none may run install scripts. GitHub Actions are pinned by commit and checked by zizmor. Release binaries and images carry build provenance attestations: `gh attestation verify <file> --repo justin13888/hopmail`.

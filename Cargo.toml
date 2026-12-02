@@ -27,6 +27,7 @@ clap = { version = "4.6", features = ["derive", "env"] }
 futures = { version = "0.3", default-features = false, features = ["std", "io-compat"] }
 hex = "0.4"
 hmac = "0.12"
+landlock = "0.4"
 kynos = { version = "0.6.2", default-features = false, features = [
   "openapi31",
   "macros",
@@ -57,8 +58,10 @@ reqwest = { version = "0.13", default-features = false, features = [
   "query",
   "http2",
 ] }
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -76,6 +79,7 @@ tracing = "0.1.44"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt", "ansi"] }
 ulid = { version = "1", features = ["serde"] }
+zeroize = { version = "1.8", features = ["std", "zeroize_derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -101,4 +105,6 @@ unwrap_used = "warn"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "unwind"
+# A panic ends the process: no half-working state, and no unwinding through code holding secrets.
+# The hook logs where, never what (hopmail_core::telemetry).
+panic = "abort"

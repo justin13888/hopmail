@@ -177,6 +177,10 @@ enum StateArg {
 }
 
 fn main() -> ExitCode {
+    if let Err(e) = hopmail_core::harden::process() {
+        hopmail_core::cli::err("hopmail-relay", &e);
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
     let verbosity = hopmail_core::cli::verbosity(cli.verbose, cli.quiet);
     match run(cli, verbosity) {
@@ -203,7 +207,7 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
             Ok(())
         }
         Cmd::Config(ConfigCmd::Check) => check(&load(&cli.config)?),
-        Cmd::Run => serve(load(&cli.config)?, verbosity),
+        Cmd::Run => serve(&cli.config, load(&cli.config)?, verbosity),
         Cmd::User(c) => control(
             &cli.config,
             &match c {
@@ -299,8 +303,19 @@ fn check(cfg: &RelayFile) -> Result<(), String> {
     Ok(())
 }
 
-fn serve(cfg: RelayFile, verbosity: i8) -> Result<(), String> {
+fn serve(path: &Path, cfg: RelayFile, verbosity: i8) -> Result<(), String> {
     let q = cfg.relay.clone();
+    // The sandbox only grants paths that exist.
+    std::fs::create_dir_all(&q.data_dir)
+        .map_err(|e| format!("relay.data_dir {}: {e}", q.data_dir.display()))?;
+    // Before the runtime starts any thread, so every thread is inside the sandbox.
+    let sandbox = match cfg
+        .sandbox
+        .build(path, &q.files(), std::slice::from_ref(&q.data_dir))
+    {
+        Some(sb) => sb.apply()?,
+        None => hopmail_core::harden::SandboxStatus::Off,
+    };
     let rt = hopmail_core::cli::runtime()?;
     rt.block_on(async move {
         let _guard =
@@ -309,6 +324,7 @@ fn serve(cfg: RelayFile, verbosity: i8) -> Result<(), String> {
             version = env!("CARGO_PKG_VERSION"),
             "hopmail relay starting"
         );
+        hopmail_core::harden::report(sandbox);
         let mut registry = prometheus_client::registry::Registry::default();
         hopmail_core::ops::register_build_info(&mut registry);
         let parts = hopmail_relay::run::open(&q, &mut registry)?;

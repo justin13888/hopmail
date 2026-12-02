@@ -4,6 +4,7 @@
 //! the alias is for, the junk flag), and makes a partial failure unambiguous. Reply parsing is
 //! smtp-proto's; the conversation is small enough to write out.
 
+use hopmail_core::secret::SecretVec;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -146,9 +147,21 @@ impl Downstream {
         })
     }
 
-    /// Delivers `message` (complete, CRLF line endings) from `mail_from` to `rcpt`.
-    pub async fn deliver(&self, mail_from: &str, rcpt: &str, message: &[u8]) -> Outcome {
-        match tokio::time::timeout(self.timeout * 4, self.session(mail_from, rcpt, message)).await {
+    /// Delivers `headers` followed by `message` (complete, CRLF line endings) from `mail_from`
+    /// to `rcpt`. The two are streamed, never joined into one copy.
+    pub async fn deliver(
+        &self,
+        mail_from: &str,
+        rcpt: &str,
+        headers: &[u8],
+        message: &[u8],
+    ) -> Outcome {
+        match tokio::time::timeout(
+            self.timeout * 4,
+            self.session(mail_from, rcpt, headers, message),
+        )
+        .await
+        {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => Outcome::TempFail(Reply::local(
                 0,
@@ -167,6 +180,7 @@ impl Downstream {
         &self,
         mail_from: &str,
         rcpt: &str,
+        headers: &[u8],
         message: &[u8],
     ) -> std::io::Result<Outcome> {
         let tcp = TcpStream::connect(&self.addr).await?;
@@ -219,11 +233,28 @@ impl Downstream {
                 return Ok(caps.classify_not_delivered());
             }
         }
+        // The message is never altered, so one downstream can't take must wait for one that can.
+        let eight_bit = !message.is_ascii();
+        let utf8_addresses = !mail_from.is_ascii() || !rcpt.is_ascii();
+        if eight_bit && !has_cap(&caps, "8BITMIME") {
+            return Ok(Outcome::TempFail(Reply::local(
+                0,
+                "4.6.3",
+                "the message has 8-bit content and downstream doesn't offer 8BITMIME",
+            )));
+        }
+        if utf8_addresses && !has_cap(&caps, "SMTPUTF8") {
+            return Ok(Outcome::TempFail(Reply::local(
+                0,
+                "4.6.7",
+                "the addresses need SMTPUTF8, which downstream doesn't offer",
+            )));
+        }
         let mut params = String::new();
         if has_cap(&caps, "8BITMIME") {
             params.push_str(" BODY=8BITMIME");
         }
-        if (!mail_from.is_ascii() || !rcpt.is_ascii()) && has_cap(&caps, "SMTPUTF8") {
+        if utf8_addresses {
             params.push_str(" SMTPUTF8");
         }
         let r = c
@@ -240,8 +271,7 @@ impl Downstream {
         if r.code != 354 {
             return Ok(r.classify_not_delivered());
         }
-        c.io.write_all(&dot_stuff(message)).await?;
-        c.io.flush().await?;
+        write_data(&mut c.io, headers, message).await?;
         // LMTP answers once per accepted recipient; there's exactly one here.
         let r = c.read_reply().await?;
         let _ = c.command("QUIT\r\n").await;
@@ -274,22 +304,67 @@ fn has_cap(caps: &Reply, name: &str) -> bool {
             .any(|w| w == name)
 }
 
-/// Dot-stuffs and terminates a message for DATA. Adds a final CRLF if the message lacks one.
-pub fn dot_stuff(message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(message.len() + message.len() / 64 + 5);
-    let mut at_line_start = true;
-    for &b in message {
-        if at_line_start && b == b'.' {
-            out.push(b'.');
+/// Dot-stuffing for DATA, a piece at a time, so the message is never copied whole.
+struct DotStuffer {
+    at_line_start: bool,
+    last_two: [u8; 2],
+}
+
+impl DotStuffer {
+    fn new() -> Self {
+        Self {
+            at_line_start: true,
+            last_two: [0, 0],
         }
-        out.push(b);
-        at_line_start = b == b'\n';
     }
-    if !message.ends_with(b"\r\n") {
-        out.extend_from_slice(b"\r\n");
+
+    fn feed(&mut self, input: &[u8], out: &mut SecretVec) {
+        out.reserve(input.len() + input.len() / 64 + 1);
+        for &b in input {
+            if self.at_line_start && b == b'.' {
+                out.extend_from_slice(b".");
+            }
+            out.extend_from_slice(&[b]);
+            self.at_line_start = b == b'\n';
+            self.last_two = [self.last_two[1], b];
+        }
     }
-    out.extend_from_slice(b".\r\n");
-    out
+
+    /// The terminator, with a CRLF first if the message didn't end with one.
+    fn finish(self, out: &mut SecretVec) {
+        if self.last_two != *b"\r\n" {
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b".\r\n");
+    }
+}
+
+/// How much plaintext is staged before each write to downstream.
+const DATA_PIECE: usize = 16 * 1024;
+
+/// Writes `headers` and `message` dot-stuffed and terminated, through one small buffer that is
+/// zeroed as it goes.
+async fn write_data(io: &mut Box<dyn Io>, headers: &[u8], message: &[u8]) -> std::io::Result<()> {
+    let mut stuffer = DotStuffer::new();
+    let mut out = SecretVec::with_capacity(DATA_PIECE * 2 + 8);
+    for piece in headers.chunks(DATA_PIECE).chain(message.chunks(DATA_PIECE)) {
+        stuffer.feed(piece, &mut out);
+        io.write_all(&out).await?;
+        out.clear();
+    }
+    stuffer.finish(&mut out);
+    io.write_all(&out).await?;
+    io.flush().await
+}
+
+/// Dot-stuffs and terminates a whole message, for tests.
+#[cfg(test)]
+fn dot_stuff(message: &[u8]) -> Vec<u8> {
+    let mut out = SecretVec::default();
+    let mut s = DotStuffer::new();
+    s.feed(message, &mut out);
+    s.finish(&mut out);
+    out.to_vec()
 }
 
 struct Conn {
@@ -351,5 +426,15 @@ mod tests {
         );
         assert_eq!(dot_stuff(b".x"), b"..x\r\n.\r\n");
         assert_eq!(dot_stuff(b""), b"\r\n.\r\n");
+        // Split anywhere, the result is the same.
+        let msg = b"a\r\n.b\r\n..c\r\n.";
+        for cut in 0..msg.len() {
+            let mut out = SecretVec::default();
+            let mut s = DotStuffer::new();
+            s.feed(&msg[..cut], &mut out);
+            s.feed(&msg[cut..], &mut out);
+            s.finish(&mut out);
+            assert_eq!(out.as_slice(), dot_stuff(msg).as_slice(), "cut at {cut}");
+        }
     }
 }

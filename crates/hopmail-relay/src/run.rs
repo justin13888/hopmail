@@ -24,7 +24,7 @@ use crate::store::Store;
 /// Reads `data_dir/hash.key`, creating it (mode 0600) on first start.
 pub fn load_hash_key(data_dir: &Path) -> Result<HashKey, String> {
     let path = data_dir.join("hash.key");
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(&path).map(hopmail_core::secret::Zeroizing::new) {
         Ok(s) => HashKey::from_hex(&s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = HashKey::generate();
@@ -62,18 +62,18 @@ pub struct Parts {
 /// Opens state and builds the parts. Fails on anything misconfigured, before listening.
 pub fn open(cfg: &RelayConfig, registry: &mut Registry) -> Result<Parts, String> {
     if let Some(pp) = &cfg.proxy_protocol {
-        check_networks(&pp.trusted).map_err(|e| format!("queue.proxy_protocol.trusted: {e}"))?;
+        check_networks(&pp.trusted).map_err(|e| format!("relay.proxy_protocol.trusted: {e}"))?;
     }
     if let Some(t) = &cfg.tls {
-        check_networks(&t.exempt).map_err(|e| format!("queue.tls.exempt: {e}"))?;
+        check_networks(&t.exempt).map_err(|e| format!("relay.tls.exempt: {e}"))?;
     }
     std::fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| format!("creating {}: {e}", cfg.data_dir.display()))?;
     let seal = if cfg.seal.none {
-        warn!("queue.seal.none is set: messages are stored as plaintext");
+        warn!("relay.seal.none is set: messages are stored as plaintext");
         Recipients::none()
     } else {
-        Recipients::load(&cfg.seal.recipients).map_err(|e| format!("queue.seal.recipients: {e}"))?
+        Recipients::load(&cfg.seal.recipients).map_err(|e| format!("relay.seal.recipients: {e}"))?
     };
     let store = Store::open(&cfg.data_dir.join("state.redb")).map_err(|e| e.to_string())?;
     let limits = Arc::new(cfg.limits.clone());
@@ -102,17 +102,17 @@ pub async fn run(
     let hash = load_hash_key(&cfg.data_dir)?;
     let tls = if let Some(t) = &cfg.tls {
         let cert = hopmail_core::tls::ReloadingCert::new(&t.cert, &t.key)
-            .map_err(|e| format!("queue.tls: {e}"))?;
+            .map_err(|e| format!("relay.tls: {e}"))?;
         cert.watch(Duration::from_secs(60));
         Some(hopmail_core::tls::smtp_server_config(cert).map_err(|e| e.to_string())?)
     } else {
-        warn!("queue.tls is unset: STARTTLS isn't offered and mail arrives in the clear");
+        warn!("relay.tls is unset: STARTTLS isn't offered and mail arrives in the clear");
         None
     };
     let push_client = match &cfg.push {
         Some(p) => Some(crate::push::PushClient::new(
             hopmail_core::tls::mtls_http_client(&p.ca, &p.cert, &p.key, p.timeout.get() * 2)
-                .map_err(|e| format!("queue.push: {e}"))?,
+                .map_err(|e| format!("relay.push: {e}"))?,
             &p.url,
         )),
         None => None,
@@ -243,7 +243,7 @@ pub async fn run(
         match r {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                error!(error = %e, "a queue component failed; shutting down");
+                error!(error = %e, "a relay component failed; shutting down");
                 first_err.get_or_insert(e);
                 break;
             }
@@ -256,7 +256,7 @@ pub async fn run(
     if first_err.is_some() {
         tasks.shutdown().await;
     }
-    info!("queue stopped");
+    info!("relay stopped");
     first_err.map_or(Ok(()), Err)
 }
 

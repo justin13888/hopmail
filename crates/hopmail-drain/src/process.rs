@@ -1,6 +1,7 @@
 //! What the drain does with one sealed message: open it, check the key pinning, and deliver a
 //! copy per recipient with hopmail's trace headers in front.
 
+use hopmail_core::secret::{SecretVec, Zeroizing};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -101,8 +102,9 @@ impl Processor {
         v.get("forDomain").and_then(|d| d.as_str()).map(one_line)
     }
 
-    fn headers(&self, meta: &Meta, original: &str, note: Option<&str>, junk: bool) -> Vec<u8> {
-        let mut h = String::new();
+    fn headers(&self, meta: &Meta, original: &str, note: Option<&str>, junk: bool) -> SecretVec {
+        // Room for every header up front: a `String` that grows leaves copies behind.
+        let mut h = Zeroizing::new(String::with_capacity(4096));
         let with = if meta.tls.is_some() {
             "ESMTPS"
         } else {
@@ -145,7 +147,9 @@ impl Processor {
         for (k, v) in &self.add_headers {
             let _ = write!(h, "{}: {}\r\n", one_line(k), one_line(v));
         }
-        h.into_bytes()
+        let mut out = SecretVec::with_capacity(h.len());
+        out.extend_from_slice(h.as_bytes());
+        out
     }
 
     /// Opens and delivers one sealed message.
@@ -181,12 +185,10 @@ impl Processor {
             if already.contains(&key) {
                 continue;
             }
-            let mut copy =
-                self.headers(meta, &r.original, r.note.as_deref(), r.state == "disabled");
-            copy.extend_from_slice(&opened.message);
+            let headers = self.headers(meta, &r.original, r.note.as_deref(), r.state == "disabled");
             let outcome = self
                 .downstream
-                .deliver(&meta.mail_from, &r.target, &copy)
+                .deliver(&meta.mail_from, &r.target, &headers, &opened.message)
                 .await;
             match &outcome {
                 Outcome::Delivered(reply) => {

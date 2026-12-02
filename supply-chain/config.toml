@@ -138,6 +138,14 @@ criteria = "safe-to-deploy"
 version = "0.2.10"
 criteria = "safe-to-deploy"
 
+[[exemptions.enumflags2]]
+version = "0.7.12"
+criteria = "safe-to-deploy"
+
+[[exemptions.enumflags2_derive]]
+version = "0.7.12"
+criteria = "safe-to-deploy"
+
 [[exemptions.errno]]
 version = "0.3.15"
 criteria = "safe-to-deploy"
@@ -296,6 +304,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.keccak]]
 version = "0.2.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.landlock]]
+version = "0.4.8"
 criteria = "safe-to-deploy"
 
 [[exemptions.libc]]

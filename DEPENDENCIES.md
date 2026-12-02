@@ -28,6 +28,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | hex | Hash and id rendering | Small, no dependencies | audited |
 | hmac | Keyed hashes of addresses for logs and indexes | RustCrypto | exempt |
 | kynos | Every HTTP server and its OpenAPI 3.1 document; conformance tests | The owner's framework: one place for routes, schemas and the spec, which CI diffs | trusted |
+| landlock | The Landlock sandbox each binary puts itself in at startup (Linux) | By Landlock's own maintainers; best-effort across kernel versions, safe API | exempt |
 | mail-auth | SPF, DKIM, DMARC, ARC | The only complete Rust implementation; Stalwart's, in production there | trusted |
 | opentelemetry | Traces, behind the `otlp` feature | The reference API | exempt |
 | opentelemetry-otlp | OTLP export | The reference exporter | exempt |
@@ -35,10 +36,12 @@ Web packages install through pnpm, which refuses releases younger than a week
 | prometheus-client | `/metrics` | The Prometheus project's own Rust client: typed families, OpenMetrics text | exempt |
 | rand | Tokens, session ids, PKCE verifiers, alias names | The ecosystem's standard, OS randomness | exempt |
 | rcgen | Test PKI for the end-to-end tests (dev) | rustls's; no OpenSSL at test time | audited |
+| rustix | Turning off core dumps and making the process undumpable (Linux) | Safe wrappers for `prctl` and `setrlimit`, so `unsafe_code` stays forbidden; already in the graph | trusted |
 | redb | The queue's state: aliases, users, tokens, spool index | Pure Rust, ACID, single file, no C; one writer, which the queue is | exempt |
 | reqwest | The drain's pull client, push client, OIDC | rustls-only, mutual TLS, streaming bodies | trusted |
 | rustls | Every TLS connection | Memory-safe, aws-lc-rs provider with X25519MLKEM768 key exchange | trusted |
 | rustls-platform-verifier | Verifying public servers (OIDC, SMTP STARTTLS) against the system's roots | rustls's own; follows the OS trust store and its revocations | exempt |
+| secrecy | Keys and passwords in memory: zeroed on drop, no `Debug` | The type age itself returns secrets in; already in the graph | exempt |
 | serde | Config, API and control-socket types | The standard | trusted |
 | serde_json | JSON APIs, logs, the seal's metadata | The standard | trusted |
 | sha2 | Ids, PKCE challenges, the web UI's account ids | RustCrypto | trusted |
@@ -55,6 +58,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | tracing-opentelemetry | Spans to OTLP, behind the `otlp` feature | The bridge the tracing project lists | exempt |
 | tracing-subscriber | JSON and pretty log output, filters | tracing's | trusted |
 | ulid | Message, session and alias ids | Sortable by time, so the spool lists oldest first | exempt |
+| zeroize | Zeroing plaintext buffers and keys | RustCrypto; what secrecy builds on | trusted |
 
 ### Considered and rejected
 

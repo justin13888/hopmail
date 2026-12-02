@@ -23,6 +23,9 @@ pub struct RelayFile {
     /// Metrics and traces.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// The Landlock sandbox.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     /// The relay.
     pub relay: RelayConfig,
 }
@@ -37,8 +40,56 @@ pub struct DrainFile {
     /// Metrics and traces.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// The Landlock sandbox.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     /// The drain.
     pub drain: DrainConfig,
+}
+
+/// `[sandbox]`: what the process may touch once started (see `hopmail_core::harden`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SandboxConfig {
+    /// Restrict the process with Landlock. Turn off only to rule the sandbox out while
+    /// debugging.
+    pub enabled: bool,
+    /// More paths to allow reading, beyond the files the config names and the system's.
+    pub read: Vec<PathBuf>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            read: Vec::new(),
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// The sandbox for a process that reads `config`, the files `files`, and writes under
+    /// `write`. `None` when turned off.
+    #[must_use]
+    pub fn build(
+        &self,
+        config: &Path,
+        files: &[PathBuf],
+        write: &[PathBuf],
+    ) -> Option<crate::harden::Sandbox> {
+        if !self.enabled {
+            return None;
+        }
+        let mut sb = crate::harden::Sandbox::new();
+        sb.read(config);
+        for f in files.iter().chain(&self.read) {
+            sb.read(f);
+        }
+        for w in write {
+            sb.write(w);
+        }
+        Some(sb)
+    }
 }
 
 fn read(path: &Path) -> Result<String, ConfigError> {
@@ -78,6 +129,31 @@ impl DrainFile {
 }
 
 impl RelayConfig {
+    /// Every file this config names that the relay reads while running.
+    #[must_use]
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self
+            .seal
+            .recipients
+            .iter()
+            .filter(|r| !r.starts_with("age1"))
+            .map(PathBuf::from)
+            .collect();
+        if let Some(t) = &self.tls {
+            v.extend([t.cert.clone(), t.key.clone()]);
+        }
+        if let Some(o) = self.api.as_ref().and_then(|a| a.oidc.as_ref()) {
+            v.push(o.client_secret_file.clone());
+        }
+        if let Some(d) = &self.drain_api {
+            v.extend([d.cert.clone(), d.key.clone(), d.client_ca.clone()]);
+        }
+        if let Some(p) = &self.push {
+            v.extend([p.ca.clone(), p.cert.clone(), p.key.clone()]);
+        }
+        v
+    }
+
     /// Checks what serde can't: ranges, cross-key consistency.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let q = self;
@@ -144,6 +220,17 @@ impl RelayConfig {
 }
 
 impl DrainConfig {
+    /// Every file this config names that the drain reads while running.
+    #[must_use]
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut v = self.identities.clone();
+        v.extend([self.cert.clone(), self.key.clone()]);
+        v.extend(self.queue_ca.iter().cloned());
+        v.extend(self.push_client_ca.iter().cloned());
+        v.extend(self.deliver.ca.iter().cloned());
+        v
+    }
+
     /// Checks what serde can't.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let d = self;

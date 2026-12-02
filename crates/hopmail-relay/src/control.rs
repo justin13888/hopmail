@@ -328,7 +328,7 @@ pub fn call(path: &Path, req: &Request) -> Result<Response, String> {
     use std::io::{BufRead as _, Write as _};
     let mut s = std::os::unix::net::UnixStream::connect(path).map_err(|e| {
         format!(
-            "connecting to {}: {e} (is the queue running, and are you its user?)",
+            "connecting to {}: {e} (is the relay running, and are you its user?)",
             path.display()
         )
     })?;

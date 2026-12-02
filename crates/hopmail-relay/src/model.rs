@@ -194,8 +194,8 @@ pub struct Session {
     pub expires_at: Millis,
 }
 
-/// A sign-in in progress: what the callback must match.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A sign-in in progress: what the callback must match. Its `Debug` hides the nonce and verifier.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingLogin {
     /// OIDC nonce.
     pub nonce: String,
@@ -203,6 +203,14 @@ pub struct PendingLogin {
     pub pkce_verifier: String,
     /// Expiry (10 minutes).
     pub expires_at: Millis,
+}
+
+impl std::fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A spooled message, as indexed. Nothing here is readable mail: recipients and sender domain

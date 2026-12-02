@@ -19,6 +19,8 @@ workspace = true
 otlp = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 
 [dependencies]
+secrecy.workspace = true
+zeroize.workspace = true
 age.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -46,3 +48,7 @@ tracing-opentelemetry = { workspace = true, optional = true }
 reqwest.workspace = true
 kynos.workspace = true
 prometheus-client.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+rustix.workspace = true

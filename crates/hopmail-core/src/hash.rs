@@ -6,8 +6,8 @@
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-/// The secret that keys every address hash of one instance.
-#[derive(Clone)]
+/// The secret that keys every address hash of one instance. Zeroed on drop.
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct HashKey([u8; 32]);
 
 impl std::fmt::Debug for HashKey {
@@ -29,16 +29,15 @@ impl HashKey {
 
     /// Parses the hex form written by [`HashKey::to_hex`].
     pub fn from_hex(s: &str) -> Result<Self, String> {
-        let bytes = hex::decode(s.trim()).map_err(|e| format!("hash key is not hex: {e}"))?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| "hash key must be 32 bytes (64 hex digits)".to_owned())?;
-        Ok(Self(arr))
+        let mut key = Self([0; 32]);
+        hex::decode_to_slice(s.trim(), &mut key.0)
+            .map_err(|_| "hash key must be 64 hex digits (32 bytes)".to_owned())?;
+        Ok(key)
     }
 
     /// The hex form, for writing the key file.
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
+    pub fn to_hex(&self) -> crate::secret::Zeroizing<String> {
+        crate::secret::Zeroizing::new(hex::encode(self.0))
     }
 
     /// The keyed hash of `value` under `purpose` (so equal inputs used for different things don't

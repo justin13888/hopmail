@@ -5,8 +5,10 @@
 //! errors carry a stable `kind` field (see [`kind`]) so alerts can match on it rather than on
 //! message text. Addresses never appear; they're logged as keyed hashes.
 
+use std::io::Write as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+
 use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::config::{LogConfig, LogFormat, TelemetryConfig};
@@ -37,8 +39,10 @@ pub mod kind {
     pub const QUEUE_AGE: &str = "queue_age";
     /// The queue is above its high-water mark and refusing new mail.
     pub const QUEUE_FULL: &str = "queue_full";
-    /// A thread panicked.
+    /// A thread panicked. The process then aborts.
     pub const PANIC: &str = "panic";
+    /// The Landlock sandbox isn't fully in force.
+    pub const SANDBOX: &str = "sandbox";
 }
 
 /// Keeps trace export alive; flushes on drop.
@@ -173,21 +177,22 @@ where
 }
 
 /// Panics become one structured error line, so they're caught by the same alerts as errors.
+/// Logs a panic's location, never its message: a message can carry whatever the panicking code
+/// was holding (an address, a header, a key). No backtrace is captured either. With the release
+/// profile's `panic = "abort"`, the process ends right after.
 fn install_panic_hook() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
+    std::panic::set_hook(Box::new(|info| {
         let location = info
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()));
-        let payload = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(ToString::to_string)
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        tracing::error!(kind = kind::PANIC, location, payload, "panic");
-        if !tracing::enabled!(tracing::Level::ERROR) {
-            default(info);
+        if tracing::enabled!(tracing::Level::ERROR) {
+            tracing::error!(kind = kind::PANIC, location, "panic");
+        } else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "panic at {}",
+                location.as_deref().unwrap_or("an unknown location")
+            );
         }
     }));
 }

@@ -5,6 +5,7 @@
 //! bounces. A message streams through the bare-CR/LF guard, the DKIM body hasher and the sealer
 //! into the spool; nothing readable is written and memory per session stays bounded.
 
+use hopmail_core::secret::{SecretVec, Zeroize as _, Zeroizing};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
@@ -250,7 +251,7 @@ struct Body {
     bare_eol: bool,
     last: u8,
     header_end: bool,
-    header_tail: Vec<u8>,
+    header_tail: SecretVec,
     header_overflow: bool,
     io_error: Option<String>,
 }
@@ -326,7 +327,7 @@ impl Session {
             .extend_from_slice(format!("220 {host} ESMTP hopmail\r\n").as_bytes());
         let mut rx = RequestReceiver::default();
         let mut phase = Phase::Command;
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = Zeroizing::new(vec![0u8; 16 * 1024]);
         let idle = self.ctx.cfg.limits.idle_timeout.get();
         loop {
             if let Err(e) = self.flush(&mut stream).await {
@@ -435,7 +436,8 @@ impl Session {
                         }
                     },
                     Phase::Data(dr) => {
-                        let mut chunk = Vec::with_capacity(it.len());
+                        // Unescaping only shrinks, so this never reallocates.
+                        let mut chunk = Zeroizing::new(Vec::with_capacity(it.len()));
                         let done = dr.ingest(&mut it, &mut chunk);
                         self.consume(&chunk).await;
                         if done {
@@ -446,7 +448,7 @@ impl Session {
                         }
                     }
                     Phase::Bdat(br) => {
-                        let mut chunk = Vec::with_capacity(it.len());
+                        let mut chunk = Zeroizing::new(Vec::with_capacity(it.len()));
                         let done = br.ingest(&mut it, &mut chunk);
                         self.consume(&chunk).await;
                         if done {
@@ -910,7 +912,7 @@ impl Session {
                 bare_eol: false,
                 last: b'\n',
                 header_end: false,
-                header_tail: Vec::new(),
+                header_tail: SecretVec::default(),
                 header_overflow: false,
                 io_error: None,
             });
@@ -958,14 +960,18 @@ impl Session {
             body.header_tail.extend_from_slice(chunk);
             if body.header_tail.windows(4).any(|w| w == b"\r\n\r\n") {
                 body.header_end = true;
-                body.header_tail = Vec::new();
+                body.header_tail = SecretVec::default();
             } else if body.header_tail.len() > MAX_HEADER_BYTES {
                 body.header_overflow = true;
             } else if body.header_tail.len() > 3 {
-                let keep = body.header_tail.split_off(body.header_tail.len() - 3);
                 // Only the last three bytes matter for spotting a boundary across chunks; the
                 // total length is tracked by `size` while the header hasn't ended.
-                body.header_tail = keep;
+                let n = body.header_tail.len();
+                let mut keep = [0u8; 3];
+                keep.copy_from_slice(&body.header_tail[n - 3..]);
+                body.header_tail.clear();
+                body.header_tail.extend_from_slice(&keep);
+                keep.zeroize();
                 if body.size > MAX_HEADER_BYTES as u64 {
                     body.header_overflow = true;
                 }

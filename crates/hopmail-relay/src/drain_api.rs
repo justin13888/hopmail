@@ -72,7 +72,7 @@ pub enum LeaseError {
     #[problem(status = 404, title = "No such lease")]
     Gone,
     /// Storage trouble on the queue.
-    #[error("queue storage: {0}")]
+    #[error("spool storage: {0}")]
     #[problem(status = 503, title = "Queue storage unavailable")]
     Storage(String),
 }
