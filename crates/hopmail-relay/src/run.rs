@@ -100,10 +100,12 @@ pub async fn run(
 ) -> Result<(), String> {
     let cfg = Arc::clone(&parts.cfg);
     let hash = load_hash_key(&cfg.data_dir)?;
+    let mut smtp_cert = None;
     let tls = if let Some(t) = &cfg.tls {
         let cert = hopmail_core::tls::ReloadingCert::new(&t.cert, &t.key)
             .map_err(|e| format!("relay.tls: {e}"))?;
         cert.watch(Duration::from_secs(60));
+        smtp_cert = Some(Arc::clone(&cert));
         Some(hopmail_core::tls::smtp_server_config(cert).map_err(|e| e.to_string())?)
     } else {
         warn!("relay.tls is unset: STARTTLS isn't offered and mail arrives in the clear");
@@ -125,6 +127,17 @@ pub async fn run(
     });
 
     let mut tasks = tokio::task::JoinSet::new();
+    if let Some(cert) = smtp_cert {
+        let (verify, host, stop) = (
+            Arc::clone(&ctx.verify),
+            cfg.hostname.clone(),
+            shutdown.clone(),
+        );
+        tasks.spawn(async move {
+            crate::dane::watch(verify, host, cert, stop).await;
+            Ok(())
+        });
+    }
     let smtp = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .map_err(|e| format!("SMTP listener {}: {e}", cfg.listen))?;

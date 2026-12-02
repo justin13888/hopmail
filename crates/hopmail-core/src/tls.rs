@@ -134,6 +134,16 @@ impl ReloadingCert {
         })
     }
 
+    /// The certificate chain in use, leaf first.
+    pub fn chain(&self) -> Vec<CertificateDer<'static>> {
+        self.current
+            .read()
+            .expect("cert lock is never poisoned")
+            .0
+            .cert
+            .clone()
+    }
+
     /// The certificate's modification time, for listeners that restart on change.
     pub fn version(&self) -> (Option<SystemTime>, Option<SystemTime>) {
         let cur = self.current.read().expect("cert lock is never poisoned");

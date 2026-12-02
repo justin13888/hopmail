@@ -37,6 +37,7 @@ link = {{ listen = "127.0.0.1:0", key = "unused", drain_key = "ed25519:s8M0iVVph
 [relay.api]
 listen = "127.0.0.1:1"
 public_url = "https://hop.example.org"
+mta_sts = {{ mode = "enforce", max_age = "1d" }}
 "#,
         data = dir.path().join("data").display(),
         rcpt = kp.recipient,
@@ -248,6 +249,17 @@ async fn masked_email_lifecycle() {
         .await;
     assert_eq!(r[0][1]["type"], "accountNotFound");
     a.client.assert_conformance();
+}
+
+#[tokio::test]
+async fn mta_sts_policy() {
+    let a = api(false).await;
+    let r = a.client.get("/.well-known/mta-sts.txt").send().await;
+    r.assert_status(StatusCode::OK);
+    assert_eq!(
+        r.text(),
+        "version: STSv1\r\nmode: enforce\r\nmx: mx.example.org\r\nmax_age: 86400\r\n"
+    );
 }
 
 #[tokio::test]

@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/.well-known/mta-sts.txt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The MTA-STS policy (RFC 8461), when `api.mta_sts` is set. */
+        get: operations["mtaStsPolicy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/.well-known/jmap": {
         parameters: {
             query?: never;
@@ -392,6 +409,66 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    mtaStsPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain; charset=utf-8": unknown;
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description the request body exceeds the configured limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+        };
+    };
     jmapSession: {
         parameters: {
             query?: never;

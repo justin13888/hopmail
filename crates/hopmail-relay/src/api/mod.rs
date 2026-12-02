@@ -124,11 +124,39 @@ async fn jmap_api(
     jmap::run(&ctx, &who, req).await.map(Json)
 }
 
+/// `text/plain`, for the MTA-STS policy.
+pub struct PlainText;
+
+impl kynos::http::media::MediaType for PlainText {
+    const MEDIA_TYPE: &'static str = "text/plain; charset=utf-8";
+}
+
+/// Not configured.
+#[derive(Debug, thiserror::Error, kynos::ApiError)]
+pub enum NotServed {
+    /// This relay doesn't serve it.
+    #[error("not served here")]
+    #[problem(status = 404, title = "Not found")]
+    NotHere,
+}
+
+/// The MTA-STS policy (RFC 8461), when `api.mta_sts` is set.
+#[kynos::get("/.well-known/mta-sts.txt", operation_id = "mtaStsPolicy")]
+async fn mta_sts(
+    Inject(ctx): Inject<Ctx>,
+) -> Result<kynos::extract::body::binary::Binary<PlainText>, NotServed> {
+    let sts = ctx.api.mta_sts.as_ref().ok_or(NotServed::NotHere)?;
+    Ok(kynos::extract::body::binary::Binary::new(
+        sts.policy(&ctx.parts.cfg.hostname).into_bytes(),
+    ))
+}
+
 macro_rules! router {
     () => {
         Router::<PublicApi>::new()
             .info(kynos::openapi::Info::new("hopmail", hopmail_core::API_VERSION))
             .mount(kynos::routes![
+                mta_sts,
                 jmap_session,
                 jmap_api,
                 addy::create,
@@ -200,6 +228,12 @@ pub async fn serve(
         Some(o) => Some(Arc::new(oidc::Oidc::new(o, &api.public_url)?)),
         None => None,
     };
+    if let Some(sts) = &api.mta_sts {
+        tracing::info!(
+            txt = %format!("v=STSv1; id={}", sts.id(&parts.cfg.hostname)),
+            "serving MTA-STS; publish this as the TXT record _mta-sts.<domain> for each domain, and update it when the policy changes"
+        );
+    }
     let api = Arc::new(api);
     let listen = api.listen;
     hopmail_core::http::serve(

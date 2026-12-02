@@ -170,7 +170,7 @@ Residual: TLS between senders and the relay is only as post-quantum as the sende
 
 **Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the images are distroless (glibc, CA certificates, no shell) and run as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The relay's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
 
-**Memory** follows from the config: SMTP sessions and `inflight_memory` on the relay; on the drain, `concurrency` messages of up to `max_message_size`, each held whole while it's received and while it's delivered. `size` adds it up; at the defaults, about 210 MiB for the relay and 380 MiB for the drain. Each warns at startup (kind `memory`) when its cgroup's limit is lower. Disable swap on both hosts: mail and keys in memory shouldn't reach a disk.
+**Memory** follows from the config: SMTP sessions and `inflight_memory` on the relay; on the drain, `concurrency` messages of up to `max_message_size`, each held whole while it's received and while it's delivered. `size` adds it up; at the defaults, about 210 MiB for the relay and 380 MiB for the drain. Each warns at startup (kind `memory`) when its cgroup's limit is lower.
 
 **Hardening.** Both binaries turn off core dumps and make themselves undumpable before reading a key, abort on panic (logging where, never what), and confine themselves with Landlock (Linux 5.13+) to their own files and `data_dir`. Plaintext and keys in memory are zeroed when dropped. Run hosts without swap: memory hopmail can't reach (a dependency's buffers, the kernel's) could otherwise be paged to disk.
 
@@ -207,6 +207,14 @@ helm install drain oci://ghcr.io/justin13888/charts/hopmail-drain --set-file con
 ```
 
 The relay runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; otherwise set `proxy_protocol`), and the link on its own UDP LoadBalancer Service. Mount keys and certificates as Secrets through `volumes`; certificates reload when the files change. The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). Each chart's `values.yaml` ([relay](charts/hopmail-relay/values.yaml), [drain](charts/hopmail-drain/values.yaml)) documents every value, and its `ci/` directory has a working example.
+
+### DNS
+
+Besides the MX record for the relay's `hostname`:
+
+- **MTA-STS** tells senders to require TLS with a valid certificate. Set `api.mta_sts`, serve the API as `https://mta-sts.<domain>` for each domain (a certificate for that name), and publish `_mta-sts.<domain> TXT "v=STSv1; id=…"` with the id the relay logs at startup; it changes when the policy does. Start with `mode = "testing"`.
+- **TLS-RPT**: `_smtp._tls.<domain> TXT "v=TLSRPTv1; rua=mailto:…"` asks senders for daily reports of TLS failures. Point it at an alias.
+- **DANE**, for senders that validate DNSSEC, needs a signed zone: publish `_25._tcp.<hostname> TLSA 3 1 1 <hash>`, the SHA-256 of the certificate's public key (`openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | sha256sum`). Renew with the same key (certbot `--reuse-key`), or publish the next key's record a few TTLs before switching. A record that doesn't match makes those senders defer, never fall back to plaintext; the relay checks hourly and warns (kind `tls`). A sender whose own resolver fails DNSSEC defers only its own mail.
 
 ## Configuration
 
@@ -273,6 +281,8 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `oidc.issuer`, `oidc.client_id`, `oidc.client_secret_file` | required | `https` unless loopback |
 | `oidc.scopes` | `[]` | Beyond `openid email profile` |
 | `oidc.groups_claim` | `groups` | |
+| `mta_sts.mode` | off | `testing`, `enforce` or `none`; serves `/.well-known/mta-sts.txt` |
+| `mta_sts.mx`, `mta_sts.max_age` | `[hostname]`, `7d` | |
 | `oidc.admin_group`, `oidc.user_group` | none | Admins; if set, the only users allowed to sign in |
 | `oidc.target_claim` | `email` | A new user's delivery target (only if `email_verified` isn't false) |
 | `oidc.session_ttl` | `12h` | |

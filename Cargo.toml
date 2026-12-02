@@ -60,6 +60,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -114,6 +114,16 @@ pub trait Verify: Send + Sync + 'static {
         spf: &'a Spf,
         message: Accumulator,
     ) -> std::pin::Pin<Box<dyn Future<Output = Verdict> + Send + 'a>>;
+
+    /// TLSA records at `name`, for the DANE check; `Ok(vec![])` when there are none.
+    fn tlsa<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<crate::dane::Tlsa>, String>> + Send + 'a>>
+    {
+        let _ = name;
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// The real checks, over DNS.
@@ -242,6 +252,33 @@ impl Verify for Dns {
                 domain: out.domain().to_owned(),
                 clause,
                 raw: Some(Arc::new(out)),
+            }
+        })
+    }
+
+    fn tlsa<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<crate::dane::Tlsa>, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            use mail_auth::hickory_resolver::proto::rr::{RData, RecordType};
+            match self.auth.resolver().lookup(name, RecordType::TLSA).await {
+                Ok(l) => Ok(l
+                    .answers()
+                    .iter()
+                    .filter_map(|r| match &r.data {
+                        RData::TLSA(t) => Some(crate::dane::Tlsa {
+                            usage: t.cert_usage.into(),
+                            selector: t.selector.into(),
+                            matching: t.matching.into(),
+                            data: t.cert_data.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect()),
+                Err(e) if e.is_no_records_found() => Ok(Vec::new()),
+                Err(e) => Err(e.to_string()),
             }
         })
     }

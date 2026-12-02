@@ -560,6 +560,77 @@ pub struct ApiConfig {
     pub web_ui: bool,
     /// `OpenID` Connect sign-in for the web UI.
     pub oidc: Option<OidcConfig>,
+    /// Serve an MTA-STS policy (RFC 8461) at `/.well-known/mta-sts.txt`.
+    pub mta_sts: Option<MtaSts>,
+}
+
+/// `[relay.api.mta_sts]`: the policy that tells senders to require TLS to this relay. Serve it
+/// as `https://mta-sts.<domain>/.well-known/mta-sts.txt` for each domain, with a certificate
+/// valid for that name.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MtaSts {
+    /// `testing` (senders report failures but deliver anyway), `enforce`, or `none` (withdraw).
+    pub mode: StsMode,
+    /// The MX names senders may deliver to. Defaults to `hostname`.
+    #[serde(default)]
+    pub mx: Vec<String>,
+    /// How long senders cache the policy.
+    #[serde(default = "default_sts_max_age")]
+    pub max_age: Span,
+}
+
+/// MTA-STS policy mode.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StsMode {
+    /// Report, don't enforce.
+    Testing,
+    /// Senders must use TLS with a valid certificate for a listed MX.
+    Enforce,
+    /// The policy is withdrawn.
+    None,
+}
+
+impl MtaSts {
+    /// The policy file, given the relay's hostname for a missing `mx`.
+    #[must_use]
+    pub fn policy(&self, hostname: &str) -> String {
+        let mode = match self.mode {
+            StsMode::Testing => "testing",
+            StsMode::Enforce => "enforce",
+            StsMode::None => "none",
+        };
+        let mut s = String::from("version: STSv1\r\nmode: ");
+        s.push_str(mode);
+        s.push_str("\r\n");
+        let mx: Vec<&str> = if self.mx.is_empty() {
+            vec![hostname]
+        } else {
+            self.mx.iter().map(String::as_str).collect()
+        };
+        for m in mx {
+            s.push_str("mx: ");
+            s.push_str(m);
+            s.push_str("\r\n");
+        }
+        s.push_str("max_age: ");
+        s.push_str(&self.max_age.get().as_secs().to_string());
+        s.push_str("\r\n");
+        s
+    }
+
+    /// The policy id for the `_mta-sts` TXT record: changes whenever the policy does.
+    #[must_use]
+    pub fn id(&self, hostname: &str) -> String {
+        use sha2::Digest as _;
+        let d = sha2::Sha256::digest(self.policy(hostname).as_bytes());
+        hex::encode(&d[..8])
+    }
+}
+
+fn default_sts_max_age() -> Span {
+    Span(std::time::Duration::from_hours(24 * 7))
 }
 
 /// `[relay.api.oidc]`

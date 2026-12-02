@@ -48,6 +48,7 @@ base64.workspace = true
 sha2.workspace = true
 
 rustls-platform-verifier.workspace = true
+webpki.workspace = true
 
 reqwest.workspace = true
 [dev-dependencies]
