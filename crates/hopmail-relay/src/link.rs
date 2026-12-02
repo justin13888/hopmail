@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use hopmail_core::config::RelayLink;
 use hopmail_core::id::MessageId;
-use hopmail_core::link::{self, Offer, Outcome, Verdict};
+use hopmail_core::link::{self, Offer, Outcome, Request, Seq, StatusAck, Verdict};
 use hopmail_core::telemetry::kind;
 use tokio::sync::watch;
 use tracing::{Instrument as _, debug, info, warn};
@@ -32,6 +32,9 @@ const IN_FLIGHT: usize = 16;
 
 /// How often held-back messages are checked for being due again, at most.
 const TICK: Duration = Duration::from_secs(15);
+
+/// How often the relay tells the drain which ledger numbers are still open.
+pub const STATUS_EVERY: Duration = Duration::from_secs(30);
 
 /// Loads the link key and builds the QUIC server config. Fails before anything listens.
 pub fn prepare(cfg: &RelayLink) -> Result<quinn::ServerConfig, String> {
@@ -68,14 +71,25 @@ impl Link {
 
     /// Hands a sealed message to the drain and waits up to `handoff_timeout` for `durable`.
     /// `Err` names why not, for `hopmail_relay_spills_total{reason}`; the caller spills it.
-    pub async fn hand_over(&self, id: MessageId, sealed: &[u8]) -> Result<(), &'static str> {
+    pub async fn hand_over(
+        &self,
+        id: MessageId,
+        seq: Seq,
+        sealed: &[u8],
+    ) -> Result<(), &'static str> {
         let Some(conn) = self.current.borrow().clone() else {
             return Err("link_down");
         };
         let start = std::time::Instant::now();
         let res = tokio::time::timeout(
             self.cfg.handoff_timeout.get(),
-            exchange(&conn, id, sealed.len() as u64, Source::Bytes(sealed)),
+            exchange(
+                &conn,
+                id,
+                Some(seq),
+                sealed.len() as u64,
+                Source::Bytes(sealed),
+            ),
         )
         .await;
         self.metrics
@@ -122,8 +136,10 @@ pub async fn serve(
         link.current.clone(),
         metrics.clone(),
     ));
+    let statuses = tokio::spawn(status_loop(link.current.subscribe(), spool.clone()));
     offer_loop(conn, cfg, &spool, &metrics, &mut shutdown).await;
     acceptor.abort();
+    statuses.abort();
     endpoint.close(0u32.into(), b"relay stopping");
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(())
@@ -168,6 +184,32 @@ async fn accept(
     }
 }
 
+/// Sends the drain the ledger's status on connecting and every [`STATUS_EVERY`] after.
+async fn status_loop(mut conn: watch::Receiver<Option<quinn::Connection>>, spool: Spool) {
+    loop {
+        let current = conn.borrow_and_update().clone();
+        if let Some(c) = current {
+            let status = spool.ledger().status();
+            let void = status.void.clone();
+            let sent = async {
+                let (mut send, mut recv) = c.open_bi().await.map_err(|e| e.to_string())?;
+                link::write_frame(&mut send, &Request::Status(status)).await?;
+                send.finish().map_err(|e| e.to_string())?;
+                link::read_frame::<StatusAck>(&mut recv).await
+            };
+            match tokio::time::timeout(STATUS_EVERY, sent).await {
+                Ok(Ok(StatusAck {})) => spool.ledger().acknowledged(void).await,
+                Ok(Err(e)) => debug!(error = %e, "sending the ledger status failed"),
+                Err(_) => debug!("the drain didn't acknowledge the ledger status"),
+            }
+        }
+        tokio::select! {
+            r = conn.changed() => if r.is_err() { return },
+            () = tokio::time::sleep(STATUS_EVERY) => {}
+        }
+    }
+}
+
 async fn offer_loop(
     mut conn: watch::Receiver<Option<quinn::Connection>>,
     cfg: Arc<RelayLink>,
@@ -204,6 +246,7 @@ async fn offer_loop(
                                 metrics.clone(),
                                 Arc::clone(&cfg),
                                 id,
+                                q.seq,
                                 q.size,
                             )
                             .instrument(span),
@@ -237,6 +280,7 @@ async fn offer(
     metrics: RelayMetrics,
     cfg: Arc<RelayLink>,
     id: MessageId,
+    seq: Option<Seq>,
     size: u64,
 ) {
     let later = || {
@@ -246,7 +290,7 @@ async fn offer(
     };
     let res = async {
         let file = spool.open_message(id).await.map_err(|e| e.to_string())?;
-        exchange(&conn, id, size, Source::File(file)).await
+        exchange(&conn, id, seq, size, Source::File(file)).await
     };
     let res = tokio::time::timeout(cfg.timeout.get(), res).await;
     let verdict = match res {
@@ -313,16 +357,18 @@ enum Source<'a> {
 async fn exchange(
     conn: &quinn::Connection,
     id: MessageId,
+    seq: Option<Seq>,
     size: u64,
     src: Source<'_>,
 ) -> Result<Verdict, String> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
     link::write_frame(
         &mut send,
-        &Offer {
+        &Request::Offer(Offer {
             id: id.to_string(),
             size,
-        },
+            seq,
+        }),
     )
     .await?;
     let sent = match src {

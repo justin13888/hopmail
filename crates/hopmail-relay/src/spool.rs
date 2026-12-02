@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use hopmail_core::link::Seq;
+
+use crate::ledger::Ledger;
+
 use hopmail_core::config::Limits;
 use hopmail_core::id::MessageId;
 use tokio::io::AsyncWriteExt as _;
@@ -118,6 +122,7 @@ pub struct Spool {
     stats: Arc<Mutex<Stats>>,
     added: Arc<tokio::sync::Notify>,
     memory: Arc<Budget>,
+    ledger: Arc<Ledger>,
 }
 
 /// The memory drafts may hold, all together.
@@ -265,11 +270,13 @@ impl Spool {
             })
             .collect();
         let mut stats = Stats::default();
+        let mut spooled = Vec::new();
         for (id, q) in indexed {
             if on_disk.remove(&id.to_string()) {
                 stats.add(&q);
+                spooled.extend(q.seq);
             } else {
-                tracing::error!(kind = hopmail_core::telemetry::kind::SPOOL_IO, msg = %id, "indexed message has no file; dropping the row");
+                tracing::error!(kind = hopmail_core::telemetry::kind::LOST, msg = %id, seq = ?q.seq, "an accepted message's file is gone; dropping the row");
                 store.remove_queued(id)?;
             }
         }
@@ -278,6 +285,7 @@ impl Spool {
             std::fs::remove_file(dir.join(format!("{orphan}.hop")))?;
         }
         let memory_max = limits.inflight_memory.bytes();
+        let ledger = Arc::new(Ledger::open(store.clone(), spooled)?);
         let this = Self {
             dir,
             tmp,
@@ -289,6 +297,7 @@ impl Spool {
                 used: AtomicU64::new(0),
                 max: memory_max,
             }),
+            ledger,
         };
         this.update_refusing();
         Ok(this)
@@ -321,10 +330,33 @@ impl Spool {
         self.memory.used.load(Ordering::Acquire)
     }
 
-    /// Makes a draft durable and indexes it. On success the relay may answer 250.
+    /// The ledger.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// Makes a draft durable and indexes it under `seq`. On success the relay may answer 250;
+    /// on failure `seq` is voided.
     pub async fn commit(
         &self,
+        draft: Draft,
+        seq: Seq,
+        rcpt_hashes: Vec<String>,
+        sender_domain_hash: String,
+    ) -> Result<MessageId, SpoolError> {
+        let r = self
+            .commit_inner(draft, seq, rcpt_hashes, sender_domain_hash)
+            .await;
+        if r.is_err() {
+            self.ledger.void(seq).await;
+        }
+        r
+    }
+
+    async fn commit_inner(
+        &self,
         mut draft: Draft,
+        seq: Seq,
         rcpt_hashes: Vec<String>,
         sender_domain_hash: String,
     ) -> Result<MessageId, SpoolError> {
@@ -346,6 +378,7 @@ impl Spool {
             sender_domain_hash,
             lease: None,
             attempts: 0,
+            seq: Some(seq),
         };
         let id = draft.id;
         let q2 = q.clone();
@@ -377,6 +410,9 @@ impl Spool {
         }
         sync_dir(&self.dir).await?;
         if let Some(q) = self.store.run(move |s| s.remove_queued(id)).await? {
+            if let Some(seq) = q.seq {
+                self.ledger.settled(seq);
+            }
             self.stats
                 .lock()
                 .expect("stats lock is never poisoned")
@@ -505,7 +541,10 @@ mod tests {
     async fn put(s: &Spool, bytes: usize, rcpt: &str, sender: &str) -> MessageId {
         let mut d = s.begin();
         d.write(&vec![b'x'; bytes]).await.unwrap();
-        s.commit(d, vec![rcpt.into()], sender.into()).await.unwrap()
+        let seq = s.ledger().assign();
+        s.commit(d, seq, vec![rcpt.into()], sender.into())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -557,7 +596,8 @@ mod tests {
         assert_eq!(s.inflight_memory(), 500);
         assert!(dir.path().join(format!("spool/tmp/{}", big.id())).exists());
 
-        let id = s.commit(big, vec![], String::new()).await.unwrap();
+        let seq = s.ledger().assign();
+        let id = s.commit(big, seq, vec![], String::new()).await.unwrap();
         assert_eq!(std::fs::read(s.path_of(id)).unwrap().len(), 1_100);
         small.abort().await;
         assert_eq!(s.inflight_memory(), 0, "freed on abort");

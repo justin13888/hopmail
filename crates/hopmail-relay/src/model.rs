@@ -230,6 +230,9 @@ pub struct Queued {
     /// How many times it's been leased.
     #[serde(default)]
     pub attempts: u32,
+    /// Its place in the ledger.
+    #[serde(default)]
+    pub seq: Option<hopmail_core::link::Seq>,
 }
 
 /// A lease on a queued message.

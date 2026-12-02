@@ -451,14 +451,92 @@ pub fn client_config(
     Ok(c)
 }
 
-/// Relay → drain, first on each stream: a sealed message of `size` bytes follows.
+/// A message's place in the relay's ledger: `n` counts up from 1, without gaps, within each
+/// `epoch` (one per relay start).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Seq {
+    /// The relay start it belongs to.
+    pub epoch: u64,
+    /// Its number within the epoch.
+    pub n: u64,
+}
+
+impl std::fmt::Display for Seq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.epoch, self.n)
+    }
+}
+
+/// Relay → drain, the first frame on each stream.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Request {
+    /// A sealed message of `size` bytes follows; answered with a [`Verdict`].
+    Offer(Offer),
+    /// The relay's side of the ledger; answered with a [`StatusAck`].
+    Status(Status),
+    /// Anything a newer relay may send that this drain doesn't know; the stream is dropped.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A sealed message.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Offer {
     /// The message id.
     pub id: String,
     /// Sealed bytes that follow the frame.
     pub size: u64,
+    /// Its place in the ledger.
+    #[serde(default)]
+    pub seq: Option<Seq>,
 }
+
+/// Every ledger number the relay hasn't seen settled. Any number below `next` in `epoch` that
+/// isn't here was answered `durable` by the drain: if the drain has no record of it, it's lost.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Status {
+    /// The relay's current epoch.
+    pub epoch: u64,
+    /// The next number it will hand out in `epoch`.
+    pub next: u64,
+    /// Numbers, in any epoch, whose message the relay still holds or is handing over: inclusive
+    /// runs `[epoch, from, to]`.
+    pub open: Vec<(u64, u64, u64)>,
+    /// Numbers handed out for a message that was then neither taken nor spooled (the sender got
+    /// a 4xx). Repeated until acknowledged.
+    pub void: Vec<Seq>,
+}
+
+impl Status {
+    /// Whether `s` is in [`Self::open`].
+    #[must_use]
+    pub fn is_open(&self, s: Seq) -> bool {
+        self.open
+            .iter()
+            .any(|&(e, from, to)| e == s.epoch && (from..=to).contains(&s.n))
+    }
+
+    /// Packs sorted numbers into runs.
+    #[must_use]
+    pub fn runs(sorted: impl IntoIterator<Item = Seq>) -> Vec<(u64, u64, u64)> {
+        let mut out: Vec<(u64, u64, u64)> = Vec::new();
+        for s in sorted {
+            match out.last_mut() {
+                Some((e, _, to)) if *e == s.epoch && *to + 1 == s.n => *to = s.n,
+                _ => out.push((s.epoch, s.n, s.n)),
+            }
+        }
+        out
+    }
+}
+
+/// Drain → relay: the status is recorded.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusAck {}
+
+/// The largest status frame: room for a full spool of scattered numbers.
+pub const MAX_STATUS_FRAME: usize = 16 << 20;
 
 /// What became of an offered message.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -502,10 +580,18 @@ pub async fn write_frame<T: Serialize>(
 pub async fn read_frame<T: serde::de::DeserializeOwned>(
     recv: &mut quinn::RecvStream,
 ) -> Result<T, String> {
+    read_frame_max(recv, MAX_FRAME).await
+}
+
+/// Reads one frame of at most `max` bytes.
+pub async fn read_frame_max<T: serde::de::DeserializeOwned>(
+    recv: &mut quinn::RecvStream,
+    max: usize,
+) -> Result<T, String> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await.map_err(|e| e.to_string())?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > max {
         return Err(format!("frame of {len} bytes is over the limit"));
     }
     let mut body = vec![0u8; len];
@@ -585,10 +671,11 @@ mod tests {
             .unwrap();
         assert_eq!(hs.protocol.as_deref(), Some(ALPN));
 
-        let offer = Offer {
+        let offer = Request::Offer(Offer {
             id: "m1".into(),
             size: 3,
-        };
+            seq: Some(Seq { epoch: 1, n: 1 }),
+        });
         let o2 = offer.clone();
         let relay_side = tokio::spawn(async move {
             let (mut send, mut recv) = relay.open_bi().await.unwrap();
@@ -598,7 +685,7 @@ mod tests {
             (read_frame::<Verdict>(&mut recv).await.unwrap(), relay)
         });
         let (mut send, mut recv) = drain.accept_bi().await.unwrap();
-        assert_eq!(read_frame::<Offer>(&mut recv).await.unwrap(), offer);
+        assert_eq!(read_frame::<Request>(&mut recv).await.unwrap(), offer);
         let mut body = [0u8; 3];
         recv.read_exact(&mut body).await.unwrap();
         assert_eq!(&body, b"abc");
@@ -635,5 +722,34 @@ mod tests {
     fn unknown_outcomes_read_as_unknown() {
         let v: Verdict = serde_json::from_str(r#"{"outcome":"delivered"}"#).unwrap();
         assert_eq!(v.outcome, Outcome::Unknown);
+    }
+
+    #[test]
+    fn requests_are_tagged_and_unknown_ones_parse() {
+        let r: Request =
+            serde_json::from_str(r#"{"type":"offer","id":"a","size":1,"later":true}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Offer(Offer {
+                id: "a".into(),
+                size: 1,
+                seq: None
+            })
+        );
+        let r: Request = serde_json::from_str(r#"{"type":"rekey","x":1}"#).unwrap();
+        assert_eq!(r, Request::Unknown);
+    }
+
+    #[test]
+    fn status_runs() {
+        let s = |epoch, n| Seq { epoch, n };
+        let runs = Status::runs([s(1, 4), s(1, 5), s(1, 7), s(2, 1), s(2, 2)]);
+        assert_eq!(runs, vec![(1, 4, 5), (1, 7, 7), (2, 1, 2)]);
+        let st = Status {
+            open: runs,
+            ..Status::default()
+        };
+        assert!(st.is_open(s(1, 5)) && st.is_open(s(2, 2)));
+        assert!(!st.is_open(s(1, 6)) && !st.is_open(s(3, 1)));
     }
 }

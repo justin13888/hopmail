@@ -52,6 +52,8 @@ The drain dials the relay over QUIC and keeps the connection up; the relay hands
 
 The link key only proves who is talking; it can't open mail. Whoever steals the relay's key can pose as the relay to the drain, and whoever steals the drain's can receive sealed mail, still unopenable without the sealing key.
 
+**The ledger** catches a message lost anyway, by a bug or a disk. Each message the relay accepts gets the next number in its epoch (one per relay start, no gaps), recorded by the drain as it takes custody. Every 30 seconds the relay sends the numbers it still holds and those whose sender got a `4xx`; any other number the drain doesn't have is an accepted message neither side has, logged as an error of kind `lost`. A number handed out just as the relay crashed is only a warning: that sender most likely never got its `250`.
+
 The path MTU is discovered as QUIC runs, so nothing needs tuning. `link.initial_mtu` only skips the probing on a path known to carry larger datagrams, such as a WireGuard tunnel (1380).
 
 ## Recipients and aliases
@@ -317,7 +319,7 @@ The user, alias, token and status commands talk to the running relay through `da
 
 ## Operations
 
-**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
+**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
 
 **Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the relay fails when the spool isn't writable.
 
@@ -331,6 +333,7 @@ The user, alias, token and status commands talk to the running relay through `da
 | `hopmail_drain_link_up == 0` for 10m | The drain can't reach the relay | DNS, UDP blocked, or a link key that doesn't match the other side's pin (`kind="handoff"`) |
 | `hopmail_drain_custody_oldest_seconds > 3600` | Something in custody isn't getting delivered | `hopmail_drain_messages_total` by `result`, and the drain's logs |
 | `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays in custody | The drain logs downstream's reply |
+| `hopmail_drain_ledger_gaps_total{class="lost"}` | An accepted message is gone (also `kind="lost"` errors) | The log names its ledger number; check both disks |
 | `hopmail_drain_messages_total{result="unopenable"}` | A message the drain can't open, or sealed to an extra key (`kind="pinning"`) | Treat pinning as a possible relay compromise |
 | `rate(hopmail_relay_spills_total[15m]) > 0` with the link up | The drain is slow to take custody; senders wait up to `handoff_timeout` | `hopmail_relay_handoff_seconds`, and the drain's disk |
 

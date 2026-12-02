@@ -6,6 +6,7 @@
 
 pub mod custody;
 pub mod deliver;
+pub mod ledger;
 pub mod link;
 pub mod metrics;
 pub mod process;

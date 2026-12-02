@@ -15,7 +15,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use hopmail_core::link::{Seq, Status};
 use hopmail_core::telemetry::kind;
+
+use crate::ledger::{self, Gaps};
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -158,6 +161,7 @@ impl Custody {
         let tx = db.begin_write()?;
         tx.open_table(MESSAGES)?;
         tx.open_table(DONE)?;
+        ledger::create(&tx)?;
         tx.commit()?;
         let this = Self {
             dir,
@@ -217,9 +221,10 @@ impl Custody {
     }
 
     /// Takes custody of a sealed message: writes, fsyncs, renames, fsyncs the directory, then
-    /// commits the row. Returns once it's durable. Receiving an id already in custody does
+    /// commits the row and its ledger number together. Returns once it's durable. Receiving an id
+    /// in custody, or a number already received (the message may be delivered and gone), does
     /// nothing, so a repeated offer is harmless.
-    pub async fn receive(&self, id: &str, sealed: &[u8]) -> Result<()> {
+    pub async fn receive(&self, id: &str, seq: Option<Seq>, sealed: &[u8]) -> Result<()> {
         check_id(id)?;
         if !self
             .receiving
@@ -231,7 +236,7 @@ impl Custody {
                 "this message is being received already",
             )));
         }
-        let r = self.receive_inner(id, sealed).await;
+        let r = self.receive_inner(id, seq, sealed).await;
         self.receiving
             .lock()
             .expect("receiving lock is never poisoned")
@@ -239,10 +244,10 @@ impl Custody {
         r
     }
 
-    async fn receive_inner(&self, id: &str, sealed: &[u8]) -> Result<()> {
+    async fn receive_inner(&self, id: &str, seq: Option<Seq>, sealed: &[u8]) -> Result<()> {
         let this = self.clone();
         let id2 = id.to_owned();
-        if tokio::task::spawn_blocking(move || this.contains(&id2))
+        if tokio::task::spawn_blocking(move || this.has(&id2, seq))
             .await
             .map_err(|e| CustodyError::Io(std::io::Error::other(e)))??
         {
@@ -267,11 +272,42 @@ impl Custody {
             ..Entry::default()
         };
         let (this, id2) = (self.clone(), id.to_owned());
-        tokio::task::spawn_blocking(move || this.put(&id2, &entry))
+        tokio::task::spawn_blocking(move || this.insert(&id2, seq, &entry))
             .await
             .map_err(|e| CustodyError::Io(std::io::Error::other(e)))??;
         self.added.notify_one();
         Ok(())
+    }
+
+    /// Whether a message is here already, or its number was received.
+    fn has(&self, id: &str, seq: Option<Seq>) -> Result<bool> {
+        if self.contains(id)? {
+            return Ok(true);
+        }
+        let Some(seq) = seq else { return Ok(false) };
+        let tx = self.db.begin_write()?;
+        let r = ledger::received(&tx, seq)?;
+        tx.abort()?;
+        Ok(r)
+    }
+
+    fn insert(&self, id: &str, seq: Option<Seq>, e: &Entry) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(MESSAGES)?
+            .insert(id, serde_json::to_vec(e)?.as_slice())?;
+        if let Some(seq) = seq {
+            ledger::record(&tx, seq)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Checks the ledger against the relay's status; see [`crate::ledger`].
+    pub fn reconcile_ledger(&self, status: &Status) -> Result<Gaps> {
+        let tx = self.db.begin_write()?;
+        let g = ledger::reconcile(&tx, status)?;
+        tx.commit()?;
+        Ok(g)
     }
 
     fn put(&self, id: &str, e: &Entry) -> Result<()> {
@@ -394,14 +430,15 @@ mod tests {
     async fn receive_deliver_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let c = Custody::open(dir.path()).unwrap();
-        c.receive("01A", b"sealed-a").await.unwrap();
-        c.receive("01A", b"again").await.unwrap();
+        let seq = |n| Some(Seq { epoch: 1, n });
+        c.receive("01A", seq(1), b"sealed-a").await.unwrap();
+        c.receive("01A", seq(1), b"again").await.unwrap();
         assert_eq!(
             c.read("01A").await.unwrap(),
             b"sealed-a",
             "a repeat is ignored"
         );
-        c.receive("01B", b"sealed-b").await.unwrap();
+        c.receive("01B", seq(2), b"sealed-b").await.unwrap();
         assert_eq!(c.usage().unwrap().messages, 2);
 
         c.mark_delivered("01A", "a@x\0b@y").unwrap();
@@ -412,6 +449,9 @@ mod tests {
         c.remove("01A").await.unwrap();
         assert!(c.delivered("01A").unwrap().is_empty());
         assert!(!c.contains("01A").unwrap());
+        // Offered again after delivery (the answer was lost): recognised by its number.
+        c.receive("01A", seq(1), b"sealed-a").await.unwrap();
+        assert!(!c.contains("01A").unwrap(), "not delivered twice");
 
         // Leftovers of an interrupted receive go; a row without a file is dropped.
         std::fs::write(dir.path().join("custody/tmp/01C"), b"x").unwrap();
@@ -428,7 +468,7 @@ mod tests {
     async fn ids_must_be_plain() {
         let dir = tempfile::tempdir().unwrap();
         let c = Custody::open(dir.path()).unwrap();
-        assert!(c.receive("../x", b"x").await.is_err());
-        assert!(c.receive("", b"x").await.is_err());
+        assert!(c.receive("../x", None, b"x").await.is_err());
+        assert!(c.receive("", None, b"x").await.is_err());
     }
 }

@@ -6,6 +6,7 @@ pub mod aliases;
 pub mod api;
 pub mod auth;
 pub mod control;
+pub mod ledger;
 pub mod limits;
 pub mod link;
 pub mod metrics;

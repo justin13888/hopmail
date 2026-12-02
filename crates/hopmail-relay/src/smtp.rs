@@ -1086,13 +1086,15 @@ impl Session {
         let id = draft.id();
         let span = tracing::info_span!("message", msg = %id);
         async {
+            let seq = self.ctx.spool.ledger().assign();
             if let Some(link) = self.ctx.link.clone() {
                 let handed = match draft.in_memory() {
-                    Some(sealed) => link.hand_over(id, sealed).await,
+                    Some(sealed) => link.hand_over(id, seq, sealed).await,
                     None => Err("memory"),
                 };
                 match handed {
                     Ok(()) => {
+                        self.ctx.spool.ledger().settled(seq);
                         draft.abort().await;
                         self.accepted(&tx, size).await;
                         info!(size, rcpts = tx.rcpts.len(), "handed to the drain");
@@ -1102,7 +1104,12 @@ impl Session {
                     Err(reason) => inc(&self.ctx.metrics.spills, &[("reason", reason)]),
                 }
             }
-            match self.ctx.spool.commit(draft, hashes, tx.sender_domain_hash.clone()).await {
+            match self
+                .ctx
+                .spool
+                .commit(draft, seq, hashes, tx.sender_domain_hash.clone())
+                .await
+            {
                 Ok(id) => {
                     self.accepted(&tx, size).await;
                     info!(size, rcpts = tx.rcpts.len(), "spooled");

@@ -9,13 +9,13 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use hopmail_core::config::DrainLink;
-use hopmail_core::link::{self, Offer, Outcome, Verdict};
+use hopmail_core::link::{self, Offer, Outcome, Request, Status, StatusAck, Verdict};
 use hopmail_core::telemetry::kind;
 use tokio::sync::watch;
 use tracing::{Instrument as _, debug, info, warn};
 
 use crate::custody::Custody;
-use crate::metrics::DrainMetrics;
+use crate::metrics::{DrainMetrics, inc};
 
 /// The largest sealed message accepted: well above any sane `max_message_size` plus sealing
 /// overhead.
@@ -171,10 +171,15 @@ async fn handle(
     custody: Custody,
     metrics: DrainMetrics,
 ) {
-    let offer: Offer = match link::read_frame(&mut recv).await {
-        Ok(o) => o,
+    let offer: Offer = match link::read_frame_max(&mut recv, link::MAX_STATUS_FRAME).await {
+        Ok(Request::Offer(o)) => o,
+        Ok(Request::Status(st)) => return status(send, st, custody, metrics).await,
+        Ok(Request::Unknown) => {
+            debug!("a request this drain doesn't know; ignored");
+            return;
+        }
         Err(e) => {
-            warn!(kind = kind::HANDOFF, error = %e, "unreadable offer");
+            warn!(kind = kind::HANDOFF, error = %e, "unreadable request");
             return;
         }
     };
@@ -193,7 +198,7 @@ async fn handle(
             return;
         }
         metrics.touch();
-        match custody.receive(&offer.id, &sealed).await {
+        match custody.receive(&offer.id, offer.seq, &sealed).await {
             Ok(()) => {
                 debug!(msg = %offer.id, size = offer.size, "in custody");
                 Verdict {
@@ -217,5 +222,36 @@ async fn handle(
     };
     if let Err(e) = sent.await {
         warn!(kind = kind::HANDOFF, msg = %offer.id, error = %e, "couldn't answer the relay; it'll offer the message again");
+    }
+}
+
+/// Checks the ledger against the relay's status, reports gaps, and acknowledges.
+async fn status(mut send: quinn::SendStream, st: Status, custody: Custody, metrics: DrainMetrics) {
+    let epoch = st.epoch;
+    let gaps = match tokio::task::spawn_blocking(move || custody.reconcile_ledger(&st)).await {
+        Ok(Ok(g)) => g,
+        Ok(Err(e)) => {
+            metrics.error(kind::SPOOL_IO);
+            tracing::error!(kind = kind::SPOOL_IO, error = %e, "checking the ledger failed");
+            return;
+        }
+        Err(_) => return,
+    };
+    for s in &gaps.lost {
+        metrics.error(kind::LOST);
+        inc(&metrics.ledger_gaps, &[("class", "lost")]);
+        tracing::error!(kind = kind::LOST, seq = %s, "the relay accepted a message the drain never received, and no longer has it");
+    }
+    for s in &gaps.unconfirmed {
+        inc(&metrics.ledger_gaps, &[("class", "unconfirmed")]);
+        warn!(kind = kind::LOST, seq = %s, "a message was being handed over when the relay stopped; its sender most likely got no 250 and retried");
+    }
+    debug!(epoch, "ledger checked");
+    let sent = async {
+        link::write_frame(&mut send, &StatusAck {}).await?;
+        send.finish().map_err(|e| e.to_string())
+    };
+    if let Err(e) = sent.await {
+        debug!(error = %e, "couldn't acknowledge the ledger status");
     }
 }

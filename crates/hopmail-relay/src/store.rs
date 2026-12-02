@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hopmail_core::id::MessageId;
+use hopmail_core::link::Seq;
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -22,6 +23,8 @@ const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const LOGINS: TableDefinition<&str, &[u8]> = TableDefinition::new("logins");
 const SPOOL: TableDefinition<u128, &[u8]> = TableDefinition::new("spool");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// Ledger numbers voided and not yet acknowledged by the drain: `(epoch, n)`.
+const VOIDS: TableDefinition<(u64, u64), ()> = TableDefinition::new("voids");
 
 /// Why a state operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +92,7 @@ impl Store {
         tx.open_table(LOGINS)?;
         tx.open_table(SPOOL)?;
         tx.open_table(META)?;
+        tx.open_table(VOIDS)?;
         tx.commit()?;
         Ok(Self { db: Arc::new(db) })
     }
@@ -420,6 +424,57 @@ impl Store {
         Ok(n)
     }
 
+    // --- ledger --------------------------------------------------------------------------------
+
+    /// Starts a new epoch: above the last one, and at least the current Unix time in seconds, so
+    /// epochs keep rising even if this database is replaced.
+    pub fn next_epoch(&self, now_secs: u64) -> Result<u64> {
+        let tx = self.db.begin_write()?;
+        let epoch = {
+            let mut t = tx.open_table(META)?;
+            let last = t.get("epoch")?.map_or(0, |v| v.value());
+            let epoch = (last + 1).max(now_secs);
+            t.insert("epoch", epoch)?;
+            epoch
+        };
+        tx.commit()?;
+        Ok(epoch)
+    }
+
+    /// Records a voided ledger number.
+    pub fn put_void(&self, s: Seq) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(VOIDS)?.insert((s.epoch, s.n), ())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Voided numbers not yet acknowledged.
+    pub fn voids(&self) -> Result<Vec<Seq>> {
+        let tx = self.db.begin_read()?;
+        tx.open_table(VOIDS)?
+            .iter()?
+            .map(|r| {
+                let (k, _) = r?;
+                let (epoch, n) = k.value();
+                Ok(Seq { epoch, n })
+            })
+            .collect()
+    }
+
+    /// Forgets voided numbers the drain acknowledged.
+    pub fn remove_voids(&self, seqs: &[Seq]) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(VOIDS)?;
+            for s in seqs {
+                t.remove((s.epoch, s.n))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // --- spool index ---------------------------------------------------------------------------
 
     /// Indexes a message whose sealed file is already durable. After this commits, the queue
@@ -679,6 +734,7 @@ mod tests {
         let ids: Vec<_> = (0..3).map(|_| MessageId::new()).collect();
         for id in &ids {
             let q = Queued {
+                seq: None,
                 size: 10,
                 arrived_at: 0,
                 rcpt_hashes: vec![],

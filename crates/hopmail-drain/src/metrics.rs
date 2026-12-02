@@ -39,6 +39,9 @@ pub struct DrainMetrics {
     pub custody_oldest: Gauge,
     /// `hopmail_drain_custody_seconds`: from taking custody to the last recipient's 2xx.
     pub custody_seconds: Histogram,
+    /// `hopmail_drain_ledger_gaps_total{class}`: `lost` (an accepted message neither side has)
+    /// or `unconfirmed` (handed over as the relay crashed; the sender likely retried).
+    pub ledger_gaps: Counters,
 }
 
 impl DrainMetrics {
@@ -54,6 +57,7 @@ impl DrainMetrics {
             custody_bytes: Gauge::default(),
             custody_oldest: Gauge::default(),
             custody_seconds: Histogram::new([0.05, 0.25, 1.0, 5.0, 30.0, 300.0, 3600.0, 86400.0]),
+            ledger_gaps: Counters::default(),
         };
         r.register(
             "hopmail_drain_deliveries",
@@ -90,6 +94,11 @@ impl DrainMetrics {
             "hopmail_drain_custody_oldest_seconds",
             "Time the oldest message has been in custody",
             m.custody_oldest.clone(),
+        );
+        r.register(
+            "hopmail_drain_ledger_gaps",
+            "Ledger numbers the drain never received, by class",
+            m.ledger_gaps.clone(),
         );
         r.register(
             "hopmail_drain_custody_seconds",
