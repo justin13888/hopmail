@@ -409,6 +409,22 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
@@ -502,6 +518,22 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
@@ -633,6 +665,22 @@ export interface operations {
                 headers: {
                     /** @description Where the created resource lives */
                     Location: string;
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
@@ -775,6 +823,22 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
@@ -876,6 +940,22 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
@@ -981,6 +1061,22 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
@@ -1126,6 +1222,22 @@ export interface operations {
             /** @description the request succeeded and there is no content to send */
             204: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -1242,6 +1354,22 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
@@ -1343,6 +1471,22 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
                     [name: string]: unknown;
                 };
                 content: {
