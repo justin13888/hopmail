@@ -22,7 +22,7 @@ hopmail-drain = { path = "crates/hopmail-drain", version = "=0.1.0-alpha.1" }
 age = { version = "=0.13.0", default-features = false, features = ["async"] }
 age-core = "0.13"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-base64 = "0.22"
+base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
