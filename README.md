@@ -215,22 +215,35 @@ Try the whole thing locally with `mise run dev`: relay, drain, Dex for sign-in a
 
 ### Kubernetes
 
-Install one chart per side, usually in different clusters:
+Install one chart per side, usually in different clusters. Make the keys on a workstation with the release binaries (the images are distroless, and files they write belong to uid 65532), one directory per Secret:
 
 ```sh
-helm install mx oci://ghcr.io/justin13888/charts/hopmail-relay --set-file config=relay.toml -f relay-values.yaml
-helm install drain oci://ghcr.io/justin13888/charts/hopmail-drain --set-file config=drain.toml -f drain-values.yaml
+mkdir relay-keys drain-keys
+hopmail-drain keygen --out drain-keys/drain.key > relay-keys/drain.pub
+hopmail-drain keygen --out recovery.key > relay-keys/recovery.pub  # keep recovery.key offline
+hopmail-drain link-key --out drain-keys/link.key   # prints the relay's link.drain_key
+hopmail-relay link-key --out relay-keys/link.key   # prints the drain's link.relay_key
+hopmail-relay directory-key --out relay-keys/directory.key  # back it up apart from data_dir
+kubectl create secret generic hopmail-keys --from-file=relay-keys        # relay's cluster
+kubectl create secret generic hopmail-drain-keys --from-file=drain-keys  # drain's cluster
 ```
 
-The relay runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; otherwise set `proxy_protocol`), and the link on its own UDP LoadBalancer Service. Mount keys and certificates as Secrets through `volumes`; certificates reload when the files change. The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). Each chart's `values.yaml` ([relay](charts/hopmail-relay/values.yaml), [drain](charts/hopmail-drain/values.yaml)) documents every value, and its `ci/` directory has a working example.
+Write `relay.toml` and `drain.toml` from the charts' `ci/` examples with those files under `/etc/hopmail/keys/` (`seal.recipients` lists both `.pub` files, so `expect_stanzas = 2`). Each config's `telemetry.listen` must use the chart's `metrics` port, which the probes use. Then install, naming the version while it's a pre-release (Helm skips those otherwise):
+
+```sh
+helm install mx oci://ghcr.io/justin13888/charts/hopmail-relay --version 0.1.0-alpha.1 --set-file config=relay.toml -f relay-values.yaml
+helm install drain oci://ghcr.io/justin13888/charts/hopmail-drain --version 0.1.0-alpha.1 --set-file config=drain.toml -f drain-values.yaml
+```
+
+The relay runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service (port 25 to the chart's `smtp` port) with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; leave `proxy_protocol` unset then), and the link on its own UDP LoadBalancer Service, which may get a different address. Mount the SMTP certificate's Secret through `volumes` too; certificates reload when the files change. The charts have no Ingress: route `public_url`'s host and each `mta-sts.<domain>` over HTTPS to the relay's ClusterIP Service, port `api`. Run the management commands with `kubectl exec mx-relay-0 -- hopmail-relay user add …` (the pod is `<release>-relay-0`). The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). Each chart's `values.yaml` ([relay](charts/hopmail-relay/values.yaml), [drain](charts/hopmail-drain/values.yaml)) documents every value.
 
 ### DNS
 
-Besides the MX record for the relay's `hostname`:
+Besides the MX record for the relay's `hostname`, with `A`/`AAAA` records for that name at the SMTP Service's address (and a name for the link Service's address, for the drain's `link.relay`, if it differs):
 
 - **MTA-STS** tells senders to require TLS with a valid certificate. Set `api.mta_sts`, serve the API as `https://mta-sts.<domain>` for each domain (a certificate for that name), and publish `_mta-sts.<domain> TXT "v=STSv1; id=…"` with the id the relay logs at startup; it changes when the policy does. Start with `mode = "testing"`.
 - **TLS-RPT**: `_smtp._tls.<domain> TXT "v=TLSRPTv1; rua=mailto:…"` asks senders for daily reports of TLS failures. Point it at an alias.
-- **DANE**, for senders that validate DNSSEC, needs a signed zone: publish `_25._tcp.<hostname> TLSA 3 1 1 <hash>`, the SHA-256 of the certificate's public key (`openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | sha256sum`). Renew with the same key (certbot `--reuse-key`), or publish the next key's record a few TTLs before switching. A record that doesn't match makes those senders defer, never fall back to plaintext; the relay checks hourly and warns (kind `tls`). A sender whose own resolver fails DNSSEC defers only its own mail.
+- **DANE**, for senders that validate DNSSEC, needs a signed zone: publish `_25._tcp.<hostname> TLSA 3 1 1 <hash>`, the SHA-256 of the certificate's public key (`openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | sha256sum`). Renew with the same key (certbot `--reuse-key`; cert-manager `privateKey.rotationPolicy: Never`, since newer versions default to `Always`), or publish the next key's record a few TTLs before switching. A record that doesn't match makes those senders defer, never fall back to plaintext; the relay checks hourly and warns (kind `tls`). A sender whose own resolver fails DNSSEC defers only its own mail.
 
 ### The mail server
 

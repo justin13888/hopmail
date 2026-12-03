@@ -4,7 +4,7 @@ How hopmail goes from first deployment to something others can rely on. Each sta
 
 ## Stage 1: alpha, on the author's domain (`0.1.0-alpha.N`)
 
-The author's own mail goes through hopmail from the first alpha, with the previous MX kept as a lower-priority backup until stage 1 ends. Alphas ship as often as fixes land.
+The author's own mail goes through hopmail from the first alpha. A domain that had an MX keeps it as a lower-priority backup until stage 1 ends; one that had none has only senders' own retry queues (typically days) behind an outage, so alerting on [what to watch](README.md#what-to-watch) is set up before the MX record is published. Alphas ship as often as fixes land.
 
 Exit criteria, for `0.1.0`:
 
@@ -20,7 +20,7 @@ Exit criteria, for `0.1.0`:
 - [ ] No cargo-vet exemptions left for direct dependencies.
 - [ ] The first fixture set committed (`mise run fixtures` at `0.1.0`), and one more with every release after, so each version is tested against every older one's data.
 
-Then the previous MX is removed and `0.1.0` is released.
+Then any previous MX is removed and `0.1.0` is released.
 
 ## Stage 2: `0.1.x` in production
 
