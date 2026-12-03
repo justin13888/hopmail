@@ -1,0 +1,180 @@
+# Tools and tasks for hopmail. Hooks, CI and a human run the same `mise run <task>`.
+#
+# Rust itself comes from rustup via rust-toolchain.toml, not mise. Every tool here is a prebuilt
+# binary pinned to an exact version and locked by checksum in mise.lock.
+
+min_version = "2026.10.0"
+
+[settings]
+lockfile = true
+
+[tools]
+# Hooks and commit convention
+hk = "2.15.0"
+pkl = "0.33.1"
+cocogitto = "7.0.0"
+# Cargo subcommands
+cargo-deny = "0.22.2"
+"github:mozilla/cargo-vet" = "0.10.4"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
+"github:taiki-e/cargo-hack" = "0.6.46"
+"github:obi1kenobi/cargo-semver-checks" = "0.51.0"
+release-plz = "0.4.3"
+git-cliff = "2.14.2"
+# Linters
+taplo = "0.10.0"
+typos = "1.53.0"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+zizmor = "1.33.1"
+# Diagrams, deployment
+d2 = "0.10.1"
+helm = "4.3.2"
+kubeconform = "0.8.0"
+# Web UI
+node = "24.23.0"
+pnpm = "12.25.1"
+
+[env]
+# Must match `rust-version` in Cargo.toml.
+MSRV = "1.98"
+HK_MISE = "1"
+
+[hooks]
+postinstall = "hk install --mise"
+
+[tasks.setup]
+description = "Install the Rust toolchain, the git hooks and the web UI's dependencies"
+run = ["rustup toolchain install", "hk install --mise", "pnpm -C web install --frozen-lockfile"]
+
+[tasks.fmt]
+description = "Format Rust, TOML and web sources"
+run = ["cargo fmt --all", "taplo format", "pnpm -C web run format"]
+
+[tasks.lint]
+description = "Run every hk linter in check mode over the whole tree"
+run = "hk check --all"
+
+[tasks.fix]
+description = "Run every hk linter in fix mode over the whole tree"
+run = "hk fix --all"
+
+[tasks.check]
+description = "Cheap local gate: type-check every crate and feature"
+run = "cargo check --workspace --all-targets --all-features --locked"
+
+[tasks.clippy]
+description = "Lint every target and feature, denying warnings"
+run = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+
+[tasks.test]
+description = "Run the test suite with nextest, then the doctests"
+run = [
+  "cargo nextest run --workspace --all-features --locked --no-tests=pass",
+  "cargo test --doc --workspace --all-features --locked",
+]
+
+[tasks.doc]
+description = "Build the docs, denying warnings"
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --workspace --all-features --no-deps --locked"
+
+[tasks.deny]
+description = "Licences, advisories, bans and sources"
+run = "cargo deny --all-features check"
+
+[tasks.vet]
+description = "Every crate in the graph is audited or comes from a trusted publisher"
+run = "cargo vet --locked"
+
+[tasks.msrv]
+description = "Check the workspace builds on the MSRV"
+run = [
+  "rustup toolchain install $MSRV --profile minimal",
+  "cargo hack check --rust-version --workspace --all-targets --all-features --locked",
+]
+
+[tasks.semver]
+description = "Check published crates for semver violations against crates.io"
+run = "scripts/semver.sh"
+
+[tasks."commits:check"]
+description = "Check every commit on the branch follows the commit convention"
+run = "cog check"
+
+[tasks.diagrams]
+description = "Render docs/diagrams/*.d2 to SVG"
+run = "scripts/diagrams.sh"
+
+[tasks.fuzz]
+description = "Fuzz one target (smtp_session, proxy_header, seal_frame, link_frames); needs nightly and cargo-fuzz"
+dir = "fuzz"
+run = "cargo +nightly fuzz run"
+
+[tasks.fixtures]
+description = "Write this version's fixture set to crates/hopmail-e2e/fixtures/<version>/ (once per release; never overwrites)"
+run = "cargo run -q -p hopmail-e2e --bin fixtures --"
+
+[tasks."diagrams:check"]
+description = "Fail if a committed SVG differs from what its .d2 source renders"
+run = "scripts/diagrams.sh --check"
+
+[tasks.openapi]
+description = "Write the OpenAPI documents in openapi/ from the code"
+run = "scripts/openapi.sh"
+
+[tasks."openapi:check"]
+description = "Fail if a committed OpenAPI document differs from what the code produces"
+run = "scripts/openapi.sh --check"
+
+[tasks."web:build"]
+description = "Generate the API types, build the web UI and copy it where the queue crate embeds it"
+run = "scripts/web.sh build"
+
+[tasks."web:check"]
+description = "Lint, type-check and build the web UI, and fail if the embedded copy is stale"
+run = "scripts/web.sh check"
+
+[tasks."deps:check"]
+description = "Every direct dependency (Cargo and pnpm) has a row in DEPENDENCIES.md"
+run = "scripts/deps-ledger.sh"
+
+[tasks.chart]
+description = "Lint both Helm charts and validate their rendered manifests"
+run = "scripts/chart.sh check"
+
+[tasks.image]
+description = "Build both container images locally"
+run = [
+  "podman build -f Containerfile --target relay -t localhost/hopmail-relay:dev .",
+  "podman build -f Containerfile --target drain -t localhost/hopmail-drain:dev .",
+]
+
+[tasks.dev]
+description = "Run relay, drain, Dex and Mailpit locally"
+run = ["scripts/dev.sh", "podman compose -f compose.dev.yaml up --build"]
+
+[tasks."ci:light"]
+description = "What every pull request runs"
+run = [
+  "mise run lint",
+  "mise run deny",
+  "mise run vet",
+  "mise run deps:check",
+  "mise run diagrams:check",
+  "mise run commits:check",
+]
+
+[tasks."ci:full"]
+description = "Everything CI runs on release pull requests and on quiet master nights"
+run = [
+  "mise run ci:light",
+  "mise run clippy",
+  "mise run test",
+  "mise run doc",
+  "mise run openapi:check",
+  "mise run web:check",
+  "mise run chart",
+  "mise run msrv",
+  "mise run semver",
+]

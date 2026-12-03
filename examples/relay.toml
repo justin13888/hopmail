@@ -1,0 +1,63 @@
+# The relay (`hopmail-relay`), on the public host. Every key is described in the README.
+
+[log]
+level = "info"
+format = "json"
+
+[telemetry]
+listen = "[::]:9090"
+# otlp_endpoint = "http://otel-collector:4318"
+
+[relay]
+hostname = "mx.example.org"
+domains = ["example.org"]
+listen = "[::]:2525"
+proxy_protocol = { trusted = ["10.0.0.0/8"] }
+tls = { cert = "/run/tls/tls.crt", key = "/run/tls/tls.key", require = true }
+data_dir = "/var/lib/hopmail"
+# Outside data_dir, on a secret mount; `hopmail-relay directory-key --out FILE` makes one.
+directory_key_file = "/etc/hopmail/keys/directory.key"
+pending_ttl = "7d"
+history_days = 365
+default_target = "me@mail.internal.example.org"
+
+[relay.limits]
+max_message_size = "25MiB"
+max_bytes = "4GiB"
+max_messages = 50000
+high_water = 0.9
+low_water = 0.8
+share = { per_recipient = 0.25, per_sender_domain = 0.25 }
+max_age = "30d"
+max_concurrency = 32
+per_source = { connections = 4, rate = "20/min" }
+
+[relay.seal]
+recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
+
+[relay.auth]
+resolver = "system"
+enforce_dmarc_reject = true
+
+[[relay.class]]
+name = "duck"
+kind = "handoff"
+require = { spf_domain = "duck.com", dkim_domain = "duck.com" }
+
+[relay.api]
+listen = "[::]:8080"
+public_url = "https://hopmail.example.org"
+bitwarden_addy = true
+web_ui = true
+
+[relay.api.oidc]
+issuer = "https://id.example.org"
+client_id = "hopmail"
+client_secret_file = "/run/secrets/oidc-client-secret"
+admin_group = "hopmail-admins"
+
+[relay.link]
+# UDP. Only the drain holding `drain_key` gets past the handshake.
+listen = "[::]:4433"
+key = "/etc/hopmail/keys/relay-link.key"
+drain_key = "ed25519:10grqfjiAMChBdEJr+FGGXDW6G1jZXByrvP7ECtsQ18="

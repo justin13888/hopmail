@@ -1,0 +1,50 @@
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Builtins.pkl"
+
+// Cheap linters only: they run on every commit over the staged files. Tests, cargo-deny, cargo-vet
+// and the drift checks are CI's job (`mise run ci:light` / `ci:full`), so hooks stay fast.
+// The Rust steps run once over the workspace rather than per crate: the builtins run per manifest,
+// which fails on the virtual root manifest.
+local linters = new Mapping<String, Step> {
+    ["cargo_fmt"] {
+        glob = List("**/*.rs", "rustfmt.toml")
+        check = "cargo fmt --all --check"
+        fix = "cargo fmt --all"
+    }
+    ["cargo_clippy"] {
+        glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "clippy.toml")
+        check = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+    }
+    ["taplo_format"] = Builtins.taplo_format
+    ["typos"] = Builtins.typos
+    ["actionlint"] = Builtins.actionlint
+    ["zizmor"] = Builtins.zizmor
+    ["shellcheck"] = Builtins.shellcheck
+    ["web"] {
+        glob = List("web/**/*.ts", "web/**/*.tsx", "web/**/*.json", "web/**/*.css")
+        check = "pnpm -C web run lint"
+        fix = "pnpm -C web run format"
+    }
+}
+
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps = linters
+    }
+    ["commit-msg"] {
+        steps {
+            ["cog"] {
+                check = "cog verify --file {{commit_msg_file}}"
+            }
+        }
+    }
+    ["check"] {
+        steps = linters
+    }
+    ["fix"] {
+        fix = true
+        steps = linters
+    }
+}

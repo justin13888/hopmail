@@ -1,0 +1,20 @@
+config: |
+  [telemetry]
+  listen = "0.0.0.0:9091"
+  [drain]
+  data_dir = "/var/lib/hopmail"
+  identities = ["/etc/hopmail/keys/drain.key"]
+  expect_stanzas = 2
+  deliver = { lmtp = "mail.mail.svc:24" }
+  [drain.link]
+  relay = "mx.example.org:4433"
+  key = "/etc/hopmail/keys/link.key"
+  relay_key = "ed25519:Yv8m1c0yQkq3o7qP3s2J5w0dW9b2Zr4mN6xT8aEhKfU="
+ports: {metrics: 9091}
+volumes:
+  - name: keys
+    secret: {secretName: hopmail-drain-keys}
+volumeMounts:
+  - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
+serviceMonitor: {enabled: true}
+prometheusRule: {enabled: true}

@@ -1,0 +1,10 @@
+# Supply-chain settings. Every direct dependency is reviewed in DEPENDENCIES.md and locked in
+# pnpm-lock.yaml; these limit what any dependency, direct or not, can do.
+
+# Don't install a version published less than a week ago: most malicious releases are caught
+# and pulled within days.
+minimumReleaseAge: 10080
+# No install scripts run. Native parts (rolldown, lightningcss, biome) ship as prebuilt
+# optional packages and need none.
+onlyBuiltDependencies: []
+strictDepBuilds: true

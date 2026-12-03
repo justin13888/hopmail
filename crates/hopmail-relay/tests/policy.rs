@@ -1,0 +1,307 @@
+//! The queue's SMTP policy, driven over TCP against a running queue with fake authentication.
+
+#![allow(clippy::unwrap_used, reason = "test code")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use hopmail_relay::aliases::NewAlias;
+use hopmail_relay::auth::{Offline, Spf};
+use hopmail_relay::model::{AliasState, User};
+use hopmail_relay::spool::Spool;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::watch;
+
+struct Queue {
+    port: u16,
+    spool: Spool,
+    _stop: watch::Sender<bool>,
+    _dir: tempfile::TempDir,
+}
+
+/// `limits` is a `[relay.limits]` section, or empty; the banner delay is off unless it sets one.
+async fn start(limits: &str, verify: Offline) -> Queue {
+    let limits = if limits.contains("banner_delay") {
+        limits.to_owned()
+    } else if limits.contains("[relay.limits]") {
+        limits.replace("[relay.limits]", "[relay.limits]\nbanner_delay = \"0s\"")
+    } else {
+        "[relay.limits]\nbanner_delay = \"0s\"".to_owned()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dkey = format!("{}.dkey", dir.path().join("data").display());
+    std::fs::write(
+        &dkey,
+        hopmail_core::hash::HashKey::generate().to_hex().as_str(),
+    )
+    .unwrap();
+    let toml = format!(
+        r#"
+[relay]
+hostname = "mx.example.org"
+domains = ["example.org"]
+listen = "127.0.0.1:{port}"
+data_dir = "{data}"
+directory_key_file = "{data}.dkey"
+default_target = "me@mail.internal"
+seal = {{ none = true }}
+link = {{ listen = "127.0.0.1:0", key = "{key}", drain_key = "{drain}" }}
+{limits}
+[[relay.class]]
+name = "duck"
+kind = "handoff"
+require = {{ spf_domain = "duck.com", dkim_domain = "duck.com" }}
+"#,
+        data = dir.path().join("data").display(),
+        key = dir.path().join("link.key").display(),
+        drain = hopmail_core::link::LinkKey::create(&dir.path().join("drain-link.key"))
+            .unwrap()
+            .0
+            .public(),
+    );
+    hopmail_core::link::LinkKey::create(&dir.path().join("link.key")).unwrap();
+    let q = hopmail_core::config::RelayFile::parse(&toml).unwrap().relay;
+    let mut reg = prometheus_client::registry::Registry::default();
+    let parts = hopmail_relay::run::open(&q, &mut reg).unwrap();
+    let user = User {
+        id: "local:me".into(),
+        name: "me".into(),
+        sealed_target: None,
+        account_public: None,
+        admin: false,
+        created_at: 0,
+    };
+    parts.aliases.ensure_user(user).await.unwrap();
+    for (email, class) in [
+        ("shop@example.org", None),
+        ("duck@example.org", Some("duck")),
+    ] {
+        let req = NewAlias {
+            email: Some(email.into()),
+            class: class.map(Into::into),
+            state: Some(AliasState::Enabled),
+            ..NewAlias::default()
+        };
+        parts.aliases.create("local:me", req).await.unwrap();
+    }
+    let spool = parts.spool.clone();
+    let (stop_tx, stop) = watch::channel(false);
+    let deps = hopmail_relay::run::Deps {
+        verify: Arc::new(verify),
+    };
+    tokio::spawn(hopmail_relay::run::run(parts, deps, reg, None, stop));
+    for _ in 0..50 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Queue {
+        port,
+        spool,
+        _stop: stop_tx,
+        _dir: dir,
+    }
+}
+
+struct Client {
+    r: BufReader<OwnedReadHalf>,
+    w: OwnedWriteHalf,
+}
+
+impl Client {
+    async fn connect(q: &Queue) -> Self {
+        let (r, w) = TcpStream::connect(("127.0.0.1", q.port))
+            .await
+            .unwrap()
+            .into_split();
+        let mut c = Self {
+            r: BufReader::new(r),
+            w,
+        };
+        assert!(c.reply().await.starts_with("220"));
+        assert!(c.cmd("EHLO client.test").await.starts_with("250"));
+        c
+    }
+
+    async fn reply(&mut self) -> String {
+        let mut all = String::new();
+        loop {
+            let mut line = String::new();
+            self.r.read_line(&mut line).await.unwrap();
+            all.push_str(&line);
+            if line.len() < 4 || line.as_bytes()[3] == b' ' {
+                return all;
+            }
+        }
+    }
+
+    async fn cmd(&mut self, line: &str) -> String {
+        self.w
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await
+            .unwrap();
+        self.reply().await
+    }
+
+    /// MAIL, RCPT, DATA and `raw` (sent as is, then the terminator). Returns the first refusal,
+    /// or the reply to the message. Resets after a refusal so the session can go on.
+    async fn send(&mut self, from: &str, to: &str, raw: &[u8]) -> String {
+        let r = self.cmd(&format!("MAIL FROM:<{from}>")).await;
+        if !r.starts_with("250") {
+            return r;
+        }
+        let r = self.cmd(&format!("RCPT TO:<{to}>")).await;
+        if !r.starts_with("250") {
+            self.cmd("RSET").await;
+            return r;
+        }
+        assert!(self.cmd("DATA").await.starts_with("354"));
+        self.w.write_all(raw).await.unwrap();
+        self.w.write_all(b"\r\n.\r\n").await.unwrap();
+        self.reply().await
+    }
+}
+
+const MSG: &[u8] = b"From: a@shop.test\r\nSubject: t\r\n\r\nhello";
+
+#[tokio::test]
+async fn accepts_and_spools() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("250 2.0.0"), "{r}");
+    assert_eq!(q.spool.usage().messages, 1);
+}
+
+#[tokio::test]
+async fn unknown_recipient_is_refused() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "nobody@example.org", MSG).await;
+    assert!(r.starts_with("550 5.1.1"), "{r}");
+    let r = c.send("a@shop.test", "x@elsewhere.test", MSG).await;
+    assert!(
+        r.starts_with("550") || r.starts_with("554"),
+        "not our domain: {r}"
+    );
+}
+
+#[tokio::test]
+async fn bare_lf_is_refused_and_nothing_is_kept() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    let r = c
+        .send(
+            "a@shop.test",
+            "shop@example.org",
+            b"Subject: t\r\n\r\nsmuggle\n.\nMAIL FROM:<x@y>",
+        )
+        .await;
+    assert!(r.starts_with("550 5.6.0"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
+#[tokio::test]
+async fn handoff_needs_the_class_sender() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "duck@example.org", MSG).await;
+    assert!(
+        r.starts_with("550 5.7.1"),
+        "no SPF or DKIM for duck.com: {r}"
+    );
+    assert_eq!(q.spool.usage().messages, 0);
+
+    let spf = Spf {
+        result: "pass",
+        domain: "duck.com".into(),
+        clause: "spf=pass".into(),
+        raw: None,
+    };
+    let q = start(
+        "",
+        Offline {
+            spf: Some(spf),
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("fwd@duck.com", "duck@example.org", MSG).await;
+    assert!(r.starts_with("250"), "SPF passes for duck.com: {r}");
+
+    let q = start(
+        "",
+        Offline {
+            dkim_pass: vec!["duck.com".into()],
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("fwd@duck.com", "duck@example.org", MSG).await;
+    assert!(r.starts_with("250"), "DKIM passes for duck.com: {r}");
+}
+
+#[tokio::test]
+async fn dmarc_reject_is_enforced() {
+    let q = start(
+        "",
+        Offline {
+            dmarc_reject: true,
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("550 5.7.1"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
+#[tokio::test]
+async fn full_queue_says_try_later() {
+    let q = start(
+        "[relay.limits]\nmax_messages = 2\nhigh_water = 0.5\nlow_water = 0.25",
+        Offline::default(),
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    assert!(
+        c.send("a@shop.test", "shop@example.org", MSG)
+            .await
+            .starts_with("250")
+    );
+    let r = c.send("b@other.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("452"), "{r}");
+}
+
+#[tokio::test]
+async fn a_client_that_talks_first_is_refused() {
+    let q = start(
+        "[relay.limits]\nbanner_delay = \"300ms\"",
+        Offline::default(),
+    )
+    .await;
+    let (r, mut w) = TcpStream::connect(("127.0.0.1", q.port))
+        .await
+        .unwrap()
+        .into_split();
+    w.write_all(b"EHLO eager.test\r\n").await.unwrap();
+    let mut line = String::new();
+    BufReader::new(r).read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("554 5.5.1"), "{line}");
+
+    // One that waits is greeted.
+    let start = std::time::Instant::now();
+    let _c = Client::connect(&q).await;
+    assert!(start.elapsed() >= Duration::from_millis(300));
+}

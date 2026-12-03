@@ -1,0 +1,354 @@
+//! The control socket: `data_dir/control.sock`, mode 0600. The `hopmail-relay user|token|alias|status`
+//! commands talk to the running queue through it, since the queue holds the state database open.
+//!
+//! One JSON request per line, one JSON response per line. Access is whoever can open the socket
+//! file, i.e. the queue's own user (and root); there is no other authentication.
+
+use std::path::Path;
+
+use hopmail_core::hash::token_digest;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::sync::watch;
+
+use crate::aliases::{AliasPatch, Aliases, NewAlias};
+use crate::model::{Alias, AliasState, Scope, Token, User, now_ms};
+use crate::spool::Spool;
+
+/// A request on the control socket.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum Request {
+    /// Creates a local user, or updates one.
+    UserAdd {
+        /// Name; the id becomes `local:<name>`.
+        name: String,
+        /// Default delivery target.
+        target: Option<String>,
+        /// Admin in the web UI.
+        #[serde(default)]
+        admin: bool,
+    },
+    /// Every user.
+    UserList,
+    /// Removes a user, revokes their tokens and deletes their aliases.
+    UserRemove {
+        /// The user id (`local:…` or `oidc:…`).
+        id: String,
+    },
+    /// Issues a token. The secret is shown once.
+    TokenCreate {
+        /// Owner id.
+        user: String,
+        /// `create` or `manage`.
+        scope: Scope,
+        /// A label.
+        name: String,
+    },
+    /// Tokens, optionally one user's.
+    TokenList {
+        /// Owner id.
+        user: Option<String>,
+    },
+    /// Revokes a token by its id.
+    TokenRevoke {
+        /// Token id.
+        id: String,
+    },
+    /// Creates an alias.
+    AliasAdd {
+        /// Owner id.
+        user: String,
+        /// A specific address, or generate one.
+        email: Option<String>,
+        /// Class: `direct` or a handoff class name.
+        class: Option<String>,
+        /// Initial state (default `enabled` from the CLI).
+        state: Option<AliasState>,
+        /// Target override.
+        target: Option<String>,
+    },
+    /// Aliases, optionally one user's.
+    AliasList {
+        /// Owner id.
+        user: Option<String>,
+    },
+    /// Changes an alias's state.
+    AliasSet {
+        /// Alias id or address.
+        alias: String,
+        /// New state.
+        state: AliasState,
+    },
+    /// Queue usage.
+    Status,
+}
+
+/// A response on the control socket.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Response {
+    /// Done, nothing to show.
+    Ok,
+    /// Users.
+    Users(Vec<User>),
+    /// Tokens.
+    Tokens(Vec<Token>),
+    /// A new token: its record and the secret, shown once.
+    NewToken {
+        /// The record.
+        token: Token,
+        /// The secret.
+        secret: String,
+    },
+    /// Aliases.
+    Aliases(Vec<Alias>),
+    /// Queue usage.
+    Status {
+        /// Messages queued.
+        messages: u64,
+        /// Sealed bytes queued.
+        bytes: u64,
+        /// Refusing new mail (above high water).
+        refusing: bool,
+        /// Age of the oldest message in seconds.
+        oldest_seconds: Option<i64>,
+    },
+    /// Refused.
+    Error(String),
+}
+
+/// Issues a token for `owner`: a random secret, of which only the SHA-256 is stored.
+pub async fn issue_token(
+    aliases: &Aliases,
+    owner: &str,
+    scope: Scope,
+    name: &str,
+) -> Result<(Token, String), String> {
+    let secret = format!(
+        "hm{}_{}",
+        &scope.as_str()[..1],
+        hopmail_core::id::random_token()
+    );
+    let token = Token {
+        id: ulid::Ulid::new().to_string()[18..].to_ascii_lowercase(),
+        owner: owner.to_owned(),
+        scope,
+        name: name.to_owned(),
+        created_at: now_ms(),
+        last_used_at: None,
+    };
+    let (t, digest) = (token.clone(), token_digest(&secret));
+    aliases
+        .store()
+        .run(move |s| s.put_token(&digest, &t))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((token, secret))
+}
+
+async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
+    let store = aliases.store().clone();
+    let err = |e: &dyn std::fmt::Display| Response::Error(e.to_string());
+    match req {
+        Request::UserAdd {
+            name,
+            target,
+            admin,
+        } => {
+            let sealed = match target
+                .as_deref()
+                .map(|t| aliases.seal_target(t))
+                .transpose()
+            {
+                Ok(s) => s,
+                Err(e) => return err(&e),
+            };
+            let user = User {
+                id: format!("local:{name}"),
+                name,
+                sealed_target: sealed.clone(),
+                account_public: None,
+                admin,
+                created_at: now_ms(),
+            };
+            match store
+                .run(move |s| {
+                    let mut u = s.user(&user.id)?.unwrap_or(user.clone());
+                    u.sealed_target = sealed.or(u.sealed_target);
+                    u.admin = admin;
+                    s.put_user(&u)?;
+                    Ok(u)
+                })
+                .await
+            {
+                Ok(u) => Response::Users(vec![u]),
+                Err(e) => err(&e),
+            }
+        }
+        Request::UserList => store
+            .run(super::store::Store::users)
+            .await
+            .map_or_else(|e| err(&e), Response::Users),
+        Request::UserRemove { id } => match store.run(move |s| s.delete_user(&id)).await {
+            Ok(true) => Response::Ok,
+            Ok(false) => Response::Error("no such user".into()),
+            Err(e) => err(&e),
+        },
+        Request::TokenCreate { user, scope, name } => {
+            let u = user.clone();
+            match store.run(move |s| s.user(&u)).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Response::Error(format!("no user `{user}`")),
+                Err(e) => return err(&e),
+            }
+            match issue_token(aliases, &user, scope, &name).await {
+                Ok((token, secret)) => Response::NewToken { token, secret },
+                Err(e) => Response::Error(e),
+            }
+        }
+        Request::TokenList { user } => store
+            .run(move |s| s.tokens(user.as_deref()))
+            .await
+            .map_or_else(|e| err(&e), Response::Tokens),
+        Request::TokenRevoke { id } => match store.run(move |s| s.revoke_token(&id, None)).await {
+            Ok(true) => Response::Ok,
+            Ok(false) => Response::Error("no such token".into()),
+            Err(e) => err(&e),
+        },
+        Request::AliasAdd {
+            user,
+            email,
+            class,
+            state,
+            target,
+        } => {
+            let u = user.clone();
+            match store.run(move |s| s.user(&u)).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Response::Error(format!("no user `{user}`")),
+                Err(e) => return err(&e),
+            }
+            let req = NewAlias {
+                email,
+                class,
+                state: Some(state.unwrap_or(AliasState::Enabled)),
+                target,
+                created_by: "cli".into(),
+                by: "control socket".into(),
+                ..NewAlias::default()
+            };
+            aliases
+                .create(&user, req)
+                .await
+                .map_or_else(|e| err(&e), |a| Response::Aliases(vec![a]))
+        }
+        Request::AliasList { user } => store
+            .run(move |s| s.aliases(user.as_deref()))
+            .await
+            .map_or_else(|e| err(&e), Response::Aliases),
+        Request::AliasSet { alias, state } => {
+            let key = alias.clone();
+            let found = store
+                .run(move |s| {
+                    Ok(if key.contains('@') {
+                        s.alias(&key)?
+                    } else {
+                        s.alias_by_id(&key)?
+                    })
+                })
+                .await;
+            let a = match found {
+                Ok(Some(a)) => a,
+                Ok(None) => return Response::Error(format!("no alias `{alias}`")),
+                Err(e) => return err(&e),
+            };
+            aliases
+                .update(
+                    None,
+                    &a.id,
+                    AliasPatch {
+                        state: Some(state),
+                        by: "control socket".into(),
+                        ..AliasPatch::default()
+                    },
+                )
+                .await
+                .map_or_else(|e| err(&e), |a| Response::Aliases(vec![a]))
+        }
+        Request::Status => match spool.usage_with_oldest().await {
+            Ok(u) => Response::Status {
+                messages: u.messages,
+                bytes: u.bytes,
+                refusing: u.refusing,
+                oldest_seconds: u.oldest_arrival.map(|a| (now_ms() - a) / 1000),
+            },
+            Err(e) => err(&e),
+        },
+    }
+}
+
+/// Serves the control socket until `shutdown`.
+#[cfg(unix)]
+pub async fn serve(
+    path: &Path,
+    aliases: Aliases,
+    spool: Spool,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    tracing::info!(socket = %path.display(), "control socket up");
+    loop {
+        let (stream, _) = tokio::select! {
+            r = listener.accept() => r?,
+            _ = shutdown.changed() => break,
+        };
+        let (aliases, spool) = (aliases.clone(), spool.clone());
+        tokio::spawn(async move {
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let resp = match serde_json::from_str::<Request>(&line) {
+                    Ok(req) => {
+                        let op = serde_json::to_value(&req)
+                            .ok()
+                            .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned));
+                        tracing::info!(op = op.as_deref().unwrap_or("?"), "control request");
+                        handle(req, &aliases, &spool).await
+                    }
+                    Err(e) => Response::Error(format!("bad request: {e}")),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap_or_default();
+                out.push(b'\n');
+                if w.write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let _ = std::fs::remove_file(path);
+    Ok(())
+}
+
+/// Sends one request to a running queue.
+#[cfg(unix)]
+pub fn call(path: &Path, req: &Request) -> Result<Response, String> {
+    use std::io::{BufRead as _, Write as _};
+    let mut s = std::os::unix::net::UnixStream::connect(path).map_err(|e| {
+        format!(
+            "connecting to {}: {e} (is the relay running, and are you its user?)",
+            path.display()
+        )
+    })?;
+    let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    s.write_all(&line).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    std::io::BufReader::new(s)
+        .read_line(&mut resp)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&resp).map_err(|e| format!("bad response: {e}"))
+}

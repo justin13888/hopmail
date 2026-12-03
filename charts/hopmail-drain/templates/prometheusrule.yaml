@@ -1,0 +1,39 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- $sel := printf "namespace=%q, pod=~%q" .Release.Namespace (printf "%s-.*" (include "hopmail.name" .)) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels:
+    {{- include "hopmail.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  groups:
+    - name: hopmail-drain
+      rules:
+        - alert: HopmailErrors
+          expr: sum by (kind) (increase(hopmail_errors_total{ {{- $sel -}} }[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "hopmail-drain logged {{ "{{ $labels.kind }}" }} errors"
+            description: "Search the logs for kind={{ "{{ $labels.kind }}" }}."
+        - alert: HopmailDrainCantReachRelay
+          expr: max(hopmail_drain_link_up{ {{- $sel -}} }) == 0
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: "hopmail-drain hasn't been connected to the relay for 10 minutes"
+            description: "Its logs say why (kind=handoff): DNS, UDP blocked, or a link key that doesn't match the other side's pin."
+        - alert: HopmailDrainCustodyStuck
+          expr: max(hopmail_drain_custody_oldest_seconds{ {{- $sel -}} }) > {{ .Values.prometheusRule.custodyAgeSeconds }}
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: "A message has waited in the drain's custody for over {{ .Values.prometheusRule.custodyAgeSeconds }}s"
+            description: "The mail server is deferring or refusing it, or it can't be opened: hopmail_drain_messages_total by result."
+        - alert: HopmailDeliveryRefused
+          expr: sum(increase(hopmail_drain_deliveries_total{ {{- $sel -}}, result="permfail"}[30m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "The mail server permanently refused a delivery; the message stays in custody"
+{{- end }}

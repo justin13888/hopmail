@@ -1,0 +1,3 @@
+hopmail-drain is installed as {{ include "hopmail.name" . }}.
+
+Status:   kubectl -n {{ .Release.Namespace }} logs statefulset/{{ include "hopmail.name" . }}

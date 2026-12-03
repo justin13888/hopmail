@@ -1,0 +1,93 @@
+# hopmail-drain: the private side, beside your mail server. Install hopmail-relay on the public host.
+
+image:
+  repository: ghcr.io/justin13888/hopmail-drain
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Set to pin the exact image, e.g. sha256:…; takes precedence over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# drain.toml, verbatim. See examples/drain.toml in the repository for every key. Paths in it
+# must point at files mounted through `volumes` below; `data_dir` should be /var/lib/hopmail.
+config: ""
+
+# Logging verbosity on top of `log.level`: e.g. ["-v"] for debug.
+args: []
+
+# Ports the config listens on, by name. Each becomes a container port, exposed by `service`.
+# The drain dials the relay; it needs no inbound port for mail.
+ports:
+  metrics: 9091
+
+# The ops listener (`telemetry.listen`): probes and /metrics.
+probes:
+  enabled: true
+  port: metrics
+
+# Messages in custody. One replica, because the state store has a single writer.
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+
+# Every other port.
+service:
+  type: ClusterIP
+  annotations: {}
+
+# Secrets and config files: the sealing identity, the link key, downstream's CA. For example:
+#   volumes:
+#     - name: keys
+#       secret: {secretName: hopmail-keys}
+#   volumeMounts:
+#     - name: keys
+#       mountPath: /etc/hopmail/keys
+#       readOnly: true
+volumes: []
+volumeMounts: []
+
+env: []
+
+# From `hopmail-drain size` at the defaults; run it against your config.
+resources:
+  requests: {cpu: 50m, memory: 384Mi}
+  limits: {memory: 576Mi}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile: {type: RuntimeDefault}
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Allow only the listed traffic in. `from` entries are NetworkPolicy peers; an empty list allows
+# any source for that port.
+networkPolicy:
+  enabled: false
+  ingress:
+    metrics: []
+
+# For the Prometheus Operator.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+prometheusRule:
+  enabled: false
+  labels: {}
+  # A message in custody longer than this isn't getting delivered.
+  custodyAgeSeconds: 3600

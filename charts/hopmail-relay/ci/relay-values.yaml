@@ -1,0 +1,28 @@
+config: |
+  [telemetry]
+  listen = "0.0.0.0:9090"
+  [relay]
+  hostname = "mx.example.org"
+  domains = ["example.org"]
+  listen = "0.0.0.0:2525"
+  data_dir = "/var/lib/hopmail"
+  directory_key_file = "/etc/hopmail/keys/directory.key"
+  default_target = "me@mail.example.org"
+  seal = { recipients = ["/etc/hopmail/keys/drain.pub"] }
+  [relay.link]
+  listen = "0.0.0.0:4433"
+  key = "/etc/hopmail/keys/link.key"
+  drain_key = "ed25519:o3+X1vBKQzYz8m8T9JY0n2bq8fQ0tWkqv4W2e5JqZVk="
+ports: {smtp: 2525, link: 4433, metrics: 9090}
+volumes:
+  - name: keys
+    secret: {secretName: hopmail-keys}
+volumeMounts:
+  - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
+networkPolicy:
+  enabled: true
+  ingress:
+    link:
+      - ipBlock: {cidr: 192.0.2.0/24}
+serviceMonitor: {enabled: true}
+prometheusRule: {enabled: true}

@@ -1,0 +1,12 @@
+apiVersion: v2
+name: hopmail-relay
+description: The public side of hopmail, an inbound MX that seals every message to a key the public host doesn't hold.
+type: application
+# Both set from the release tag by .github/workflows/release.yml.
+version: 0.1.0-alpha.1
+appVersion: 0.1.0-alpha.1
+home: https://github.com/justin13888/hopmail
+sources:
+  - https://github.com/justin13888/hopmail
+keywords: [smtp, mail, relay, encryption, age]
+kubeVersion: ">=1.29.0-0"

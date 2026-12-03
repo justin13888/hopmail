@@ -1,0 +1,44 @@
+# The full tier on master, at most once a day, and only when master is quiet: it changed since
+# the last nightly that passed, and nothing has landed for two hours.
+
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  due:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          head=$(gh api "repos/{owner}/{repo}/commits/master" --jq '.sha + " " + .commit.committer.date')
+          sha=${head% *}; when=${head#* }
+          last=$(gh api "repos/{owner}/{repo}/actions/workflows/nightly.yml/runs?branch=master&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // ""')
+          age=$(( $(date +%s) - $(date -d "$when" +%s) ))
+          if [[ "$EVENT" == workflow_dispatch ]]; then run=true
+          elif [[ "$sha" == "$last" ]]; then run=false; echo "master unchanged since the last nightly"
+          elif (( age < 7200 )); then run=false; echo "master changed ${age}s ago; not quiet yet"
+          else run=true; fi
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+
+  ci:
+    needs: due
+    if: needs.due.outputs.run == 'true'
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] actionlint 1.7 lacks `$/`
+    with:
+      tier: full

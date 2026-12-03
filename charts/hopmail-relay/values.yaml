@@ -1,0 +1,118 @@
+# hopmail-relay: the public side. Install hopmail-drain beside your mail server.
+
+image:
+  repository: ghcr.io/justin13888/hopmail-relay
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Set to pin the exact image, e.g. sha256:…; takes precedence over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# relay.toml, verbatim. See examples/relay.toml in the repository for every key. Paths in it
+# must point at files mounted through `volumes` below; `data_dir` should be /var/lib/hopmail.
+config: ""
+
+# Logging verbosity on top of `log.level`: e.g. ["-v"] for debug.
+args: []
+
+# Ports the config listens on, by name. Each becomes a container port, and is exposed by
+# `service`, `smtpService` (smtp) or `linkService` (link, UDP).
+ports:
+  smtp: 2525
+  api: 8080
+  link: 4433
+  metrics: 9090
+
+# The ops listener (`telemetry.listen`): probes and /metrics.
+probes:
+  enabled: true
+  port: metrics
+
+# State and spool. One replica, because the state store has a single writer.
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+
+# The SMTP service, usually a LoadBalancer. Keep the client address with
+# `externalTrafficPolicy: Local`, or turn on `relay.proxy_protocol` and use a load balancer that
+# sends PROXY headers.
+smtpService:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  annotations: {}
+  loadBalancerClass: ""
+
+# The link the drain dials (QUIC over UDP). Reachable from wherever the drain runs; only the
+# drain holding the pinned key gets past the handshake.
+linkService:
+  type: LoadBalancer
+  annotations: {}
+  loadBalancerClass: ""
+
+# Every other port.
+service:
+  type: ClusterIP
+  annotations: {}
+
+# Secrets and config files: the link key, the directory key, sealing recipients, the SMTP certificate, the OIDC
+# client secret. For example:
+#   volumes:
+#     - name: keys
+#       secret: {secretName: hopmail-keys}
+#   volumeMounts:
+#     - name: keys
+#       mountPath: /etc/hopmail/keys
+#       readOnly: true
+volumes: []
+volumeMounts: []
+
+env: []
+
+# From `hopmail-relay size` at the default limits; run it against your config.
+resources:
+  requests: {cpu: 50m, memory: 208Mi}
+  limits: {memory: 320Mi}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile: {type: RuntimeDefault}
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Allow only the listed traffic in. `from` entries are NetworkPolicy peers; an empty list allows
+# any source for that port.
+networkPolicy:
+  enabled: false
+  ingress:
+    smtp: []
+    api: []
+    link: []
+    metrics: []
+
+# For the Prometheus Operator.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+prometheusRule:
+  enabled: false
+  labels: {}
+  # A message older than this means the drain isn't taking mail.
+  spoolAgeSeconds: 3600
+  # No drain connected for this long.
+  noDrainFor: 15m

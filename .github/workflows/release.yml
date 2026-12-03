@@ -1,0 +1,176 @@
+# On a `v*` tag (pushed by release-plz.yml): both binaries for both architectures, the two
+# multi-arch images (hopmail-relay, hopmail-drain), the two charts, and the GitHub release. Each architecture builds natively
+# on its own runner; Rust under QEMU emulation would take an hour.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  binary:
+    strategy:
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so the binaries run on glibc 2.35 and newer.
+          - {target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04, platform: linux/amd64}
+          - {target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm, platform: linux/arm64}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Binary
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cargo build --release --locked -p hopmail-relay -p hopmail-drain
+          dir="hopmail-$TAG-$TARGET"
+          mkdir "$dir"
+          cp target/release/hopmail-relay target/release/hopmail-drain README.md LICENSE-MIT \
+            LICENSE-APACHE examples/relay.toml examples/drain.toml "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+          sha256sum "$dir.tar.gz" >"$dir.tar.gz.sha256"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: hopmail-*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: hopmail-*.tar.gz*
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: relay
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          target: relay
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/hopmail-relay,push-by-digest=true,name-canonical=true,push=true
+      - id: drain
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          target: drain
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/hopmail-drain,push-by-digest=true,name-canonical=true,push=true
+      - name: Record digests
+        env:
+          RELAY: ${{ steps.relay.outputs.digest }}
+          DRAIN: ${{ steps.drain.outputs.digest }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p digests/hopmail-relay digests/hopmail-drain
+          echo "$RELAY" >"digests/hopmail-relay/$TARGET"
+          echo "$DRAIN" >"digests/hopmail-drain/$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.target }}
+          path: digests
+
+  publish:
+    needs: binary
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install_args: helm git-cliff
+          # Nothing restored from a cache goes into a release.
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: artifacts
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: manifest
+        name: Images
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          for name in hopmail-relay hopmail-drain; do
+            image="$REGISTRY/$name"
+            tags=(-t "$image:$version")
+            # Pre-releases don't move `latest`.
+            [[ "$version" != *-* ]] && tags+=(-t "$image:latest")
+            refs=()
+            for f in "digests/$name"/*-linux-gnu; do
+              [[ -f "$f" ]] && refs+=("$image@$(cat "$f")")
+            done
+            docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+            digest=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -r .digest)
+            echo "${name#hopmail-}=$digest" >>"$GITHUB_OUTPUT"
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/hopmail-relay
+          subject-digest: ${{ steps.manifest.outputs.relay }}
+          push-to-registry: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/hopmail-drain
+          subject-digest: ${{ steps.manifest.outputs.drain }}
+          push-to-registry: true
+      - name: Chart
+        env:
+          TAG: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=${TAG#v}
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+          for chart in hopmail-relay hopmail-drain; do
+            helm package "charts/$chart" --version "$version" --app-version "$version" -d artifacts
+            helm push "artifacts/$chart-$version.tgz" "oci://ghcr.io/$OWNER/charts"
+          done
+      - name: GitHub release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch --tags --unshallow --quiet || true
+          git-cliff --latest --strip header >notes.md
+          prerelease=()
+          [[ "$TAG" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$TAG" "${prerelease[@]}" --title "$TAG" --notes-file notes.md \
+            artifacts/hopmail-*.tar.gz artifacts/hopmail-*.tar.gz.sha256 artifacts/hopmail-*.tgz

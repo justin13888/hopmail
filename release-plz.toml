@@ -1,0 +1,37 @@
+# release-plz: the release pull request, changelog, tag and crates.io publish.
+# .github/workflows/release-plz.yml runs it on every push to master; CONTRIBUTING.md has the flow.
+
+[workspace]
+changelog_config = "cliff.toml"
+changelog_update = false
+# One version for the whole workspace, one tag, one GitHub release (made by release.yml with the
+# binaries, image and chart attached).
+git_tag_enable = false
+git_release_enable = false
+semver_check = true
+release_always = false
+pr_name = "chore(release): v{{ version }}"
+pr_labels = ["release"]
+dependencies_update = false
+
+[[package]]
+# The relay owns the changelog and the tag; the other crates follow its version.
+name = "hopmail-relay"
+changelog_path = "CHANGELOG.md"
+changelog_update = true
+changelog_include = ["hopmail-core", "hopmail-drain"]
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+version_group = "hopmail"
+
+[[package]]
+name = "hopmail-core"
+version_group = "hopmail"
+
+[[package]]
+name = "hopmail-drain"
+version_group = "hopmail"
+
+[[package]]
+name = "hopmail-e2e"
+release = false

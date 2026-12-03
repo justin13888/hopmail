@@ -1,0 +1,48 @@
+[package]
+name = "hopmail-drain"
+description = "The private side of hopmail: opens sealed mail from the relay and delivers it to your mail server"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["otlp"]
+# OTLP trace export (`telemetry.otlp_endpoint`).
+otlp = ["hopmail-core/otlp"]
+
+[[bin]]
+name = "hopmail-drain"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hopmail-core.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smtp-proto.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+rustls-platform-verifier.workspace = true
+base64.workspace = true
+prometheus-client.workspace = true
+quinn.workspace = true
+redb.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

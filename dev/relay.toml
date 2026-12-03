@@ -1,0 +1,34 @@
+# The relay for `mise run dev`. Everything listens on loopback; state is in .dev/.
+# scripts/dev.sh copies this to .dev/relay.toml with the drain's link key filled in.
+[log]
+level = "debug"
+format = "pretty"
+
+[telemetry]
+listen = "127.0.0.1:9090"
+
+[relay]
+hostname = "mx.localhost"
+domains = ["example.test"]
+listen = "127.0.0.1:2525"
+data_dir = "/state/relay"
+directory_key_file = "/state/relay-directory.key"
+default_target = "me@example.test"
+seal = { recipients = ["/state/drain.pub"] }
+
+[relay.link]
+listen = "127.0.0.1:4433"
+key = "/state/relay-link.key"
+drain_key = "@DRAIN_LINK_KEY@"
+retry_interval = "10s"
+
+[relay.api]
+listen = "127.0.0.1:8080"
+public_url = "http://localhost:8080"
+web_ui = true
+
+[relay.api.oidc]
+issuer = "http://127.0.0.1:5556/dex"
+client_id = "hopmail"
+client_secret_file = "/state/oidc-secret"
+admin_group = "authors"

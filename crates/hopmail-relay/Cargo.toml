@@ -1,0 +1,60 @@
+[package]
+name = "hopmail-relay"
+description = "The public side of hopmail: an inbound MX that seals every message to a key the public host doesn't hold"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["otlp"]
+# OTLP trace export (`telemetry.otlp_endpoint`).
+otlp = ["hopmail-core/otlp"]
+# Entry points for `fuzz/`; never in a release build.
+fuzzing = []
+
+[[bin]]
+name = "hopmail-relay"
+path = "src/main.rs"
+
+[dependencies]
+chacha20poly1305.workspace = true
+clap.workspace = true
+hopmail-core.workspace = true
+bytes.workspace = true
+kynos.workspace = true
+mail-auth.workspace = true
+prometheus-client.workspace = true
+quinn.workspace = true
+redb.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smtp-proto.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+hex.workspace = true
+rand.workspace = true
+base64.workspace = true
+sha2.workspace = true
+
+rustls-platform-verifier.workspace = true
+webpki.workspace = true
+
+reqwest.workspace = true
+[dev-dependencies]
+age.workspace = true
+kynos = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true

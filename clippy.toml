@@ -1,0 +1,24 @@
+# Output goes through `tracing`, never straight to stdout/stderr, so every line is structured and
+# filterable. The CLI's few intentional prints are allowed locally with a reason.
+disallowed-macros = [
+  { path = "std::println", reason = "log with tracing, or allow locally in the CLI" },
+  { path = "std::eprintln", reason = "log with tracing, or allow locally in the CLI" },
+]
+doc-valid-idents = [
+  "DKIM",
+  "DMARC",
+  "SPF",
+  "ARC",
+  "LMTP",
+  "JMAP",
+  "MaskedEmail",
+  "OpenAPI",
+  "OIDC",
+  "STARTTLS",
+  "ML-KEM",
+  "...",
+]
+# Tests state their expectations with unwrap/expect; a panic is the failure report.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

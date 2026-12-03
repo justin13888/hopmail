@@ -1,0 +1,19 @@
+# The drain for `mise run dev`: connects to the relay and delivers to Mailpit.
+# scripts/dev.sh copies this to .dev/drain.toml with the relay's link key filled in.
+[log]
+level = "debug"
+format = "pretty"
+
+[telemetry]
+listen = "127.0.0.1:9091"
+
+[drain]
+data_dir = "/state/drain"
+identities = ["/state/drain.key"]
+expect_stanzas = 1
+deliver = { smtp = "127.0.0.1:1025" }
+
+[drain.link]
+relay = "127.0.0.1:4433"
+key = "/state/drain-link.key"
+relay_key = "@RELAY_LINK_KEY@"

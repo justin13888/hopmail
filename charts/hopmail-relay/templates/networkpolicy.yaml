@@ -1,0 +1,20 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "hopmail.selector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    {{- range $name, $port := .Values.ports }}
+    - ports:
+        - port: {{ $name }}
+          protocol: {{ if eq $name "link" }}UDP{{ else }}TCP{{ end }}
+      {{- with (index $.Values.networkPolicy.ingress $name) }}
+      from: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+{{- end }}

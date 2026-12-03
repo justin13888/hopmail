@@ -1,0 +1,41 @@
+# One message, start to finish. Rendered by scripts/diagrams.sh.
+shape: sequence_diagram
+
+classes: {
+  ext: {style: {fill: "#f1f5f9"; stroke: "#64748b"; font-color: "#334155"}}
+  pub: {style: {fill: "#fff7ed"; stroke: "#ea580c"; font-color: "#7c2d12"; bold: true}}
+  priv: {style: {fill: "#ecfdf5"; stroke: "#059669"; font-color: "#064e3b"; bold: true}}
+}
+
+# Every arrow in slate, labels readable at README width.
+(** -> **)[*].style: {stroke: "#475569"; font-color: "#334155"; font-size: 15}
+
+s: Sender {class: ext}
+q: hopmail-relay {class: pub}
+d: hopmail-drain {class: priv}
+m: Mail server {class: priv}
+
+session: SMTP session {
+  style: {fill: "#fff7ed"; stroke: "#fdba74"}
+  s -> q: "EHLO, STARTTLS, MAIL FROM, RCPT TO"
+  q -> s: "250, or 4xx/5xx refused in session" {style.stroke-dash: 3}
+  s -> q: "DATA, sealed chunk by chunk, held in memory"
+  q -> q: "SPF, DKIM, DMARC, ARC · limits"
+  q -> d: "offer the sealed message over the link"
+  d -> d: "fsync into custody"
+  d -> q: "durable" {style.stroke-dash: 3}
+  q -> s: "250 queued" {style.stroke-dash: 3}
+}
+
+spill: "No drain, or no answer in 5s" {
+  style: {fill: "#fff7ed"; stroke: "#fdba74"}
+  q -> q: "fsync to the spool, then 250; offered again once the drain is there"
+}
+
+delivery: Delivery, at the drain's pace {
+  style: {fill: "#ecfdf5"; stroke: "#6ee7b7"}
+  d -> d: "open seal · check key pinning"
+  d -> m: "LMTP or SMTP, per recipient"
+  m -> d: "250" {style.stroke-dash: 3}
+  d -> d: "record the recipient · delete once all have it"
+}
