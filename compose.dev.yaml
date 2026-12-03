@@ -42,6 +42,6 @@ services:
     volumes: [./dev/dex.yaml:/etc/dex/config.yaml:ro,z]
 
   mailpit:
-    image: docker.io/axllent/mailpit:v1.28@sha256:c6cf0b06eb516a0b80a8a5251f945c131e6beb8396112964404f62856487f5bd
+    image: docker.io/axllent/mailpit:v1.33@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce
     network_mode: host
     environment: {MP_SMTP_BIND_ADDR: "127.0.0.1:1025", MP_UI_BIND_ADDR: "127.0.0.1:8025"}
