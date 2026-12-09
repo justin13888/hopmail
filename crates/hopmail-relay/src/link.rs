@@ -18,6 +18,7 @@ use std::time::Duration;
 use hopmail_core::config::RelayLink;
 use hopmail_core::id::MessageId;
 use hopmail_core::link::{self, Offer, Outcome, Request, Seq, StatusAck, Verdict};
+use hopmail_core::seal::Recipients;
 use hopmail_core::telemetry::kind;
 use tokio::sync::watch;
 use tracing::{Instrument as _, debug, info, warn};
@@ -113,11 +114,14 @@ impl Link {
     }
 }
 
-/// Listens for the drain and offers it spooled mail until `shutdown`.
+/// Listens for the drain and offers it spooled mail until `shutdown`. When `seal` isn't the key
+/// set the stored targets and notes are sealed to, has the drain seal them again
+/// ([`reseal_loop`]).
 pub async fn serve(
     link: Link,
     server: quinn::ServerConfig,
     spool: Spool,
+    seal: Recipients,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let (cfg, metrics) = (Arc::clone(&link.cfg), link.metrics.clone());
@@ -137,9 +141,16 @@ pub async fn serve(
         metrics.clone(),
     ));
     let statuses = tokio::spawn(status_loop(link.current.subscribe(), spool.clone()));
+    let reseals = tokio::spawn(reseal_loop(
+        link.current.subscribe(),
+        spool.store().clone(),
+        seal,
+        metrics.clone(),
+    ));
     offer_loop(conn, cfg, &spool, &metrics, &mut shutdown).await;
     acceptor.abort();
     statuses.abort();
+    reseals.abort();
     endpoint.close(0u32.into(), b"relay stopping");
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(())
@@ -208,6 +219,141 @@ async fn status_loop(mut conn: watch::Receiver<Option<quinn::Connection>>, spool
             () = tokio::time::sleep(STATUS_EVERY) => {}
         }
     }
+}
+
+/// How long a failed re-seal waits before it's tried again.
+const RESEAL_RETRY: Duration = Duration::from_secs(300);
+
+/// How long the drain gets to answer one [`link::Reseal`].
+const RESEAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Identifies a key set: the first 8 bytes of SHA-256 over its sorted keys.
+fn fingerprint(seal: &Recipients) -> u64 {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(seal.keys().join("\n"));
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(b)
+}
+
+/// Brings every stored target and note to the current `seal.recipients`. The relay can't open
+/// them, so the drain does: when the key set differs from the one recorded in `state.redb`, each
+/// field goes to the drain ([`link::Reseal`]) and comes back sealed to `drain.seal_recipients`,
+/// which must be the same keys. Done once per change of keys; retried until it succeeds.
+async fn reseal_loop(
+    mut conn: watch::Receiver<Option<quinn::Connection>>,
+    store: crate::store::Store,
+    seal: Recipients,
+    metrics: RelayMetrics,
+) {
+    if seal.is_empty() {
+        return;
+    }
+    let fp = fingerprint(&seal);
+    match store.run(crate::store::Store::sealed_to).await {
+        Ok(Some(have)) if have == fp => return,
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            // A database that never recorded a key set: what it holds was sealed to this one.
+            if let Err(e) = store.run(move |s| s.set_sealed_to(fp)).await {
+                metrics.error(kind::STATE_DB);
+                warn!(kind = kind::STATE_DB, error = %e, "recording the seal key set");
+            }
+            return;
+        }
+        Err(e) => {
+            metrics.error(kind::STATE_DB);
+            warn!(kind = kind::STATE_DB, error = %e, "reading the seal key set");
+            return;
+        }
+    }
+    info!("seal.recipients changed: stored targets and notes will be sealed again by the drain");
+    loop {
+        let current = conn.borrow_and_update().clone();
+        if let Some(c) = current {
+            match reseal_all(&c, &store, &seal).await {
+                Ok(n) => {
+                    if let Err(e) = store.run(move |s| s.set_sealed_to(fp)).await {
+                        metrics.error(kind::STATE_DB);
+                        warn!(kind = kind::STATE_DB, error = %e, "recording the seal key set");
+                    } else {
+                        info!(
+                            fields = n,
+                            "every stored target and note is sealed to the current seal.recipients"
+                        );
+                        return;
+                    }
+                }
+                Err(e) => {
+                    metrics.error(kind::SEAL);
+                    warn!(kind = kind::SEAL, error = %e, retry_in = ?RESEAL_RETRY, "stored targets and notes aren't all sealed to the current seal.recipients yet");
+                }
+            }
+            tokio::select! {
+                r = conn.changed() => if r.is_err() { return },
+                () = tokio::time::sleep(RESEAL_RETRY) => {}
+            }
+        } else if conn.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One pass over every sealed field. Returns how many were replaced; an error leaves the rest
+/// as they were, for the next pass.
+async fn reseal_all(
+    conn: &quinn::Connection,
+    store: &crate::store::Store,
+    seal: &Recipients,
+) -> Result<usize, String> {
+    let fields = store
+        .run(crate::store::Store::sealed_fields)
+        .await
+        .map_err(|e| e.to_string())?;
+    let want = seal.keys();
+    let (mut replaced, mut unopened) = (0, 0);
+    for chunk in fields.chunks(link::MAX_RESEAL_ITEMS) {
+        let req = link::Reseal {
+            items: chunk.to_vec(),
+        };
+        let exchange = async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            link::write_frame(&mut send, &Request::Reseal(req)).await?;
+            send.finish().map_err(|e| e.to_string())?;
+            link::read_frame_max::<link::Resealed>(&mut recv, link::MAX_STATUS_FRAME).await
+        };
+        let answer = tokio::time::timeout(RESEAL_TIMEOUT, exchange)
+            .await
+            .map_err(|_| "the drain didn't answer a re-seal request".to_owned())?
+            .map_err(|e| format!("re-seal request: {e}"))?;
+        if answer.recipients.is_empty() {
+            return Err(format!("the drain can't re-seal: {}", answer.detail));
+        }
+        if answer.recipients != want {
+            return Err(
+                "drain.seal_recipients isn't the same key set as relay.seal.recipients".into(),
+            );
+        }
+        if answer.items.len() != chunk.len() {
+            return Err("the drain's answer doesn't match the request".into());
+        }
+        let map: std::collections::HashMap<String, String> = chunk
+            .iter()
+            .zip(answer.items)
+            .filter_map(|(old, new)| Some((old.clone(), new?)))
+            .collect();
+        unopened += chunk.len() - map.len();
+        replaced += store
+            .run(move |s| s.replace_sealed(&map))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if unopened > 0 {
+        return Err(format!(
+            "{unopened} stored targets or notes didn't open at the drain (see its log; check drain.identities and drain.expect_stanzas)"
+        ));
+    }
+    Ok(replaced)
 }
 
 async fn offer_loop(

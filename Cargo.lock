@@ -1311,6 +1311,7 @@ name = "hopmail-e2e"
 version = "0.1.0-alpha.1"
 dependencies = [
  "age",
+ "base64 0.22.1",
  "chacha20poly1305",
  "hopmail-core",
  "hopmail-drain",

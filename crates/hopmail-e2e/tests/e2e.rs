@@ -138,6 +138,32 @@ relay_key = "{relay}"
     async fn start_relay(&self, q: RelayConfig) -> Spool {
         let mut reg = prometheus_client::registry::Registry::default();
         let parts = hopmail_relay::run::open(&q, &mut reg).unwrap();
+        if parts
+            .aliases
+            .store()
+            .alias("shop@example.org")
+            .unwrap()
+            .is_none()
+        {
+            Self::add_alias(&parts).await;
+        }
+        let spool = parts.spool.clone();
+        let deps = hopmail_relay::run::Deps {
+            verify: Arc::new(hopmail_relay::auth::Offline::default()),
+        };
+        tokio::spawn(hopmail_relay::run::run(
+            parts,
+            deps,
+            reg,
+            None,
+            self.stop.subscribe(),
+        ));
+        wait_for_port(self.smtp).await;
+        spool
+    }
+
+    /// Creates the user `local:me` and the alias `shop@example.org`.
+    async fn add_alias(parts: &hopmail_relay::run::Parts) {
         let user = User {
             id: "local:me".into(),
             name: "me".into(),
@@ -160,19 +186,6 @@ relay_key = "{relay}"
             ..NewAlias::default()
         };
         parts.aliases.create("local:me", alias).await.unwrap();
-        let spool = parts.spool.clone();
-        let deps = hopmail_relay::run::Deps {
-            verify: Arc::new(hopmail_relay::auth::Offline::default()),
-        };
-        tokio::spawn(hopmail_relay::run::run(
-            parts,
-            deps,
-            reg,
-            None,
-            self.stop.subscribe(),
-        ));
-        wait_for_port(self.smtp).await;
-        spool
     }
 
     fn start_drain(&self, d: DrainConfig) -> (Custody, DrainMetrics) {
@@ -260,6 +273,71 @@ async fn handoff_over_the_link() {
     reg.register("gaps", "", metrics.ledger_gaps.clone());
     prometheus_client::encoding::text::encode(&mut text, &reg).unwrap();
     assert!(!text.contains("class="), "no gaps: {text}");
+    w.stop.send(true).unwrap();
+}
+
+/// How many recipient stanzas a stored sealed field carries.
+fn stanzas(field: &str) -> usize {
+    use base64::Engine as _;
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(field)
+        .unwrap();
+    String::from_utf8_lossy(&sealed)
+        .matches("\n-> mlkem768x25519 ")
+        .count()
+}
+
+/// A key rotation as the README describes it: the relay gains a key, the drain accepts both
+/// counts, and the stored target and note are sealed again to the new set over the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_rotation_reseals_stored_fields() {
+    let mut w = World::new().await;
+    // Before: the alias's target and note are sealed to the drain's key alone, under a key set
+    // the relay recorded.
+    {
+        let mut reg = prometheus_client::registry::Registry::default();
+        let parts = hopmail_relay::run::open(&w.relay(""), &mut reg).unwrap();
+        World::add_alias(&parts).await;
+        parts.aliases.store().set_sealed_to(1).unwrap();
+    }
+    let new_key = hopmail_core::seal::generate();
+    let both = vec![w.recipient.clone(), new_key.recipient.clone()];
+    let mut q = w.relay("");
+    q.seal.recipients.clone_from(&both);
+    let spool = w.start_relay(q).await;
+    let store = spool.store().clone();
+    let fields = || {
+        let a = store.alias("shop@example.org").unwrap().unwrap();
+        [a.sealed_target.unwrap(), a.sealed_note.unwrap()]
+    };
+    assert_eq!(fields().map(|f| stanzas(&f)), [1, 1]);
+
+    let mut d = w.drain("drain-link.key");
+    d.expect_stanzas = hopmail_core::config::ExpectStanzas::new(vec![1, 2]).unwrap();
+    d.seal_recipients = both;
+    let _ = w.start_drain(d);
+    wait_until("the stored fields are sealed to both keys", || {
+        fields().map(|f| stanzas(&f)) == [2, 2]
+    })
+    .await;
+    wait_until("the relay recorded the new key set", || {
+        store.sealed_to().unwrap() != Some(1)
+    })
+    .await;
+    // The old count is no longer needed for them.
+    let opener = hopmail_core::seal::Opener::load(&[w.p("drain.key")], &[2]).unwrap();
+    for f in fields() {
+        use base64::Engine as _;
+        let sealed = base64::engine::general_purpose::STANDARD.decode(f).unwrap();
+        opener.open(&sealed).unwrap();
+    }
+
+    // Mail sealed to both keys still reaches the alias's target, with its note's headers.
+    let reply = send(w.smtp, "shop@example.org", "Subject: rotated\r\n\r\nbody").await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let (to, msg) = w.delivered().await;
+    assert_eq!(to, "shop-box@mail.internal");
+    assert!(msg.contains("X-Hopmail-Tag: shopping\r\n"), "{msg}");
     w.stop.send(true).unwrap();
 }
 
