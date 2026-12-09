@@ -80,8 +80,8 @@ There is no catch-all and no subaddressing. An address exists only if it's in th
   - `deleted`: refused with `550`;
   - `paused` (hopmail only): refused with `450`, so senders keep the mail and retry.
 - **Limits:** optional expiry (`550` after), maximum messages (`550` once reached) and rate (`450` over it).
-- **Owner and target:** every alias belongs to a user. Mail goes to the alias's target, else its owner's, else `default_target`. Targets are sealed to the drain's key when set, like notes: the relay passes them on but can't read them back, and the API shows only whether there is one. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
-- **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. They're sealed to the drain's key when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
+- **Owner and target:** every alias belongs to a user. Mail goes to the alias's target, else its owner's, else `default_target`. Targets are sealed to `seal.recipients` (the drain's key and the recovery key) when set, like notes: the relay passes them on but can't read them back, and the API shows only whether there is one. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
+- **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. They're sealed to `seal.recipients` when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
 
 Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-relay user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the spool and all users in the web UI.
 
@@ -153,7 +153,7 @@ Memory is bounded by concurrency times a fixed per-session buffer, not by messag
 ## Sealing and keys
 
 - **What's sealed:** the complete message as received, byte for byte, so DKIM still verifies downstream; with it the envelope, connection facts, TLS details, authentication results and the handoff verdict.
-- **Format:** [age](https://age-encryption.org), with post-quantum hybrid recipients (ML-KEM-768 with X25519, `age1pq1…`). It streams, takes several recipients, and has a maintained Rust implementation by one of its designers. `seal.none = true` stores plaintext, for operators who trust the relay host's disk.
+- **Format:** [age](https://age-encryption.org), with post-quantum hybrid recipients (ML-KEM-768 with X25519, `age1pq1…` keys, stanza type `mlkem768x25519`). It streams, takes several recipients, and has a maintained Rust implementation by one of its designers. `seal.none = true` stores plaintext, for operators who trust the relay host's disk.
 - **To whom:** every key in `seal.recipients`: normally the drain's key plus an offline recovery key. Any one of them opens the message. `hopmail-drain keygen --out drain.key` writes a private key (mode 0600) and prints its public key.
 - **Pinning:** `drain.expect_stanzas` is how many recipients a message must be sealed to, or a list of counts while keys rotate. A message sealed to any other count is refused and alerted on: the relay may be sealing to a key of its own. It stays in custody for you to look at. Targets and alias notes are checked the same way.
 - **Stored fields:** each user's and alias's target and each alias note sit in the relay's `state.redb`, sealed to `seal.recipients`; the relay can't open them. When it starts with a different set, it sends them over the link to the drain, which seals them again to `drain.seal_recipients` (the same keys, listed in the drain's own config so the relay can't choose them). Until every one is done it warns (`kind="seal"`) every 5 minutes.
@@ -162,7 +162,7 @@ Memory is bounded by concurrency times a fixed per-session buffer, not by messag
   2. Set the relay's `seal.recipients` to the new set and restart it. New mail is sealed to it, and the stored fields are sealed again.
   3. The old key is no longer needed once the relay logs `every stored target and note is sealed to the current seal.recipients`, and both `hopmail_relay_spool_oldest_seconds` and `hopmail_drain_custody_oldest_seconds` are shorter than the time since step 2. Messages still held, such as ones downstream refused, were sealed to the old set.
   4. Remove the old key from `identities` and set `expect_stanzas` to the new count.
-- **Recovery:** the recovery key opens any spooled message with the `age` CLI. The plaintext is `HOPMAIL1`, the message exactly as received, the metadata as JSON, its length (u32, big-endian) and `HOPMEND1`.
+- **Recovery:** the recovery key opens any message, in the relay's `data_dir/spool/<id>.hop` or the drain's `data_dir/custody/<id>.hop`, with an `age` CLI that knows `mlkem768x25519` (Go age 1.3.0 or later): `age -d -i recovery.key <id>.hop > frame`. Files in either `tmp/` are unfinished writes, deleted at startup. The frame is `HOPMAIL1`, the message exactly as received, the metadata as JSON, its length (u32, big-endian) and `HOPMEND1`; splitting it is up to you, starting from the length just before `HOPMEND1`. In the metadata's `recipients`, `target` is set only when it's `default_target`; an alias's or owner's target is in `sealed_target`, and the alias note in `note`, each base64 of another such frame whose message is the address, or the note as JSON. Decode and open them with the same key. `age-inspect` before 1.4.0 reports these files' post-quantum status as unknown: the age crate adds a random `*-grease` stanza to each, which wraps no key and which pinning skips.
 
 ## Threat model
 
@@ -174,6 +174,8 @@ The relay host is semi-trusted: assume its provider can read its disk and memory
 | Root on the running relay host | Read mail as it arrives, and see which alias it's for; read the day's history; drop, delay or forge mail; add aliases; serve a web UI that takes an account key the next time it's unlocked | Read mail already spooled, or earlier days' history; seal to an extra key unnoticed; reach the private site through the drain |
 | A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused with `530`); see that mail flows | Read or alter mail sent with TLS |
 | A forwarding service | Read the mail it forwards | Inject mail to `direct` aliases as anyone but itself |
+
+The "Can't" column assumes the recovery key stays offline: it opens every message on either disk, and every target and note in `state.redb`.
 
 Hiding mail from someone watching the running relay is out of scope: whoever controls it sees each message on its way in. What hopmail limits is what they get by coming later, or by taking a copy.
 
