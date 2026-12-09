@@ -116,7 +116,7 @@ impl Link {
 
 /// Listens for the drain and offers it spooled mail until `shutdown`. When `seal` isn't the key
 /// set the stored targets and notes are sealed to, has the drain seal them again
-/// ([`reseal_loop`]).
+/// ([`link::Reseal`]).
 pub async fn serve(
     link: Link,
     server: quinn::ServerConfig,
