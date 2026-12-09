@@ -92,9 +92,13 @@ enum UserCmd {
         /// Where their mail goes, if not the queue's default target.
         #[arg(long)]
         target: Option<String>,
-        /// Make them an admin.
-        #[arg(long)]
+        /// Make them an admin. Without `--admin` or `--no-admin` an existing user keeps their
+        /// flag, and a new one is not an admin.
+        #[arg(long, conflicts_with = "no_admin")]
         admin: bool,
+        /// Take their admin rights away.
+        #[arg(long)]
+        no_admin: bool,
     },
     /// List users.
     List,
@@ -232,10 +236,11 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
                     name,
                     target,
                     admin,
+                    no_admin,
                 } => Request::UserAdd {
                     name,
                     target,
-                    admin,
+                    admin: (admin || no_admin).then_some(admin),
                 },
                 UserCmd::List => Request::UserList,
                 UserCmd::Remove { id } => Request::UserRemove { id },

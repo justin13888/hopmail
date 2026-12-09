@@ -363,7 +363,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `hopmail-drain keygen --out FILE` | New age identity; prints the public key |
 | `hopmail-relay link-key --out FILE`, `hopmail-drain link-key --out FILE` | Make the link key if missing; print its public key |
 | `hopmail-relay directory-key --out FILE` | Make the directory key; never overwrites |
-| `hopmail-relay user add\|list\|remove` | Users (`--target`, `--admin`) |
+| `hopmail-relay user add\|list\|remove` | Users (`--target`, `--admin`, `--no-admin`). `add` on an existing name updates it: `--target` re-seals its target, and the admin flag changes only with `--admin` or `--no-admin` |
 | `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state, by id or address. `list` shows ids, not addresses: the relay keeps those sealed to their owner |
 | `hopmail-relay token create\|list\|revoke` | API tokens |
 | `hopmail-relay status` | Spool fill and oldest message |

@@ -25,9 +25,10 @@ pub enum Request {
         name: String,
         /// Default delivery target.
         target: Option<String>,
-        /// Admin in the web UI.
+        /// Admin in the web UI. `None` keeps an existing user's flag, and makes a new user a
+        /// non-admin.
         #[serde(default)]
-        admin: bool,
+        admin: Option<bool>,
     },
     /// Every user.
     UserList,
@@ -147,6 +148,28 @@ pub async fn issue_token(
     Ok((token, secret))
 }
 
+/// The user `user add` stores: `existing` with only what the request gives changed, or a new
+/// non-admin user where there is none.
+fn upsert_local_user(
+    existing: Option<User>,
+    id: String,
+    name: String,
+    sealed_target: Option<String>,
+    admin: Option<bool>,
+) -> User {
+    let mut u = existing.unwrap_or_else(|| User {
+        id,
+        name,
+        sealed_target: None,
+        account_public: None,
+        admin: false,
+        created_at: now_ms(),
+    });
+    u.sealed_target = sealed_target.or(u.sealed_target);
+    u.admin = admin.unwrap_or(u.admin);
+    u
+}
+
 async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
     let store = aliases.store().clone();
     let err = |e: &dyn std::fmt::Display| Response::Error(e.to_string());
@@ -164,19 +187,10 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 Ok(s) => s,
                 Err(e) => return err(&e),
             };
-            let user = User {
-                id: format!("local:{name}"),
-                name,
-                sealed_target: sealed.clone(),
-                account_public: None,
-                admin,
-                created_at: now_ms(),
-            };
+            let id = format!("local:{name}");
             match store
                 .run(move |s| {
-                    let mut u = s.user(&user.id)?.unwrap_or(user.clone());
-                    u.sealed_target = sealed.or(u.sealed_target);
-                    u.admin = admin;
+                    let u = upsert_local_user(s.user(&id)?, id, name, sealed, admin);
                     s.put_user(&u)?;
                     Ok(u)
                 })
@@ -351,4 +365,49 @@ pub fn call(path: &Path, req: &Request) -> Result<Response, String> {
         .read_line(&mut resp)
         .map_err(|e| e.to_string())?;
     serde_json::from_str(&resp).map_err(|e| format!("bad response: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(existing: Option<User>, target: Option<&str>, admin: Option<bool>) -> User {
+        upsert_local_user(
+            existing,
+            "local:alice".into(),
+            "alice".into(),
+            target.map(str::to_owned),
+            admin,
+        )
+    }
+
+    #[test]
+    fn a_new_user_is_not_an_admin_unless_asked() {
+        assert!(!add(None, None, None).admin);
+        assert!(add(None, None, Some(true)).admin);
+    }
+
+    #[test]
+    fn updating_the_target_keeps_the_admin_flag() {
+        let admin = add(None, Some("old"), Some(true));
+        let u = add(Some(admin.clone()), Some("new"), None);
+        assert!(u.admin);
+        assert_eq!(u.sealed_target.as_deref(), Some("new"));
+        assert_eq!(u.created_at, admin.created_at);
+    }
+
+    #[test]
+    fn the_admin_flag_changes_only_when_given() {
+        let u = add(None, Some("t"), Some(true));
+        let u = add(Some(u), None, Some(false));
+        assert!(!u.admin);
+        assert_eq!(u.sealed_target.as_deref(), Some("t"));
+        assert!(add(Some(u), None, Some(true)).admin);
+    }
+
+    #[test]
+    fn a_request_without_admin_leaves_it_unset() {
+        let req: Request = serde_json::from_str(r#"{"op":"user-add","name":"alice"}"#).unwrap();
+        assert!(matches!(req, Request::UserAdd { admin: None, .. }));
+    }
 }
