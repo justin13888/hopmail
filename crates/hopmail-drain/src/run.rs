@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use hopmail_core::config::DrainConfig;
-use hopmail_core::seal::Opener;
+use hopmail_core::seal::{Opener, Recipients};
 use prometheus_client::registry::Registry;
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -18,6 +18,8 @@ pub struct Prepared {
     pub metrics: DrainMetrics,
     /// The QUIC client config for the link.
     pub link: quinn::ClientConfig,
+    /// Seals the relay's stored fields again, when it asks.
+    pub resealer: Arc<Resealer>,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -28,13 +30,37 @@ impl std::fmt::Debug for Prepared {
 
 use crate::custody::Custody;
 use crate::deliver::Downstream;
+use crate::link::Resealer;
 use crate::metrics::DrainMetrics;
 use crate::process::Processor;
 
 /// Loads keys and checks the config; fails before anything listens or connects.
 pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, String> {
-    let opener = Opener::load(&cfg.identities, cfg.expect_stanzas.counts())
-        .map_err(|e| format!("drain.identities: {e}"))?;
+    let opener = Arc::new(
+        Opener::load(&cfg.identities, cfg.expect_stanzas.counts())
+            .map_err(|e| format!("drain.identities: {e}"))?,
+    );
+    let reseal_to = if cfg.seal_recipients.is_empty() {
+        None
+    } else {
+        let r = Recipients::load(&cfg.seal_recipients)
+            .map_err(|e| format!("drain.seal_recipients: {e}"))?;
+        // Anything sealed again must still open here.
+        if !cfg.expect_stanzas.counts().contains(&r.len()) {
+            return Err(format!(
+                "drain.seal_recipients holds {} keys, which isn't one of drain.expect_stanzas",
+                r.len()
+            ));
+        }
+        let own = opener.public_keys();
+        if !r.keys().iter().any(|k| own.contains(k)) {
+            return Err(
+                "drain.seal_recipients holds none of drain.identities' keys: what the drain seals again it couldn't open".into(),
+            );
+        }
+        Some(r)
+    };
+    let resealer = Arc::new(Resealer::new(Arc::clone(&opener), reseal_to));
     let downstream = Downstream::new(&cfg.deliver)?;
     let metrics = DrainMetrics::new(registry);
     let headers = cfg
@@ -60,6 +86,7 @@ pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, S
         custody,
         metrics,
         link,
+        resealer,
     })
 }
 
@@ -76,13 +103,14 @@ pub async fn run(
         custody,
         metrics,
         link,
+        resealer,
     } = prepared;
     let mut tasks = tokio::task::JoinSet::new();
     {
         let (stop, custody, metrics) = (shutdown.clone(), custody.clone(), metrics.clone());
         tasks.spawn(async move {
             let max_sealed = hopmail_core::memory::sealed_limit(cfg.max_message_size.bytes());
-            crate::link::run(link, cfg.link, max_sealed, custody, metrics, stop).await;
+            crate::link::run(link, cfg.link, max_sealed, custody, resealer, metrics, stop).await;
             Ok(())
         });
     }

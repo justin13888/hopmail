@@ -152,6 +152,17 @@ impl Recipients {
         self.len() == 0
     }
 
+    /// The public keys, `age1pq1…`, sorted: two sets with the same keys compare equal.
+    pub fn keys(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .0
+            .as_ref()
+            .map_or_default(|r| r.iter().map(ToString::to_string).collect());
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     /// Starts sealing one message.
     pub fn sealer(&self) -> Result<Sealer, SealError> {
         let pipe = Pipe::default();
@@ -372,6 +383,14 @@ impl Opener {
             identities,
             expect_stanzas: expect,
         })
+    }
+
+    /// The public halves of the identities, `age1pq1…`.
+    pub fn public_keys(&self) -> Vec<String> {
+        self.identities
+            .iter()
+            .map(|i| i.to_public().to_string())
+            .collect()
     }
 
     fn plaintext(&self) -> bool {

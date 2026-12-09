@@ -214,6 +214,12 @@ impl DrainConfig {
     #[must_use]
     pub fn files(&self) -> Vec<PathBuf> {
         let mut v = self.identities.clone();
+        v.extend(
+            self.seal_recipients
+                .iter()
+                .filter(|r| !r.starts_with("age1"))
+                .map(PathBuf::from),
+        );
         v.push(self.link.key.clone());
         v.extend(self.deliver.ca.iter().cloned());
         v
@@ -756,6 +762,12 @@ pub struct DrainConfig {
     /// a key rotation is under way, a list (`[2, 3]`) accepts each count in it; see
     /// [`ExpectStanzas`].
     pub expect_stanzas: ExpectStanzas,
+    /// The public keys the relay's `seal.recipients` should hold (`age1pq1…`, or files of them).
+    /// When the relay's key set changes, it sends its stored targets and alias notes over the
+    /// link, and the drain opens each and seals it again to these keys, never to keys the relay
+    /// names. Unset, the drain refuses to re-seal. Their count must be one of `expect_stanzas`.
+    #[serde(default)]
+    pub seal_recipients: Vec<String>,
     /// Downstream delivery.
     pub deliver: Deliver,
     /// Messages delivered at once, and offers taken from the relay at once.
