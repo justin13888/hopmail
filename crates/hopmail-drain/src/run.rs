@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use hopmail_core::config::DrainConfig;
-use hopmail_core::seal::Opener;
+use hopmail_core::seal::{Opener, Recipients};
 use prometheus_client::registry::Registry;
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -18,6 +18,8 @@ pub struct Prepared {
     pub metrics: DrainMetrics,
     /// The QUIC client config for the link.
     pub link: quinn::ClientConfig,
+    /// Seals the relay's stored fields again, when it asks.
+    pub resealer: Arc<Resealer>,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -28,13 +30,37 @@ impl std::fmt::Debug for Prepared {
 
 use crate::custody::Custody;
 use crate::deliver::Downstream;
+use crate::link::Resealer;
 use crate::metrics::DrainMetrics;
 use crate::process::Processor;
 
 /// Loads keys and checks the config; fails before anything listens or connects.
 pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, String> {
-    let opener = Opener::load(&cfg.identities, cfg.expect_stanzas)
-        .map_err(|e| format!("drain.identities: {e}"))?;
+    let opener = Arc::new(
+        Opener::load(&cfg.identities, cfg.expect_stanzas.counts())
+            .map_err(|e| format!("drain.identities: {e}"))?,
+    );
+    let reseal_to = if cfg.seal_recipients.is_empty() {
+        None
+    } else {
+        let r = Recipients::load(&cfg.seal_recipients)
+            .map_err(|e| format!("drain.seal_recipients: {e}"))?;
+        // Anything sealed again must still open here.
+        if !cfg.expect_stanzas.counts().contains(&r.len()) {
+            return Err(format!(
+                "drain.seal_recipients holds {} keys, which isn't one of drain.expect_stanzas",
+                r.len()
+            ));
+        }
+        let own = opener.public_keys();
+        if !r.keys().iter().any(|k| own.contains(k)) {
+            return Err(
+                "drain.seal_recipients holds none of drain.identities' keys: what the drain seals again it couldn't open".into(),
+            );
+        }
+        Some(r)
+    };
+    let resealer = Arc::new(Resealer::new(Arc::clone(&opener), reseal_to));
     let downstream = Downstream::new(&cfg.deliver)?;
     let metrics = DrainMetrics::new(registry);
     let headers = cfg
@@ -60,6 +86,7 @@ pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, S
         custody,
         metrics,
         link,
+        resealer,
     })
 }
 
@@ -76,13 +103,14 @@ pub async fn run(
         custody,
         metrics,
         link,
+        resealer,
     } = prepared;
     let mut tasks = tokio::task::JoinSet::new();
     {
         let (stop, custody, metrics) = (shutdown.clone(), custody.clone(), metrics.clone());
         tasks.spawn(async move {
             let max_sealed = hopmail_core::memory::sealed_limit(cfg.max_message_size.bytes());
-            crate::link::run(link, cfg.link, max_sealed, custody, metrics, stop).await;
+            crate::link::run(link, cfg.link, max_sealed, custody, resealer, metrics, stop).await;
             Ok(())
         });
     }
@@ -118,4 +146,76 @@ pub async fn run(
     }
     info!("drain stopped");
     first_err.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+    use super::*;
+    use hopmail_core::config::DrainFile;
+    use hopmail_core::seal::generate;
+    use hopmail_core::secret::ExposeSecret as _;
+
+    /// A drain config opening with `drain.key` in `dir`, with the given stanza counts and
+    /// re-seal keys. Nothing it names past the identities exists: `prepare` must refuse first.
+    fn config(dir: &std::path::Path, expect: &str, reseal: &[String]) -> DrainConfig {
+        let reseal = reseal
+            .iter()
+            .map(|r| format!("\"{r}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let toml = format!(
+            r#"
+[drain]
+data_dir = "{data}"
+identities = ["{id}"]
+expect_stanzas = {expect}
+seal_recipients = [{reseal}]
+deliver = {{ smtp = "127.0.0.1:1" }}
+
+[drain.link]
+relay = "127.0.0.1:1"
+key = "{dir}/link.key"
+relay_key = "ed25519:s8M0iVVph97jCFtITCw3iC8NefAFb+J256Wun2D3NWU="
+"#,
+            data = dir.join("data").display(),
+            id = dir.join("drain.key").display(),
+            dir = dir.display(),
+        );
+        DrainFile::parse(&toml).unwrap().drain
+    }
+
+    fn refusal(cfg: &DrainConfig) -> String {
+        prepare(cfg, &mut Registry::default())
+            .map(|_| ())
+            .unwrap_err()
+    }
+
+    #[test]
+    fn refuses_to_reseal_what_it_could_not_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (drain, recovery, other) = (generate(), generate(), generate());
+        std::fs::write(dir.path().join("drain.key"), drain.identity.expose_secret()).unwrap();
+
+        // Three keys, but only two stanzas are accepted: re-sealed fields wouldn't open.
+        let three = [
+            drain.recipient.clone(),
+            recovery.recipient.clone(),
+            other.recipient.clone(),
+        ];
+        let e = refusal(&config(dir.path(), "2", &three));
+        assert!(
+            e.contains("holds 3 keys, which isn't one of drain.expect_stanzas"),
+            "{e}"
+        );
+
+        // The right count, but none of them is the drain's own key.
+        let foreign = [recovery.recipient, other.recipient];
+        let e = refusal(&config(dir.path(), "[2, 3]", &foreign));
+        assert!(e.contains("holds none of drain.identities' keys"), "{e}");
+        assert!(
+            !dir.path().join("data").exists(),
+            "refused before anything was created"
+        );
+    }
 }

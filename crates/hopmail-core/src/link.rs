@@ -483,6 +483,8 @@ pub enum Request {
     Offer(Offer),
     /// The relay's side of the ledger; answered with a [`StatusAck`].
     Status(Status),
+    /// Stored fields sealed for the drain, to seal again; answered with a [`Resealed`].
+    Reseal(Reseal),
     /// Anything a newer relay may send that this drain doesn't know; the stream is dropped.
     #[serde(other)]
     Unknown,
@@ -543,8 +545,36 @@ impl Status {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusAck {}
 
-/// The largest status frame: room for a full spool of scattered numbers.
+/// The largest status frame: room for a full spool of scattered numbers. Re-seal requests and
+/// their answers are bounded by it too.
 pub const MAX_STATUS_FRAME: usize = 16 << 20;
+
+/// The most items in one [`Reseal`]. A sealed target or note is a few kilobytes (each
+/// post-quantum stanza is about 1.5 kB of base64), so a full request stays far below
+/// [`MAX_STATUS_FRAME`].
+pub const MAX_RESEAL_ITEMS: usize = 256;
+
+/// Stored fields sealed for the drain (user and alias targets, alias notes), each base64 of a
+/// sealed hopmail frame, as the relay keeps them. The drain opens each and seals it again to its
+/// own `drain.seal_recipients`; the relay can't open them, and never chooses the keys.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Reseal {
+    /// At most [`MAX_RESEAL_ITEMS`].
+    pub items: Vec<String>,
+}
+
+/// Drain → relay: the answer to a [`Reseal`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Resealed {
+    /// One per requested item, in order: sealed again, or `None` where it didn't open.
+    pub items: Vec<Option<String>>,
+    /// The keys they're sealed to, `age1pq1…`, sorted. Empty when the drain has no
+    /// `seal_recipients` and sealed nothing.
+    pub recipients: Vec<String>,
+    /// Why nothing, or not everything, was sealed again.
+    #[serde(default)]
+    pub detail: String,
+}
 
 /// What became of an offered message.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

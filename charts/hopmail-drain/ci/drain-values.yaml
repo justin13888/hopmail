@@ -5,6 +5,7 @@ config: |
   data_dir = "/var/lib/hopmail"
   identities = ["/etc/hopmail/keys/drain.key"]
   expect_stanzas = 2
+  seal_recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
   deliver = { lmtp = "mail.mail.svc:24" }
   [drain.link]
   relay = "mx.example.org:4433"

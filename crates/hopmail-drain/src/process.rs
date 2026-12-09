@@ -31,7 +31,7 @@ pub enum Handled {
 
 /// Opens and delivers.
 pub struct Processor {
-    opener: Opener,
+    opener: Arc<Opener>,
     downstream: Downstream,
     junk_header: String,
     add_headers: Vec<(String, String)>,
@@ -66,7 +66,7 @@ fn rfc5322_date(rfc3339: &str) -> String {
 impl Processor {
     /// Builds a processor.
     pub fn new(
-        opener: Opener,
+        opener: Arc<Opener>,
         downstream: Downstream,
         junk_header: String,
         add_headers: Vec<(String, String)>,

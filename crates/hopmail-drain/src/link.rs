@@ -6,10 +6,15 @@
 //! message already in custody and is answered `durable` again.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use hopmail_core::config::DrainLink;
-use hopmail_core::link::{self, Offer, Outcome, Request, Status, StatusAck, Verdict};
+use hopmail_core::link::{
+    self, Offer, Outcome, Request, Reseal, Resealed, Status, StatusAck, Verdict,
+};
+use hopmail_core::seal::{Opener, Recipients};
 use hopmail_core::telemetry::kind;
 use tokio::sync::watch;
 use tracing::{Instrument as _, debug, info, warn};
@@ -21,6 +26,71 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// How long one address gets to complete the handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Opens stored fields the relay sends ([`Reseal`]) and seals them again to
+/// `drain.seal_recipients`. The keys are the drain's own: a relay naming them could have targets
+/// sealed to a key of its own.
+pub struct Resealer {
+    opener: Arc<Opener>,
+    to: Option<Recipients>,
+}
+
+impl std::fmt::Debug for Resealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resealer")
+            .field("to", &self.to)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Resealer {
+    /// `to` is `None` when `drain.seal_recipients` is unset: every request is refused.
+    #[must_use]
+    pub fn new(opener: Arc<Opener>, to: Option<Recipients>) -> Self {
+        Self { opener, to }
+    }
+
+    /// Seals each item again, or answers why not.
+    #[must_use]
+    pub fn reseal(&self, req: &Reseal) -> Resealed {
+        let Some(to) = &self.to else {
+            return Resealed {
+                items: vec![None; req.items.len()],
+                recipients: Vec::new(),
+                detail: "drain.seal_recipients is unset".into(),
+            };
+        };
+        if req.items.len() > link::MAX_RESEAL_ITEMS {
+            return Resealed {
+                items: vec![None; req.items.len()],
+                recipients: Vec::new(),
+                detail: format!("more than {} items", link::MAX_RESEAL_ITEMS),
+            };
+        }
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let items: Vec<Option<String>> = req
+            .items
+            .iter()
+            .map(|item| {
+                let sealed = b64.decode(item).ok()?;
+                let opened = self.opener.open(&sealed).ok()?;
+                hopmail_core::seal::seal_all(to, &opened.message, &opened.meta)
+                    .ok()
+                    .map(|s| b64.encode(s))
+            })
+            .collect();
+        let failed = items.iter().filter(|i| i.is_none()).count();
+        Resealed {
+            items,
+            recipients: to.keys(),
+            detail: if failed == 0 {
+                String::new()
+            } else {
+                format!("{failed} didn't open")
+            },
+        }
+    }
+}
 
 /// Loads the link key and builds the QUIC client config. Fails before anything connects.
 pub fn prepare(cfg: &DrainLink, concurrency: u32) -> Result<quinn::ClientConfig, String> {
@@ -43,6 +113,7 @@ pub async fn run(
     cfg: DrainLink,
     max_sealed: u64,
     custody: Custody,
+    resealer: Arc<Resealer>,
     metrics: DrainMetrics,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -61,7 +132,15 @@ pub async fn run(
                 metrics.connected.set(1);
                 metrics.touch();
                 backoff = Duration::from_secs(1);
-                let stopping = serve(&conn, max_sealed, &custody, &metrics, &mut shutdown).await;
+                let stopping = serve(
+                    &conn,
+                    max_sealed,
+                    &custody,
+                    &resealer,
+                    &metrics,
+                    &mut shutdown,
+                )
+                .await;
                 metrics.connected.set(0);
                 if stopping {
                     conn.close(0u32.into(), b"drain stopping");
@@ -132,6 +211,7 @@ async fn serve(
     conn: &quinn::Connection,
     max_sealed: u64,
     custody: &Custody,
+    resealer: &Arc<Resealer>,
     metrics: &DrainMetrics,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -141,7 +221,8 @@ async fn serve(
             s = conn.accept_bi() => match s {
                 Ok((send, recv)) => {
                     let span = tracing::info_span!("offer", stream = %send.id());
-                    tasks.spawn(handle(send, recv, max_sealed, custody.clone(), metrics.clone()).instrument(span));
+                    let ctx = (custody.clone(), Arc::clone(resealer), metrics.clone());
+                    tasks.spawn(handle(send, recv, max_sealed, ctx).instrument(span));
                 }
                 Err(e) => {
                     metrics.error(kind::HANDOFF);
@@ -167,12 +248,12 @@ async fn handle(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     max_sealed: u64,
-    custody: Custody,
-    metrics: DrainMetrics,
+    (custody, resealer, metrics): (Custody, Arc<Resealer>, DrainMetrics),
 ) {
     let offer: Offer = match link::read_frame_max(&mut recv, link::MAX_STATUS_FRAME).await {
         Ok(Request::Offer(o)) => o,
         Ok(Request::Status(st)) => return status(send, st, custody, metrics).await,
+        Ok(Request::Reseal(r)) => return reseal(send, r, resealer, metrics).await,
         Ok(Request::Unknown) => {
             debug!("a request this drain doesn't know; ignored");
             return;
@@ -225,6 +306,35 @@ async fn handle(
     }
 }
 
+/// Seals stored fields again (see [`Resealer`]) and answers.
+async fn reseal(
+    mut send: quinn::SendStream,
+    req: Reseal,
+    resealer: Arc<Resealer>,
+    metrics: DrainMetrics,
+) {
+    let n = req.items.len();
+    let Ok(answer) = tokio::task::spawn_blocking(move || resealer.reseal(&req)).await else {
+        return;
+    };
+    if answer.recipients.is_empty() {
+        metrics.error(kind::SEAL);
+        warn!(kind = kind::SEAL, detail = %answer.detail, "the relay asked to re-seal stored targets and notes, and this drain can't");
+    } else if !answer.detail.is_empty() {
+        metrics.error(kind::OPEN);
+        warn!(kind = kind::OPEN, items = n, detail = %answer.detail, "some stored targets or notes didn't open for re-sealing");
+    } else {
+        debug!(items = n, "re-sealed stored targets and notes");
+    }
+    let sent = async {
+        link::write_frame(&mut send, &answer).await?;
+        send.finish().map_err(|e| e.to_string())
+    };
+    if let Err(e) = sent.await {
+        debug!(error = %e, "couldn't answer a re-seal request");
+    }
+}
+
 /// Checks the ledger against the relay's status, reports gaps, and acknowledges.
 async fn status(mut send: quinn::SendStream, st: Status, custody: Custody, metrics: DrainMetrics) {
     let epoch = st.epoch;
@@ -253,5 +363,56 @@ async fn status(mut send: quinn::SendStream, st: Status, custody: Custody, metri
     };
     if let Err(e) = sent.await {
         debug!(error = %e, "couldn't acknowledge the ledger status");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+    use super::*;
+    use hopmail_core::seal::{Meta, generate, seal_all};
+    use hopmail_core::secret::ExposeSecret as _;
+
+    fn meta() -> Meta {
+        Meta {
+            id: hopmail_core::id::MessageId::new(),
+            received_at: String::new(),
+            received_by: String::new(),
+            client_ip: String::new(),
+            helo: String::new(),
+            tls: None,
+            mail_from: String::new(),
+            recipients: vec![],
+            authentication_results: String::new(),
+            handoff: None,
+        }
+    }
+
+    #[test]
+    fn reseals_to_its_own_keys_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (drain, old, new) = (generate(), generate(), generate());
+        let key = dir.path().join("drain.key");
+        std::fs::write(&key, drain.identity.expose_secret()).unwrap();
+        let opener = Arc::new(Opener::load(&[&key], &[2]).unwrap());
+        let before = Recipients::load(&[drain.recipient.clone(), old.recipient]).unwrap();
+        let after = Recipients::load(&[drain.recipient, new.recipient]).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let stored = b64.encode(seal_all(&before, b"me@mail.internal", &meta()).unwrap());
+        let req = Reseal {
+            items: vec![stored, b64.encode(b"not sealed")],
+        };
+
+        let refused = Resealer::new(Arc::clone(&opener), None).reseal(&req);
+        assert_eq!(refused.items, vec![None, None]);
+        assert_eq!(refused.recipients, Vec::<String>::new());
+
+        let got = Resealer::new(Arc::clone(&opener), Some(after.clone())).reseal(&req);
+        assert_eq!(got.recipients, after.keys());
+        assert!(got.items[1].is_none(), "garbage doesn't open");
+        assert_eq!(got.detail, "1 didn't open");
+        let again = b64.decode(got.items[0].as_ref().unwrap()).unwrap();
+        let opened = opener.open(&again).unwrap();
+        assert_eq!(opened.message.as_slice(), b"me@mail.internal");
     }
 }

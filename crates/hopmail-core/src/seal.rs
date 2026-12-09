@@ -152,6 +152,17 @@ impl Recipients {
         self.len() == 0
     }
 
+    /// The public keys, `age1pq1…`, sorted: two sets with the same keys compare equal.
+    pub fn keys(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .0
+            .as_ref()
+            .map_or_default(|r| r.iter().map(ToString::to_string).collect());
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     /// Starts sealing one message.
     pub fn sealer(&self) -> Result<Sealer, SealError> {
         let pipe = Pipe::default();
@@ -291,17 +302,20 @@ pub fn seal_all(
     Ok(out)
 }
 
-/// The identities that open sealed messages, with the pinning rule.
+/// The identities that open sealed messages, with the pinning rule: the stanza counts a sealed
+/// frame may carry. More than one count is for a key rotation, while frames sealed to the old
+/// key set and to the new one both exist.
 pub struct Opener {
     identities: Vec<age::pq::Identity>,
-    expect_stanzas: usize,
+    /// Sorted, deduplicated, never empty; `[0]` means plaintext only.
+    expect_stanzas: Vec<usize>,
 }
 
 impl std::fmt::Debug for Opener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Opener({} identities, expect {} stanzas)",
+            "Opener({} identities, expect {:?} stanzas)",
             self.identities.len(),
             self.expect_stanzas
         )
@@ -319,8 +333,9 @@ pub struct Opened {
 
 impl Opener {
     /// Loads identity files (`AGE-SECRET-KEY-PQ-1…`, one per line, `#` comments allowed).
-    /// `expect_stanzas = 0` means the queue doesn't seal and plaintext frames are accepted.
-    pub fn load(paths: &[impl AsRef<Path>], expect_stanzas: usize) -> Result<Self, SealError> {
+    /// `expect_stanzas` lists the accepted stanza counts; `[0]` means the queue doesn't seal and
+    /// plaintext frames are accepted.
+    pub fn load(paths: &[impl AsRef<Path>], expect_stanzas: &[usize]) -> Result<Self, SealError> {
         let mut identities = Vec::new();
         for p in paths {
             let p = p.as_ref();
@@ -344,24 +359,48 @@ impl Opener {
         Self::new(identities, expect_stanzas)
     }
 
-    /// Builds an opener from parsed identities.
+    /// Builds an opener from parsed identities. `expect_stanzas` must hold at least one count,
+    /// and `0` only on its own.
     pub fn new(
         identities: Vec<age::pq::Identity>,
-        expect_stanzas: usize,
+        expect_stanzas: &[usize],
     ) -> Result<Self, SealError> {
-        if identities.is_empty() && expect_stanzas > 0 {
-            return Err(SealError::Key("no identities".into()));
+        let mut expect = expect_stanzas.to_vec();
+        expect.sort_unstable();
+        expect.dedup();
+        match expect.as_slice() {
+            [] => return Err(SealError::Key("no stanza count to expect".into())),
+            [0, _, ..] => {
+                return Err(SealError::Key(
+                    "plaintext (0 stanzas) can't be accepted beside sealed counts".into(),
+                ));
+            }
+            [0] => {}
+            _ if identities.is_empty() => return Err(SealError::Key("no identities".into())),
+            _ => {}
         }
         Ok(Self {
             identities,
-            expect_stanzas,
+            expect_stanzas: expect,
         })
+    }
+
+    /// The public halves of the identities, `age1pq1…`.
+    pub fn public_keys(&self) -> Vec<String> {
+        self.identities
+            .iter()
+            .map(|i| i.to_public().to_string())
+            .collect()
+    }
+
+    fn plaintext(&self) -> bool {
+        self.expect_stanzas == [0]
     }
 
     /// Opens a sealed (or, when allowed, plaintext) frame.
     pub fn open(&self, sealed: &[u8]) -> Result<Opened, SealError> {
         let frame = if sealed.starts_with(AGE_MAGIC) {
-            if self.expect_stanzas == 0 {
+            if self.plaintext() {
                 return Err(SealError::Pinning(
                     "message is sealed but the drain expects plaintext (expect_stanzas = 0)".into(),
                 ));
@@ -380,7 +419,7 @@ impl Opener {
             std::io::copy(&mut reader, &mut out).map_err(|e| SealError::Open(e.to_string()))?;
             out
         } else if sealed.starts_with(HEAD) {
-            if self.expect_stanzas != 0 {
+            if !self.plaintext() {
                 return Err(SealError::Pinning(
                     "message is plaintext but the drain expects sealed messages".into(),
                 ));
@@ -401,11 +440,16 @@ impl Opener {
             .iter()
             .filter(|(t, _)| !t.ends_with("-grease"))
             .collect();
-        if stanzas.len() != self.expect_stanzas {
+        if !self.expect_stanzas.contains(&stanzas.len()) {
+            let expected = self
+                .expect_stanzas
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" or ");
             return Err(SealError::Pinning(format!(
-                "sealed to {} keys, expected {}: the relay may be sealing to a key it shouldn't",
+                "sealed to {} keys, expected {expected}: the relay may be sealing to a key it shouldn't",
                 stanzas.len(),
-                self.expect_stanzas
             )));
         }
         if let Some((tag, _)) = stanzas.iter().find(|(t, _)| t != PQ_TAG) {
@@ -602,7 +646,7 @@ mod tests {
         // Either key opens it.
         let recovery = ids.pop().unwrap();
         for id in [recovery, ids.pop().unwrap()] {
-            let opened = Opener::new(vec![id], 2).unwrap().open(&sealed).unwrap();
+            let opened = Opener::new(vec![id], &[2]).unwrap().open(&sealed).unwrap();
             assert_eq!(opened.message.as_slice(), msg.as_slice());
             assert_eq!(opened.meta, m);
         }
@@ -612,7 +656,7 @@ mod tests {
     fn pinning_refuses_an_extra_key() {
         let (mut ids, recips) = keys(3);
         let sealed = seal_all(&recips, b"x\r\n", &meta()).unwrap();
-        let err = Opener::new(vec![ids.pop().unwrap()], 2)
+        let err = Opener::new(vec![ids.pop().unwrap()], &[2])
             .unwrap()
             .open(&sealed)
             .unwrap_err();
@@ -620,10 +664,41 @@ mod tests {
     }
 
     #[test]
+    fn a_rotation_window_accepts_each_listed_count() {
+        let (mut old_ids, old) = keys(2);
+        let drain = old_ids.pop().unwrap();
+        let new_key = age::pq::Identity::generate();
+        let stranger = age::pq::Identity::generate();
+        let to = |ids: &[&age::pq::Identity]| {
+            let r: Vec<String> = ids.iter().map(|i| i.to_public().to_string()).collect();
+            Recipients::load(&r).unwrap()
+        };
+        let during = to(&[&old_ids[0], &drain, &new_key]);
+        let extra = to(&[&old_ids[0], &drain, &new_key, &stranger]);
+        let opener = Opener::new(vec![drain, new_key], &[3, 2]).unwrap();
+        for r in [&old, &during] {
+            let sealed = seal_all(r, b"x\r\n", &meta()).unwrap();
+            assert_eq!(opener.open(&sealed).unwrap().message.as_slice(), b"x\r\n");
+        }
+        let sealed = seal_all(&extra, b"x\r\n", &meta()).unwrap();
+        let err = opener.open(&sealed).unwrap_err();
+        assert_eq!(err.kind(), "pinning");
+        assert!(err.to_string().contains("expected 2 or 3"), "{err}");
+    }
+
+    #[test]
+    fn plaintext_never_mixes_with_sealed_counts() {
+        let (ids, _) = keys(1);
+        assert!(Opener::new(ids, &[0, 2]).is_err());
+        assert!(Opener::new(vec![], &[]).is_err());
+        assert!(Opener::new(vec![], &[2]).is_err());
+    }
+
+    #[test]
     fn wrong_key_fails() {
         let (_, recips) = keys(1);
         let sealed = seal_all(&recips, b"x\r\n", &meta()).unwrap();
-        let err = Opener::new(vec![age::pq::Identity::generate()], 1)
+        let err = Opener::new(vec![age::pq::Identity::generate()], &[1])
             .unwrap()
             .open(&sealed)
             .unwrap_err();
@@ -635,7 +710,7 @@ mod tests {
         let sealed = seal_all(&Recipients::none(), b"hello\r\n", &meta()).unwrap();
         assert!(sealed.starts_with(HEAD));
         assert_eq!(
-            Opener::new(vec![], 0)
+            Opener::new(vec![], &[0])
                 .unwrap()
                 .open(&sealed)
                 .unwrap()
@@ -645,7 +720,7 @@ mod tests {
         );
         let (ids, _) = keys(1);
         assert_eq!(
-            Opener::new(ids, 1)
+            Opener::new(ids, &[1])
                 .unwrap()
                 .open(&sealed)
                 .unwrap_err()
@@ -657,7 +732,7 @@ mod tests {
     #[test]
     fn truncated_frames_are_refused() {
         let sealed = seal_all(&Recipients::none(), b"hello\r\n", &meta()).unwrap();
-        let opener = Opener::new(vec![], 0).unwrap();
+        let opener = Opener::new(vec![], &[0]).unwrap();
         for cut in [1, 5, 9, sealed.len() / 2] {
             assert!(opener.open(&sealed[..sealed.len() - cut]).is_err());
         }
