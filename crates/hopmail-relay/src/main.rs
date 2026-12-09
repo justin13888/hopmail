@@ -206,6 +206,25 @@ fn load(path: &Path) -> Result<RelayFile, String> {
     RelayFile::load(path).map_err(|e| e.to_string())
 }
 
+/// The control request for a `user` subcommand. `admin` is `None` unless `--admin` or
+/// `--no-admin` was given, so updating a user leaves their flag alone.
+fn user_request(c: UserCmd) -> Request {
+    match c {
+        UserCmd::Add {
+            name,
+            target,
+            admin,
+            no_admin,
+        } => Request::UserAdd {
+            name,
+            target,
+            admin: (admin || no_admin).then_some(admin),
+        },
+        UserCmd::List => Request::UserList,
+        UserCmd::Remove { id } => Request::UserRemove { id },
+    }
+}
+
 fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
     match cli.cmd {
         Cmd::Openapi => {
@@ -229,23 +248,7 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
         }
         Cmd::Config(ConfigCmd::Check) => check(&load(&cli.config)?),
         Cmd::Run => serve(&cli.config, load(&cli.config)?, verbosity),
-        Cmd::User(c) => control(
-            &cli.config,
-            &match c {
-                UserCmd::Add {
-                    name,
-                    target,
-                    admin,
-                    no_admin,
-                } => Request::UserAdd {
-                    name,
-                    target,
-                    admin: (admin || no_admin).then_some(admin),
-                },
-                UserCmd::List => Request::UserList,
-                UserCmd::Remove { id } => Request::UserRemove { id },
-            },
-        ),
+        Cmd::User(c) => control(&cli.config, &user_request(c)),
         Cmd::Token(c) => control(
             &cli.config,
             &match c {
@@ -373,4 +376,49 @@ fn serve(path: &Path, cfg: RelayFile, verbosity: i8) -> Result<(), String> {
         )
         .await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `admin` field `hopmail-relay user add <ARGS>` sends.
+    fn admin_of(args: &[&str]) -> Option<bool> {
+        let cli = Cli::try_parse_from(["hopmail-relay", "user", "add"].iter().chain(args))
+            .expect("parses");
+        let Cmd::User(c) = cli.cmd else {
+            panic!("not a user command")
+        };
+        match user_request(c) {
+            Request::UserAdd { admin, .. } => admin,
+            other => panic!("not user-add: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_add_leaves_admin_alone_without_a_flag() {
+        assert_eq!(admin_of(&["alice", "--target", "t"]), None);
+        assert_eq!(admin_of(&["alice"]), None);
+    }
+
+    #[test]
+    fn user_add_admin_flags_set_or_clear_it() {
+        assert_eq!(admin_of(&["alice", "--admin"]), Some(true));
+        assert_eq!(admin_of(&["alice", "--no-admin"]), Some(false));
+    }
+
+    #[test]
+    fn user_add_admin_flags_conflict() {
+        assert!(
+            Cli::try_parse_from([
+                "hopmail-relay",
+                "user",
+                "add",
+                "alice",
+                "--admin",
+                "--no-admin"
+            ])
+            .is_err()
+        );
+    }
 }
