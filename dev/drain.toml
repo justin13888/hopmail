@@ -11,6 +11,7 @@ listen = "127.0.0.1:9091"
 data_dir = "/state/drain"
 identities = ["/state/drain.key"]
 expect_stanzas = 1
+seal_recipients = ["/state/drain.pub"]
 deliver = { smtp = "127.0.0.1:1025" }
 
 [drain.link]

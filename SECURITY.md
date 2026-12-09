@@ -12,7 +12,9 @@ The README's [threat model](README.md#threat-model) covers mail. This covers the
 
 ### Sealing and pinning
 
-Messages are sealed with age to post-quantum hybrid recipients before any byte reaches the relay's disk ([README](README.md#sealing-and-keys)). The drain refuses a message sealed to more recipients than `expect_stanzas`, because a compromised relay's cheapest attack is adding its own key. It doesn't compare fingerprints: age stanzas don't reveal which key they're for, by design. Counting them is what the format allows.
+Messages are sealed with age to post-quantum hybrid recipients before any byte reaches the relay's disk ([README](README.md#sealing-and-keys)). The drain refuses a message sealed to a number of recipients `expect_stanzas` doesn't list, because a compromised relay's cheapest attack is adding its own key. It doesn't compare fingerprints: age stanzas don't reveal which key they're for, by design. Counting them is what the format allows. During a key rotation `expect_stanzas` lists two counts, and a relay could add its key to mail sealed to the smaller set; keep the window short.
+
+Targets and alias notes in `state.redb` are sealed to the same keys. When those change, the relay asks the drain to seal them again, and the drain seals only to its own `drain.seal_recipients`: a relay that could name the keys could have every target sealed to one of its own. The drain also refuses a `seal_recipients` whose count `expect_stanzas` doesn't accept, or that holds none of its own keys, so nothing it seals again becomes unopenable. The old private key may leave `identities` only once nothing still held is sealed to it; the README's [rotation](README.md#sealing-and-keys) steps say how to check.
 
 ### OpenID Connect sign-in
 
