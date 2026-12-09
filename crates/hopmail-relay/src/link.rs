@@ -250,44 +250,16 @@ async fn reseal_loop(
         return;
     }
     let fp = fingerprint(&seal);
-    match store.run(crate::store::Store::sealed_to).await {
-        Ok(Some(have)) if have == fp => return,
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            // A database that never recorded a key set: what it holds was sealed to this one.
-            if let Err(e) = store.run(move |s| s.set_sealed_to(fp)).await {
-                metrics.error(kind::STATE_DB);
-                warn!(kind = kind::STATE_DB, error = %e, "recording the seal key set");
-            }
-            return;
-        }
-        Err(e) => {
-            metrics.error(kind::STATE_DB);
-            warn!(kind = kind::STATE_DB, error = %e, "reading the seal key set");
-            return;
-        }
+    if !reseal_needed(&store, fp, &metrics).await {
+        return;
     }
     info!("seal.recipients changed: stored targets and notes will be sealed again by the drain");
     loop {
         let current = conn.borrow_and_update().clone();
         if let Some(c) = current {
-            match reseal_all(&c, &store, &seal).await {
-                Ok(n) => {
-                    if let Err(e) = store.run(move |s| s.set_sealed_to(fp)).await {
-                        metrics.error(kind::STATE_DB);
-                        warn!(kind = kind::STATE_DB, error = %e, "recording the seal key set");
-                    } else {
-                        info!(
-                            fields = n,
-                            "every stored target and note is sealed to the current seal.recipients"
-                        );
-                        return;
-                    }
-                }
-                Err(e) => {
-                    metrics.error(kind::SEAL);
-                    warn!(kind = kind::SEAL, error = %e, retry_in = ?RESEAL_RETRY, "stored targets and notes aren't all sealed to the current seal.recipients yet");
-                }
+            let ask = |req| ask_drain(c.clone(), req);
+            if reseal_pass(&store, &seal, fp, ask, &metrics).await {
+                return;
             }
             tokio::select! {
                 r = conn.changed() => if r.is_err() { return },
@@ -299,13 +271,87 @@ async fn reseal_loop(
     }
 }
 
-/// One pass over every sealed field. Returns how many were replaced; an error leaves the rest
-/// as they were, for the next pass.
-async fn reseal_all(
-    conn: &quinn::Connection,
+/// Whether stored fields need sealing again to the key set `fp` names. A database that never
+/// recorded a key set predates re-sealing: what it holds was sealed to the current set, which is
+/// recorded now, so the next change of keys is noticed.
+async fn reseal_needed(store: &crate::store::Store, fp: u64, metrics: &RelayMetrics) -> bool {
+    match store.run(crate::store::Store::sealed_to).await {
+        Ok(Some(have)) => have != fp,
+        Ok(None) => {
+            if let Err(e) = store.run(move |s| s.set_sealed_to(fp)).await {
+                metrics.error(kind::STATE_DB);
+                warn!(kind = kind::STATE_DB, error = %e, "recording the seal key set");
+            }
+            false
+        }
+        Err(e) => {
+            metrics.error(kind::STATE_DB);
+            warn!(kind = kind::STATE_DB, error = %e, "reading the seal key set");
+            false
+        }
+    }
+}
+
+/// One attempt at [`reseal_all`], recording the key set `fp` names only once every field is
+/// sealed to it. Returns whether it was recorded.
+async fn reseal_pass<F, Fut>(
     store: &crate::store::Store,
     seal: &Recipients,
-) -> Result<usize, String> {
+    fp: u64,
+    ask: F,
+    metrics: &RelayMetrics,
+) -> bool
+where
+    F: FnMut(link::Reseal) -> Fut,
+    Fut: Future<Output = Result<link::Resealed, String>>,
+{
+    match reseal_all(store, seal, ask).await {
+        Ok(n) => {
+            if let Err(e) = store.run(move |s| s.set_sealed_to(fp)).await {
+                metrics.error(kind::STATE_DB);
+                warn!(kind = kind::STATE_DB, error = %e, "recording the seal key set");
+                false
+            } else {
+                info!(
+                    fields = n,
+                    "every stored target and note is sealed to the current seal.recipients"
+                );
+                true
+            }
+        }
+        Err(e) => {
+            metrics.error(kind::SEAL);
+            warn!(kind = kind::SEAL, error = %e, retry_in = ?RESEAL_RETRY, "stored targets and notes aren't all sealed to the current seal.recipients yet");
+            false
+        }
+    }
+}
+
+/// Sends one [`link::Reseal`] to the drain and reads its answer.
+async fn ask_drain(conn: quinn::Connection, req: link::Reseal) -> Result<link::Resealed, String> {
+    let exchange = async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        link::write_frame(&mut send, &Request::Reseal(req)).await?;
+        send.finish().map_err(|e| e.to_string())?;
+        link::read_frame_max::<link::Resealed>(&mut recv, link::MAX_STATUS_FRAME).await
+    };
+    tokio::time::timeout(RESEAL_TIMEOUT, exchange)
+        .await
+        .map_err(|_| "the drain didn't answer a re-seal request".to_owned())?
+        .map_err(|e| format!("re-seal request: {e}"))
+}
+
+/// One pass over every sealed field, each batch answered by `ask`. Returns how many were
+/// replaced; an error leaves the rest as they were, for the next pass.
+async fn reseal_all<F, Fut>(
+    store: &crate::store::Store,
+    seal: &Recipients,
+    mut ask: F,
+) -> Result<usize, String>
+where
+    F: FnMut(link::Reseal) -> Fut,
+    Fut: Future<Output = Result<link::Resealed, String>>,
+{
     let fields = store
         .run(crate::store::Store::sealed_fields)
         .await
@@ -313,19 +359,10 @@ async fn reseal_all(
     let want = seal.keys();
     let (mut replaced, mut unopened) = (0, 0);
     for chunk in fields.chunks(link::MAX_RESEAL_ITEMS) {
-        let req = link::Reseal {
+        let answer = ask(link::Reseal {
             items: chunk.to_vec(),
-        };
-        let exchange = async {
-            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-            link::write_frame(&mut send, &Request::Reseal(req)).await?;
-            send.finish().map_err(|e| e.to_string())?;
-            link::read_frame_max::<link::Resealed>(&mut recv, link::MAX_STATUS_FRAME).await
-        };
-        let answer = tokio::time::timeout(RESEAL_TIMEOUT, exchange)
-            .await
-            .map_err(|_| "the drain didn't answer a re-seal request".to_owned())?
-            .map_err(|e| format!("re-seal request: {e}"))?;
+        })
+        .await?;
         if answer.recipients.is_empty() {
             return Err(format!("the drain can't re-seal: {}", answer.detail));
         }
@@ -533,4 +570,121 @@ async fn exchange(
     }
     send.finish().map_err(|e| e.to_string())?;
     link::read_frame(&mut recv).await
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+    use super::*;
+    use crate::model::User;
+    use crate::store::Store;
+    use hopmail_core::hash::HashKey;
+    use hopmail_core::seal::generate;
+
+    /// A directory whose fields were sealed to key set `1`, holding two users' sealed targets.
+    fn rotated() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("state.redb"), HashKey::generate()).unwrap();
+        for (id, sealed) in [("local:a", "sealed-a"), ("local:b", "sealed-b")] {
+            s.put_user(&User {
+                id: id.into(),
+                name: id.into(),
+                sealed_target: Some(sealed.into()),
+                account_public: None,
+                admin: false,
+                created_at: 0,
+            })
+            .unwrap();
+        }
+        s.set_sealed_to(1).unwrap();
+        (dir, s)
+    }
+
+    fn keys(n: usize) -> Recipients {
+        let keys: Vec<String> = (0..n).map(|_| generate().recipient).collect();
+        Recipients::load(&keys).unwrap()
+    }
+
+    fn metrics() -> RelayMetrics {
+        RelayMetrics::new(&mut prometheus_client::registry::Registry::default())
+    }
+
+    /// A drain that answers every request with `recipients`, re-sealing every item except
+    /// `unopened`.
+    fn drain(
+        recipients: Vec<String>,
+        unopened: &'static str,
+    ) -> impl FnMut(link::Reseal) -> std::future::Ready<Result<link::Resealed, String>> {
+        move |req| {
+            std::future::ready(Ok(link::Resealed {
+                items: req
+                    .items
+                    .iter()
+                    .map(|i| (i != unopened).then(|| format!("{i}-new")))
+                    .collect(),
+                recipients: recipients.clone(),
+                detail: String::new(),
+            }))
+        }
+    }
+
+    async fn pass(
+        s: &Store,
+        seal: &Recipients,
+        ask: impl FnMut(link::Reseal) -> std::future::Ready<Result<link::Resealed, String>>,
+    ) -> bool {
+        reseal_pass(s, seal, fingerprint(seal), ask, &metrics()).await
+    }
+
+    #[tokio::test]
+    async fn a_refused_reseal_records_nothing() {
+        let seal = keys(2);
+        let fields = ["sealed-a", "sealed-b"];
+
+        // The drain has no seal_recipients: nothing re-sealed, nothing recorded.
+        let (_d, s) = rotated();
+        assert!(!pass(&s, &seal, drain(vec![], "")).await);
+        assert_eq!(s.sealed_to().unwrap(), Some(1));
+        assert_eq!(s.sealed_fields().unwrap(), fields);
+
+        // The drain seals to another key set than the relay's.
+        let (_d, s) = rotated();
+        assert!(!pass(&s, &seal, drain(keys(2).keys(), "")).await);
+        assert_eq!(s.sealed_to().unwrap(), Some(1));
+        assert_eq!(s.sealed_fields().unwrap(), fields);
+
+        // One field didn't open: the other is replaced, but the key set isn't recorded.
+        let (_d, s) = rotated();
+        assert!(!pass(&s, &seal, drain(seal.keys(), "sealed-b")).await);
+        assert_eq!(s.sealed_to().unwrap(), Some(1));
+        assert_eq!(s.sealed_fields().unwrap(), ["sealed-a-new", "sealed-b"]);
+
+        // The drain didn't answer.
+        let (_d, s) = rotated();
+        let silent = |_| std::future::ready(Err("timed out".to_owned()));
+        assert!(!pass(&s, &seal, silent).await);
+        assert_eq!(s.sealed_to().unwrap(), Some(1));
+
+        // Every field re-sealed to the relay's own keys: now it's recorded.
+        let (_d, s) = rotated();
+        assert!(pass(&s, &seal, drain(seal.keys(), "")).await);
+        assert_eq!(s.sealed_to().unwrap(), Some(fingerprint(&seal)));
+        assert_eq!(s.sealed_fields().unwrap(), ["sealed-a-new", "sealed-b-new"]);
+    }
+
+    #[tokio::test]
+    async fn a_database_without_a_key_set_records_the_current_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("state.redb"), HashKey::generate()).unwrap();
+        let (seal, next) = (keys(2), keys(2));
+        let m = metrics();
+
+        // First start after the upgrade: no re-seal, but the current set is recorded...
+        assert!(!reseal_needed(&s, fingerprint(&seal), &m).await);
+        assert_eq!(s.sealed_to().unwrap(), Some(fingerprint(&seal)));
+        // ...so the same keys need nothing, and the next rotation is noticed.
+        assert!(!reseal_needed(&s, fingerprint(&seal), &m).await);
+        assert!(reseal_needed(&s, fingerprint(&next), &m).await);
+        assert_eq!(s.sealed_to().unwrap(), Some(fingerprint(&seal)));
+    }
 }
