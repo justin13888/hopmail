@@ -300,7 +300,7 @@ pub fn verify(set: &Path) -> Result<(), String> {
         }
     }
 
-    let opener = Opener::load(&[dir.join("keys/drain.key")], 1).map_err(err)?;
+    let opener = Opener::load(&[dir.join("keys/drain.key")], &[1]).map_err(err)?;
     let spool = Spool::open(
         &dir.join("relay"),
         store.clone(),

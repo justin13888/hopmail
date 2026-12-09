@@ -752,8 +752,10 @@ pub struct DrainConfig {
     /// File(s) holding the age identities that open messages (`AGE-SECRET-KEY-PQ-1…`).
     pub identities: Vec<PathBuf>,
     /// How many recipient stanzas a message must carry, normally 2 (drain + recovery). A message
-    /// sealed to more is refused and alerted on: the relay may be sealing to an extra key.
-    pub expect_stanzas: usize,
+    /// sealed to more is refused and alerted on: the relay may be sealing to an extra key. While
+    /// a key rotation is under way, a list (`[2, 3]`) accepts each count in it; see
+    /// [`ExpectStanzas`].
+    pub expect_stanzas: ExpectStanzas,
     /// Downstream delivery.
     pub deliver: Deliver,
     /// Messages delivered at once, and offers taken from the relay at once.
@@ -773,6 +775,63 @@ pub struct DrainConfig {
 
 fn default_concurrency() -> u32 {
     4
+}
+
+/// `drain.expect_stanzas`: the stanza counts a sealed message, target or note may carry. Written
+/// as one count (`2`) or a list (`[2, 3]`). A list is for the rotation window, when mail and
+/// stored fields sealed to the old key set and to the new one both exist. `0` means plaintext
+/// and stands alone: a list mixing it with sealed counts would let a relay downgrade any message
+/// to plaintext.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "OneOrMany", into = "Vec<usize>")]
+pub struct ExpectStanzas(Vec<usize>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl TryFrom<OneOrMany> for ExpectStanzas {
+    type Error = String;
+
+    fn try_from(v: OneOrMany) -> Result<Self, String> {
+        let counts = match v {
+            OneOrMany::One(n) => vec![n],
+            OneOrMany::Many(v) => v,
+        };
+        Self::new(counts)
+    }
+}
+
+impl From<ExpectStanzas> for Vec<usize> {
+    fn from(e: ExpectStanzas) -> Self {
+        e.0
+    }
+}
+
+impl ExpectStanzas {
+    /// Checks and sorts `counts`: at least one, and `0` only on its own.
+    pub fn new(mut counts: Vec<usize>) -> Result<Self, String> {
+        counts.sort_unstable();
+        counts.dedup();
+        if counts.is_empty() {
+            return Err("drain.expect_stanzas needs at least one count".into());
+        }
+        if counts.len() > 1 && counts[0] == 0 {
+            return Err(
+                "drain.expect_stanzas can't mix 0 (plaintext) with sealed counts".to_owned(),
+            );
+        }
+        Ok(Self(counts))
+    }
+
+    /// The accepted counts, sorted.
+    #[must_use]
+    pub fn counts(&self) -> &[usize] {
+        &self.0
+    }
 }
 
 /// `[drain.link]`: how the drain reaches the relay.
@@ -854,6 +913,30 @@ mod tests {
         assert!(err.to_string().contains("unknown field"), "{err}");
         let err = DrainFile::parse(&format!("{DRAIN}\n[relay]\n")).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn expect_stanzas_takes_a_count_or_a_list() {
+        let with = |v: &str| DrainFile::parse(&DRAIN.replace("expect_stanzas = 2", v));
+        assert_eq!(
+            with("expect_stanzas = 2")
+                .unwrap()
+                .drain
+                .expect_stanzas
+                .counts(),
+            [2]
+        );
+        assert_eq!(
+            with("expect_stanzas = [3, 2, 3]")
+                .unwrap()
+                .drain
+                .expect_stanzas
+                .counts(),
+            [2, 3]
+        );
+        for bad in ["expect_stanzas = []", "expect_stanzas = [0, 2]"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -33,7 +33,7 @@ use crate::process::Processor;
 
 /// Loads keys and checks the config; fails before anything listens or connects.
 pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, String> {
-    let opener = Opener::load(&cfg.identities, cfg.expect_stanzas)
+    let opener = Opener::load(&cfg.identities, cfg.expect_stanzas.counts())
         .map_err(|e| format!("drain.identities: {e}"))?;
     let downstream = Downstream::new(&cfg.deliver)?;
     let metrics = DrainMetrics::new(registry);
