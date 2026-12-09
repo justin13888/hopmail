@@ -26,6 +26,7 @@ tokio.workspace = true
 [dev-dependencies]
 # A dev-dependency, so the feature reaches test builds only, never a `cargo build`.
 hopmail-core = { workspace = true, features = ["crash-points"] }
+base64.workspace = true
 prometheus-client.workspace = true
 
 [[bin]]

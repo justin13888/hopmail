@@ -168,7 +168,8 @@ pub async fn run(
     }
     {
         let (spool, stop) = (parts.spool.clone(), shutdown.clone());
-        tasks.spawn(async move { crate::link::serve(link, link_server, spool, stop).await });
+        let seal = parts.seal.clone();
+        tasks.spawn(async move { crate::link::serve(link, link_server, spool, seal, stop).await });
     }
     if let Some(api) = &cfg.api {
         let (parts, stop, api) = (parts.clone(), shutdown.clone(), api.clone());

@@ -723,6 +723,96 @@ impl Store {
         Ok(n)
     }
 
+    // --- fields sealed for the drain -----------------------------------------------------------
+
+    /// A fingerprint of the `seal.recipients` every stored target and note is sealed to, once
+    /// the relay has seen them all sealed to one set. `None` in a database that never recorded
+    /// one.
+    pub fn sealed_to(&self) -> Result<Option<u64>> {
+        let tx = self.db.begin_read()?;
+        Ok(tx.open_table(META)?.get("sealed_to")?.map(|v| v.value()))
+    }
+
+    /// Records that every stored target and note is sealed to the set `fingerprint` names.
+    pub fn set_sealed_to(&self, fingerprint: u64) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(META)?.insert("sealed_to", fingerprint)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every distinct field sealed for the drain: users' and aliases' targets, and alias notes,
+    /// deleted aliases included.
+    pub fn sealed_fields(&self) -> Result<Vec<String>> {
+        let tx = self.db.begin_read()?;
+        let mut out = std::collections::BTreeSet::new();
+        for r in tx.open_table(USERS)?.iter()? {
+            let u: User = dec(r?.1.value())?;
+            out.extend(u.sealed_target);
+        }
+        for r in tx.open_table(ALIASES)?.iter()? {
+            let a: Alias = dec(r?.1.value())?;
+            out.extend(a.sealed_target);
+            out.extend(a.sealed_note);
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Replaces each sealed field that still holds a key of `resealed` with its value, in one
+    /// transaction. A field changed since it was read keeps its newer value. The alias
+    /// modification sequence doesn't move: what the field says is unchanged. Returns how many
+    /// fields were replaced.
+    pub fn replace_sealed(
+        &self,
+        resealed: &std::collections::HashMap<String, String>,
+    ) -> Result<usize> {
+        let swap = |f: &mut Option<String>| -> bool {
+            match f.as_ref().and_then(|v| resealed.get(v)) {
+                Some(new) => {
+                    *f = Some(new.clone());
+                    true
+                }
+                None => false,
+            }
+        };
+        let tx = self.db.begin_write()?;
+        let mut replaced = 0;
+        {
+            let mut t = tx.open_table(USERS)?;
+            let mut changed = Vec::new();
+            for r in t.iter()? {
+                let (k, v) = r?;
+                let mut u: User = dec(v.value())?;
+                if swap(&mut u.sealed_target) {
+                    changed.push((k.value().to_owned(), enc(&u)?));
+                }
+            }
+            replaced += changed.len();
+            for (k, v) in changed {
+                t.insert(k.as_str(), v.as_slice())?;
+            }
+        }
+        {
+            let mut t = tx.open_table(ALIASES)?;
+            let mut changed = Vec::new();
+            for r in t.iter()? {
+                let (k, v) = r?;
+                let mut a: Alias = dec(v.value())?;
+                let target = swap(&mut a.sealed_target);
+                let note = swap(&mut a.sealed_note);
+                if target || note {
+                    replaced += usize::from(target) + usize::from(note);
+                    changed.push((k.value().to_owned(), enc(&a)?));
+                }
+            }
+            for (k, v) in changed {
+                t.insert(k.as_str(), v.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(replaced)
+    }
+
     // --- ledger --------------------------------------------------------------------------------
 
     /// Starts a new epoch: above the last one, and at least the current Unix time in seconds, so
@@ -1028,6 +1118,58 @@ mod tests {
             .unwrap();
         assert_eq!(u.modseq, before + 1);
         assert_eq!(s.modseq().unwrap(), before + 1);
+    }
+
+    #[test]
+    fn sealed_fields_are_replaced_only_while_unchanged() {
+        let (_d, s) = store();
+        assert_eq!(s.sealed_to().unwrap(), None);
+        s.set_sealed_to(7).unwrap();
+        assert_eq!(s.sealed_to().unwrap(), Some(7));
+        s.put_user(&User {
+            id: "local:me".into(),
+            name: "me".into(),
+            sealed_target: Some("user-old".into()),
+            account_public: None,
+            admin: false,
+            created_at: now_ms(),
+        })
+        .unwrap();
+        let mut a = alias("quiet-otter@example.org", "local:me");
+        a.sealed_target = Some("target-old".into());
+        a.sealed_note = Some("note-old".into());
+        assert!(s.insert_alias(&mut a).unwrap());
+        assert_eq!(
+            s.sealed_fields().unwrap(),
+            ["note-old", "target-old", "user-old"]
+        );
+        // The note changes after it was read: its newer value stays.
+        s.update_alias(&a.email, |a| {
+            a.sealed_note = Some("note-newer".into());
+            true
+        })
+        .unwrap();
+        let before = s.modseq().unwrap();
+        let map = [
+            ("user-old", "user-new"),
+            ("target-old", "target-new"),
+            ("note-old", "note-new"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+        assert_eq!(s.replace_sealed(&map).unwrap(), 2);
+        let got = s.alias_by_id(&a.id).unwrap().unwrap();
+        assert_eq!(got.sealed_target.as_deref(), Some("target-new"));
+        assert_eq!(got.sealed_note.as_deref(), Some("note-newer"));
+        assert_eq!(
+            s.user("local:me")
+                .unwrap()
+                .unwrap()
+                .sealed_target
+                .as_deref(),
+            Some("user-new")
+        );
+        assert_eq!(s.modseq().unwrap(), before, "re-sealing isn't a change");
     }
 
     #[test]

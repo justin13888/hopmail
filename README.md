@@ -155,8 +155,13 @@ Memory is bounded by concurrency times a fixed per-session buffer, not by messag
 - **What's sealed:** the complete message as received, byte for byte, so DKIM still verifies downstream; with it the envelope, connection facts, TLS details, authentication results and the handoff verdict.
 - **Format:** [age](https://age-encryption.org), with post-quantum hybrid recipients (ML-KEM-768 with X25519, `age1pq1…`). It streams, takes several recipients, and has a maintained Rust implementation by one of its designers. `seal.none = true` stores plaintext, for operators who trust the relay host's disk.
 - **To whom:** every key in `seal.recipients`: normally the drain's key plus an offline recovery key. Any one of them opens the message. `hopmail-drain keygen --out drain.key` writes a private key (mode 0600) and prints its public key.
-- **Pinning:** `drain.expect_stanzas` is how many recipients a message must be sealed to. A message sealed to more is refused and alerted on: the relay may be sealing to a key of its own. It stays in custody for you to look at.
-- **Rotation:** add the new public key to `seal.recipients` and raise `expect_stanzas`; give the drain both private keys in `identities`; once the relay holds nothing sealed to the old key, remove it and lower `expect_stanzas`.
+- **Pinning:** `drain.expect_stanzas` is how many recipients a message must be sealed to, or a list of counts while keys rotate. A message sealed to any other count is refused and alerted on: the relay may be sealing to a key of its own. It stays in custody for you to look at. Targets and alias notes are checked the same way.
+- **Stored fields:** each user's and alias's target and each alias note sit in the relay's `state.redb`, sealed to `seal.recipients`; the relay can't open them. When it starts with a different set, it sends them over the link to the drain, which seals them again to `drain.seal_recipients` (the same keys, listed in the drain's own config so the relay can't choose them). Until every one is done it warns (`kind="seal"`) every 5 minutes.
+- **Rotation:**
+  1. On the drain, add the new private key to `identities` beside the old one, list the old and new counts in `expect_stanzas` (e.g. `[2, 3]`), set `seal_recipients` to the new set, and restart it.
+  2. Set the relay's `seal.recipients` to the new set and restart it. New mail is sealed to it, and the stored fields are sealed again.
+  3. The old key is no longer needed once the relay logs `every stored target and note is sealed to the current seal.recipients`, and both `hopmail_relay_spool_oldest_seconds` and `hopmail_drain_custody_oldest_seconds` are shorter than the time since step 2. Messages still held, such as ones downstream refused, were sealed to the old set.
+  4. Remove the old key from `identities` and set `expect_stanzas` to the new count.
 - **Recovery:** the recovery key opens any spooled message with the `age` CLI. The plaintext is `HOPMAIL1`, the message exactly as received, the metadata as JSON, its length (u32, big-endian) and `HOPMEND1`.
 
 ## Threat model
@@ -224,11 +229,12 @@ hopmail-drain keygen --out recovery.key > relay-keys/recovery.pub  # keep recove
 hopmail-drain link-key --out drain-keys/link.key   # prints the relay's link.drain_key
 hopmail-relay link-key --out relay-keys/link.key   # prints the drain's link.relay_key
 hopmail-relay directory-key --out relay-keys/directory.key  # back it up apart from data_dir
+cp relay-keys/drain.pub relay-keys/recovery.pub drain-keys/  # the drain's seal_recipients
 kubectl create secret generic hopmail-keys --from-file=relay-keys        # relay's cluster
 kubectl create secret generic hopmail-drain-keys --from-file=drain-keys  # drain's cluster
 ```
 
-Write `relay.toml` and `drain.toml` from the charts' `ci/` examples with those files under `/etc/hopmail/keys/` (`seal.recipients` lists both `.pub` files, so `expect_stanzas = 2`). Each config's `telemetry.listen` must use the chart's `metrics` port, which the probes use. Then install, naming the version while it's a pre-release (Helm skips those otherwise):
+Write `relay.toml` and `drain.toml` from the charts' `ci/` examples with those files under `/etc/hopmail/keys/` (`seal.recipients` and the drain's `seal_recipients` list both `.pub` files, so `expect_stanzas = 2`). Each config's `telemetry.listen` must use the chart's `metrics` port, which the probes use. Then install, naming the version while it's a pre-release (Helm skips those otherwise):
 
 ```sh
 helm install mx oci://ghcr.io/justin13888/charts/hopmail-relay --version 0.1.0-alpha.1 --set-file config=relay.toml -f relay-values.yaml
@@ -340,7 +346,8 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | --- | --- | --- |
 | `data_dir` | required | Custody: `custody/` (sealed files) and `custody.redb`. Must be a filesystem where fsync means durable |
 | `identities` | required | Files of `AGE-SECRET-KEY-PQ-1…` keys |
-| `expect_stanzas` | required | Recipients every message is sealed to; see [pinning](#sealing-and-keys) |
+| `expect_stanzas` | required | Recipients every message is sealed to, e.g. `2`, or `[2, 3]` during a rotation; see [pinning](#sealing-and-keys) |
+| `seal_recipients` | unset | The relay's `seal.recipients` (`age1pq1…` or files), which the drain seals stored targets and notes to again when the relay's keys change. Unset, it refuses; see [stored fields](#sealing-and-keys) |
 | `concurrency` | `4` | Deliveries at once, and offers taken from the relay at once |
 | `max_message_size` | `25MiB` | Set it to the relay's `limits.max_message_size`. A larger sealed message is rejected, and memory is sized from it |
 | `retry_interval` | `1m` | Wait after downstream defers a message, doubling per attempt up to an hour. Refused or unopenable messages are retried hourly |

@@ -12,6 +12,8 @@ listen = "[::]:9091"
 data_dir = "/var/lib/hopmail"
 identities = ["/etc/hopmail/keys/drain.key"]
 expect_stanzas = 2
+# The relay's `seal.recipients`, for sealing its stored targets and notes again when they change.
+seal_recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
 # LMTP or SMTP. `starttls = "require"` verifies against `ca`, or the system roots; `timeout`
 # bounds each delivery (default 2m).
 deliver = { lmtp = "mail.internal.example.org:24" }
