@@ -31,6 +31,7 @@ Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` 
 
 - **Commits and pull request titles** follow [Conventional Commits](https://www.conventionalcommits.org) with the scopes in `cog.toml`. Pull requests are squash-merged, so the title becomes the commit and the changelog entry: write it for users.
 - **Dependencies**: a new Rust crate needs a row in DEPENDENCIES.md and a cargo-vet audit, trust entry or exemption (`cargo vet` says which). Prefer what's already in the graph. Web packages need a row too.
+- **Advisories**: a new RustSec advisory fails `deny` on master and every branch alike, so fix it on the branch that meets it, as a commit of its own, rather than waiting for a separate fix to land first. When the fixed crate is vetted through a trusted publisher, only its `[[publisher.*]]` record in `supply-chain/imports.lock` should move; `cargo vet regenerate imports` can rewrite unrelated exemptions and policy too.
 - **Docs**: the README describes the service, entirely; anything about one piece of code lives with that code. Every README line should give a reader something they need.
 - **Logs**: warnings and errors carry a `kind` from `hopmail_core::telemetry::kind`; addresses and subjects never appear. `println!` is reserved for the CLI's output.
 
