@@ -30,6 +30,14 @@ pub enum Request {
         #[serde(default)]
         admin: Option<bool>,
     },
+    /// Sets or clears any user's own delivery target, `oidc:` users included.
+    UserSetTarget {
+        /// The user id (`local:…` or `oidc:…`).
+        id: String,
+        /// The new target, sealed to the drain. `None` clears it, so their mail goes to
+        /// `default_target` unless an alias has its own.
+        target: Option<String>,
+    },
     /// Every user.
     UserList,
     /// Removes a user, revokes their tokens and deletes their aliases.
@@ -197,6 +205,32 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 .await
             {
                 Ok(u) => Response::Users(vec![u]),
+                Err(e) => err(&e),
+            }
+        }
+        Request::UserSetTarget { id, target } => {
+            let sealed = match target
+                .as_deref()
+                .map(|t| aliases.seal_target(t))
+                .transpose()
+            {
+                Ok(s) => s,
+                Err(e) => return err(&e),
+            };
+            let key = id.clone();
+            match store
+                .run(move |s| {
+                    let Some(mut u) = s.user(&key)? else {
+                        return Ok(None);
+                    };
+                    u.sealed_target = sealed;
+                    s.put_user(&u)?;
+                    Ok(Some(u))
+                })
+                .await
+            {
+                Ok(Some(u)) => Response::Users(vec![u]),
+                Ok(None) => Response::Error(format!("no user `{id}`")),
                 Err(e) => err(&e),
             }
         }
@@ -403,6 +437,74 @@ mod tests {
         assert!(!u.admin);
         assert_eq!(u.sealed_target.as_deref(), Some("t"));
         assert!(add(Some(u), None, Some(true)).admin);
+    }
+
+    fn relay() -> (tempfile::TempDir, Aliases, Spool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(
+            &dir.path().join("state.redb"),
+            hopmail_core::hash::HashKey::generate(),
+        )
+        .unwrap();
+        let seal =
+            hopmail_core::seal::Recipients::load(&[hopmail_core::seal::generate().recipient])
+                .unwrap();
+        let spool = Spool::open(
+            dir.path(),
+            store.clone(),
+            std::sync::Arc::new(hopmail_core::config::Limits::default()),
+        )
+        .unwrap();
+        let aliases = Aliases::new(store, vec!["example.org".into()], vec![], seal);
+        (dir, aliases, spool)
+    }
+
+    #[tokio::test]
+    async fn set_target_changes_an_oidc_users_target_and_nothing_else() {
+        let (_d, al, sp) = relay();
+        let u = User {
+            id: "oidc:abc".into(),
+            name: "Alice".into(),
+            sealed_target: None,
+            account_public: None,
+            admin: true,
+            created_at: 7,
+        };
+        al.ensure_user(u.clone()).await.unwrap();
+        let set = |target: Option<&str>| Request::UserSetTarget {
+            id: "oidc:abc".into(),
+            target: target.map(str::to_owned),
+        };
+
+        let Response::Users(got) = handle(set(Some("alice@mail.test")), &al, &sp).await else {
+            panic!("not users")
+        };
+        let sealed = got[0].sealed_target.clone().expect("sealed");
+        assert_ne!(sealed, "alice@mail.test", "stored sealed, not plain");
+        assert_eq!(
+            (got[0].admin, got[0].created_at, &*got[0].name),
+            (true, 7, "Alice")
+        );
+        // A later sign-in keeps what the admin set.
+        let again = al.ensure_user(u).await.unwrap();
+        assert_eq!(again.sealed_target.as_deref(), Some(sealed.as_str()));
+
+        let Response::Users(got) = handle(set(None), &al, &sp).await else {
+            panic!("not users")
+        };
+        assert_eq!(got[0].sealed_target, None);
+
+        assert!(matches!(
+            handle(set(Some("not an address")), &al, &sp).await,
+            Response::Error(_)
+        ));
+        let missing = Request::UserSetTarget {
+            id: "oidc:nobody".into(),
+            target: Some("x@mail.test".into()),
+        };
+        assert!(
+            matches!(handle(missing, &al, &sp).await, Response::Error(e) if e.contains("no user"))
+        );
     }
 
     #[test]
