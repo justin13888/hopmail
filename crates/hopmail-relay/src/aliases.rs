@@ -108,6 +108,11 @@ pub struct AliasPatch {
     pub rate: Option<Option<String>>,
     /// `Some(None)` clears.
     pub target: Option<Option<String>>,
+    /// The alias's own address, typed by its owner, for an alias made before the owner had an
+    /// account key. It must be the address the directory holds for this alias; it's then sealed
+    /// to the owner's account key, like an address given at creation. Refused once the alias has
+    /// a sealed address, and while the owner has no account key.
+    pub address: Option<String>,
     /// The credential used, for the owner's history.
     pub by: String,
 }
@@ -135,6 +140,9 @@ impl AliasPatch {
         }
         if self.target.is_some() {
             out.push("target changed".into());
+        }
+        if self.address.is_some() {
+            out.push("address kept".into());
         }
         out
     }
@@ -164,6 +172,10 @@ pub enum AliasError {
     /// A deleted alias can't come back: the address may have been given out and abandoned.
     #[error("a deleted alias can't be restored")]
     Deleted,
+    /// A request the alias can't take as it stands, e.g. keeping an address that's already kept.
+    /// The message is shown to the user as written.
+    #[error("{0}")]
+    Refused(String),
     /// Sealing the note failed.
     #[error("sealing the note: {0}")]
     Seal(String),
@@ -413,6 +425,10 @@ impl Aliases {
             Some(None) => Some(None),
             None => None,
         };
+        let sealed_email = match &patch.address {
+            Some(address) => Some(self.seal_address(&existing, address).await?),
+            None => None,
+        };
         let id = existing.id.clone();
         let changes = patch.changes();
         let by = patch.by.clone();
@@ -438,6 +454,9 @@ impl Aliases {
                     if let Some(v) = sealed_target {
                         a.sealed_target = v;
                     }
+                    if a.sealed_email.is_none() {
+                        a.sealed_email = sealed_email;
+                    }
                     true
                 })
             })
@@ -457,6 +476,41 @@ impl Aliases {
                 .await;
         }
         Ok(updated)
+    }
+
+    /// Checks that `address` is `alias`'s own and seals it to the owner's account key, for an
+    /// alias made before that key existed. The address never reaches the disk unsealed: the
+    /// directory is looked up by its keyed hash, as when mail arrives for it. Every refusal says
+    /// the same about an address that belongs to another alias as about one that doesn't exist.
+    async fn seal_address(&self, alias: &Alias, address: &str) -> Result<String, AliasError> {
+        if alias.sealed_email.is_some() {
+            return Err(AliasError::Refused(
+                "this alias's address is already kept".into(),
+            ));
+        }
+        let email = address.trim().to_ascii_lowercase();
+        let owner = alias.owner.clone();
+        let lookup = email.clone();
+        let (account, found) = self
+            .store
+            .run(move |s| {
+                let account = s.user(&owner)?.and_then(|u| u.account_public);
+                Ok((account, s.alias(&lookup)?.map(|a| a.id)))
+            })
+            .await?;
+        let Some(account) = account else {
+            return Err(AliasError::Refused(
+                "set up an account key before keeping an address".into(),
+            ));
+        };
+        if found.as_deref() != Some(alias.id.as_str()) {
+            return Err(AliasError::Refused(
+                "that isn't this alias's address".into(),
+            ));
+        }
+        let sealed = hopmail_core::seal::seal_to(&account, email.as_bytes())
+            .map_err(|e| AliasError::Seal(e.to_string()))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
     }
 
     /// Records an accepted message: `pending` becomes `enabled`, the count and time move.
@@ -654,6 +708,87 @@ mod tests {
         assert_eq!(
             listed.iter().filter(|x| x.sealed_email.is_some()).count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_address_shown_once_can_be_kept_once_the_owner_has_a_key() {
+        use hopmail_core::secret::ExposeSecret as _;
+        use std::io::Read as _;
+        let (_d, al) = setup();
+        let kp = hopmail_core::seal::generate();
+        let user = |account_public| User {
+            id: "local:me".into(),
+            name: "me".into(),
+            sealed_target: None,
+            account_public,
+            admin: false,
+            created_at: 0,
+        };
+        al.ensure_user(user(None)).await.unwrap();
+        let a = al.create("local:me", NewAlias::default()).await.unwrap();
+        let other = al.create("local:other", NewAlias::default()).await.unwrap();
+        let keep = |owner: Option<&'static str>, address: String| {
+            let al = al.clone();
+            let id = a.id.clone();
+            async move {
+                al.update(
+                    owner,
+                    &id,
+                    AliasPatch {
+                        address: Some(address),
+                        ..AliasPatch::default()
+                    },
+                )
+                .await
+            }
+        };
+        // Each refusal renders as written, since the web UI shows it as the error's detail.
+        let refused = |r: Result<Alias, AliasError>, msg: &str| matches!(&r, Err(e @ AliasError::Refused(_)) if e.to_string() == msg);
+        assert!(
+            refused(
+                keep(Some("local:me"), a.email.clone()).await,
+                "set up an account key before keeping an address"
+            ),
+            "no key yet"
+        );
+        al.store()
+            .put_user(&user(Some(kp.recipient.clone())))
+            .unwrap();
+        assert!(matches!(
+            keep(Some("local:other"), a.email.clone()).await,
+            Err(AliasError::NotFound)
+        ));
+        let not_its = "that isn't this alias's address";
+        assert!(refused(
+            keep(Some("local:me"), other.email.clone()).await,
+            not_its
+        ));
+        assert!(refused(
+            keep(Some("local:me"), "nobody@example.org".into()).await,
+            not_its
+        ));
+        let kept = keep(Some("local:me"), format!(" {} ", a.email.to_uppercase()))
+            .await
+            .unwrap();
+        let sealed = base64::engine::general_purpose::STANDARD
+            .decode(kept.sealed_email.unwrap())
+            .unwrap();
+        let id: age::pq::Identity = kp.identity.expose_secret().parse().unwrap();
+        let mut opened = String::new();
+        age::Decryptor::new(&sealed[..])
+            .unwrap()
+            .decrypt(std::iter::once(&id as &dyn age::Identity))
+            .unwrap()
+            .read_to_string(&mut opened)
+            .unwrap();
+        assert_eq!(opened, a.email);
+        assert!(
+            refused(
+                keep(Some("local:me"), a.email.clone()).await,
+                "this alias's address is already kept"
+            ),
+            "kept once, never replaced"
         );
     }
 
