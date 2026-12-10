@@ -1,5 +1,5 @@
-import { createResource, For, Show } from "solid-js";
-import { api, call } from "./api";
+import { createResource, createSignal, For, Show } from "solid-js";
+import { api, call, type UserInfo } from "./api";
 
 function bytes(n: number): string {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -29,9 +29,69 @@ function Meter(props: { label: string; used: number; max: number; format: (n: nu
   );
 }
 
+/** A user's chosen addresses against their limit, which the admin can change in place. */
+function ChosenLimit(props: { user: UserInfo; onSaved: (u: UserInfo) => void }) {
+  const [editing, setEditing] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const save = async (e: SubmitEvent) => {
+    e.preventDefault();
+    const raw = new FormData(e.currentTarget as HTMLFormElement).get("limit");
+    const limit = Number(raw);
+    setError("");
+    try {
+      const u = await call(
+        api.PUT("/api/ui/admin/users/{id}/chosen-alias-limit", {
+          params: { path: { id: props.user.id } },
+          body: { limit },
+        }),
+      );
+      props.onSaved(u);
+      setEditing(false);
+    } catch (err) {
+      setError(String(err instanceof Error ? err.message : err));
+    }
+  };
+  return (
+    <Show
+      when={editing()}
+      fallback={
+        <span class="row">
+          {props.user.chosenAliases} / {props.user.chosenAliasLimit}
+          <button type="button" class="ghost" onClick={() => setEditing(true)}>
+            Change
+          </button>
+        </span>
+      }
+    >
+      <form class="row" onSubmit={save}>
+        <input
+          name="limit"
+          type="number"
+          min="0"
+          step="1"
+          required
+          aria-label="Chosen-address limit"
+          value={props.user.chosenAliasLimit}
+          style={{ width: "6em" }}
+        />
+        <button type="submit" class="primary">
+          Save
+        </button>
+        <button type="button" class="ghost" onClick={() => setEditing(false)}>
+          Cancel
+        </button>
+        <Show when={error()}>
+          <span class="error">{error()}</span>
+        </Show>
+      </form>
+    </Show>
+  );
+}
+
 export function Admin() {
   const [queue] = createResource(() => call(api.GET("/api/ui/admin/queue")));
-  const [users] = createResource(() => call(api.GET("/api/ui/admin/users")));
+  const [users, { mutate }] = createResource(() => call(api.GET("/api/ui/admin/users")));
+  const saved = (u: UserInfo) => mutate((list) => list?.map((x) => (x.id === u.id ? u : x)));
   return (
     <section>
       <div class="heading">
@@ -61,6 +121,9 @@ export function Admin() {
             <th>Name</th>
             <th>Id</th>
             <th>Target</th>
+            <th title="Addresses chosen rather than generated, deleted ones included, against the user's limit">
+              Chosen
+            </th>
             <th>Since</th>
           </tr>
         </thead>
@@ -76,6 +139,9 @@ export function Admin() {
                 </td>
                 <td class="muted mono">{u.id}</td>
                 <td>{u.hasTarget ? "own (sealed)" : "default"}</td>
+                <td>
+                  <ChosenLimit user={u} onSaved={saved} />
+                </td>
                 <td>{new Date(u.createdAt).toLocaleDateString()}</td>
               </tr>
             )}

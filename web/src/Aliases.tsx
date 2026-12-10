@@ -91,7 +91,11 @@ export function Aliases(props: { me: Me }) {
     <section>
       <div class="heading">
         <h2>Aliases</h2>
-        <CreateAlias me={props.me} onCreate={(a) => act(async () => a.email && copy(a.email))} />
+        <CreateAlias
+          me={props.me}
+          chosen={(aliases() ?? []).filter((a) => a.chosen).length}
+          onCreate={(a) => act(async () => a.email && copy(a.email))}
+        />
       </div>
       <Switch>
         <Match when={!props.me.hasAccountKey}>
@@ -219,10 +223,15 @@ export function Aliases(props: { me: Me }) {
   );
 }
 
-function CreateAlias(props: { me: Me; onCreate: (a: MaskedEmail) => void }) {
+/**
+ * `chosen` counts the user's chosen addresses, deleted ones included: the relay holds them to
+ * `me.chosenAliasLimit`, and deleted addresses are never given out again.
+ */
+function CreateAlias(props: { me: Me; chosen: number; onCreate: (a: MaskedEmail) => void }) {
   const [open, setOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
+  const atLimit = () => props.chosen >= props.me.chosenAliasLimit;
 
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -231,6 +240,11 @@ function CreateAlias(props: { me: Me; onCreate: (a: MaskedEmail) => void }) {
     for (const k of ["domain", "class", "forDomain", "description", "tag"]) {
       const v = String(f.get(k) ?? "").trim();
       if (v && !(k === "class" && v === "direct")) fields[k] = v;
+    }
+    const local = String(f.get("local") ?? "").trim();
+    if (local) {
+      fields.email = `${local}@${fields.domain ?? props.me.domains[0]}`;
+      delete fields.domain;
     }
     setBusy(true);
     setError("");
@@ -255,11 +269,26 @@ function CreateAlias(props: { me: Me; onCreate: (a: MaskedEmail) => void }) {
     >
       <form class="card create" onSubmit={submit}>
         <label>
+          Address
+          <input
+            name="local"
+            placeholder={atLimit() ? "generated (limit reached)" : "generated, or choose one"}
+            disabled={atLimit()}
+            maxLength={64}
+            autocomplete="off"
+          />
+        </label>
+        <label>
           Domain
           <select name="domain">
             <For each={props.me.domains}>{(d) => <option value={d}>{d}</option>}</For>
           </select>
         </label>
+        <p class="muted small">
+          You've chosen {props.chosen} of {props.me.chosenAliasLimit} addresses you may choose.
+          Deleted ones count, since nobody can take their address again, you included. Generated
+          addresses don't count.
+        </p>
         <Show when={props.me.classes.length > 0}>
           <label>
             Class
