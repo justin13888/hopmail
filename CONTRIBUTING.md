@@ -23,7 +23,7 @@ Hooks run on every commit, over the staged files only: rustfmt, clippy, taplo, t
 | `chart`, `msrv`, `semver` | Helm lint and kubeconform; the MSRV build; cargo-semver-checks |
 | `ci:light`, `ci:full` | What pull requests run; what release pull requests and nightly add |
 | `fixtures` | Write this version's fixture set (relay and drain data, keys, sealed history) to `crates/hopmail-e2e/fixtures/<version>/`, once per release; a test opens every committed set with the current code |
-| `fuzz -- <target>` | cargo-fuzz on nightly: `smtp_session`, `proxy_header`, `seal_frame`, `link_frames`. `fuzz/` is a workspace of its own, so libfuzzer-sys stays out of the build and its supply-chain checks |
+| `fuzz -- <target>` | cargo-fuzz on nightly: `smtp_session`, `proxy_header`, `seal_frame`, `link_frames`, `auth_verify`. `fuzz/` is a workspace of its own, so libfuzzer-sys stays out of the build and its supply-chain checks |
 
 Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` and `crates/hopmail-relay/web-dist/` (from `web/`, so the crate on crates.io embeds the UI), and `docs/diagrams/*.svg` (from the `.d2` sources). Don't edit them by hand.
 

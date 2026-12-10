@@ -107,7 +107,7 @@ description = "Render docs/diagrams/*.d2 to SVG"
 run = "scripts/diagrams.sh"
 
 [tasks.fuzz]
-description = "Fuzz one target (smtp_session, proxy_header, seal_frame, link_frames); needs nightly and cargo-fuzz"
+description = "Fuzz one target (smtp_session, proxy_header, seal_frame, link_frames, auth_verify); needs nightly and cargo-fuzz"
 dir = "fuzz"
 run = "cargo +nightly fuzz run"
 

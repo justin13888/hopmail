@@ -46,3 +46,10 @@ path = "fuzz_targets/link_frames.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "auth_verify"
+path = "fuzz_targets/auth_verify.rs"
+test = false
+doc = false
+bench = false
