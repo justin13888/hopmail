@@ -18,6 +18,18 @@
       "type": "object",
       "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 65535 }
     },
+    "hostPorts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["hostPort"],
+        "additionalProperties": false,
+        "properties": {
+          "hostPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "hostIP": { "type": "string" }
+        }
+      }
+    },
     "probes": {
       "type": "object",
       "properties": { "enabled": { "type": "boolean" }, "port": { "type": "string" } }

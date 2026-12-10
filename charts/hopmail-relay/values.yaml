@@ -23,6 +23,13 @@ ports:
   link: 4433
   metrics: 9090
 
+# Bind a port from `ports` on the node too, by the same name: `hostPort` is the node's port, and
+# `hostIP` (optional) the one node address to bind it on. For example, to put the link on a
+# private interface only:
+#   hostPorts:
+#     link: {hostPort: 4433, hostIP: 10.0.0.5}
+hostPorts: {}
+
 # The ops listener (`telemetry.listen`): probes and /metrics.
 probes:
   enabled: true
