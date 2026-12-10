@@ -100,6 +100,17 @@ enum UserCmd {
         #[arg(long)]
         no_admin: bool,
     },
+    /// Set or clear any user's own delivery target, `oidc:` users included.
+    SetTarget {
+        /// User id, e.g. `oidc:<subject>` as `user list` shows it.
+        id: String,
+        /// Where their mail goes.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        target: Option<String>,
+        /// Remove their target, so their mail goes to the relay's `default_target`.
+        #[arg(long)]
+        clear: bool,
+    },
     /// List users.
     List,
     /// Remove a user with their tokens and aliases.
@@ -220,6 +231,7 @@ fn user_request(c: UserCmd) -> Request {
             target,
             admin: (admin || no_admin).then_some(admin),
         },
+        UserCmd::SetTarget { id, target, .. } => Request::UserSetTarget { id, target },
         UserCmd::List => Request::UserList,
         UserCmd::Remove { id } => Request::UserRemove { id },
     }
@@ -405,6 +417,32 @@ mod tests {
     fn user_add_admin_flags_set_or_clear_it() {
         assert_eq!(admin_of(&["alice", "--admin"]), Some(true));
         assert_eq!(admin_of(&["alice", "--no-admin"]), Some(false));
+    }
+
+    /// The request `hopmail-relay user set-target <ARGS>` sends, or the parse error.
+    fn set_target(args: &[&str]) -> Result<(String, Option<String>), clap::Error> {
+        let cli = Cli::try_parse_from(["hopmail-relay", "user", "set-target"].iter().chain(args))?;
+        let Cmd::User(c) = cli.cmd else {
+            panic!("not a user command")
+        };
+        match user_request(c) {
+            Request::UserSetTarget { id, target } => Ok((id, target)),
+            other => panic!("not user-set-target: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_set_target_sets_or_clears() {
+        assert_eq!(
+            set_target(&["oidc:abc", "me@mail.test"]).unwrap(),
+            ("oidc:abc".into(), Some("me@mail.test".into()))
+        );
+        assert_eq!(
+            set_target(&["oidc:abc", "--clear"]).unwrap(),
+            ("oidc:abc".into(), None)
+        );
+        assert!(set_target(&["oidc:abc"]).is_err());
+        assert!(set_target(&["oidc:abc", "me@mail.test", "--clear"]).is_err());
     }
 
     #[test]

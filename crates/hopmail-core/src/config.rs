@@ -205,6 +205,15 @@ impl RelayConfig {
                 "relay.api.oidc.issuer must be https:// (or loopback, for development)".into(),
             );
         }
+        if let Some(t) = q
+            .api
+            .as_ref()
+            .and_then(|a| a.oidc.as_ref())
+            .and_then(|o| o.target_template.as_deref())
+            && let Err(e) = parse_target_template(t)
+        {
+            return bad(format!("relay.api.oidc.target_template: {e}"));
+        }
         Ok(())
     }
 }
@@ -694,6 +703,10 @@ pub struct OidcConfig {
     /// Claim giving a new user's default delivery target (usually `email`).
     #[serde(default = "default_target_claim")]
     pub target_claim: String,
+    /// Builds a new user's delivery target from string claims instead of `target_claim`, e.g.
+    /// `{preferred_username}@mail.example.com`. Each `{claim}` is replaced by that claim's value;
+    /// braces can't appear otherwise. See [`parse_target_template`].
+    pub target_template: Option<String>,
     /// How long a sign-in lasts.
     #[serde(default = "default_session_ttl")]
     pub session_ttl: Span,
@@ -710,6 +723,48 @@ fn is_loopback_url(url: &str) -> bool {
         .filter(|(h, p)| !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
         .map_or(host, |(h, _)| h);
     host == "localhost" || host.starts_with("127.") || host == "[::1]"
+}
+
+/// A piece of `oidc.target_template`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplatePart<'a> {
+    /// Copied as it is.
+    Text(&'a str),
+    /// Replaced by the value of the claim it names.
+    Claim(&'a str),
+}
+
+/// Splits a target template into text and `{claim}` placeholders. A claim name is anything but
+/// braces, so URI-named claims work. An empty name, an unclosed or stray brace, or a template
+/// without a placeholder (which would give every user the same target) is an error.
+pub fn parse_target_template(t: &str) -> Result<Vec<TemplatePart<'_>>, String> {
+    let mut parts = Vec::new();
+    let mut rest = t;
+    while !rest.is_empty() {
+        let open = rest.find('{').unwrap_or(rest.len());
+        let text = &rest[..open];
+        if text.contains('}') {
+            return Err("a `}` without its `{`".into());
+        }
+        if !text.is_empty() {
+            parts.push(TemplatePart::Text(text));
+        }
+        rest = &rest[open..];
+        let Some(after) = rest.strip_prefix('{') else {
+            break;
+        };
+        let close = after.find('}').ok_or("a `{` without its `}`")?;
+        let name = &after[..close];
+        if name.is_empty() || name.contains('{') {
+            return Err("a placeholder needs a claim name between `{` and `}`".into());
+        }
+        parts.push(TemplatePart::Claim(name));
+        rest = &after[close + 1..];
+    }
+    if !parts.iter().any(|p| matches!(p, TemplatePart::Claim(_))) {
+        return Err("no `{claim}` placeholder".into());
+    }
+    Ok(parts)
 }
 
 fn default_groups_claim() -> String {
@@ -940,6 +995,51 @@ mod tests {
         assert!(err.to_string().contains("unknown field"), "{err}");
         let err = DrainFile::parse(&format!("{DRAIN}\n[relay]\n")).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn target_template_parts() {
+        use TemplatePart::{Claim, Text};
+        assert_eq!(
+            parse_target_template("{preferred_username}@mail.test").unwrap(),
+            [Claim("preferred_username"), Text("@mail.test")]
+        );
+        assert_eq!(
+            parse_target_template("x.{a}-{urn:b/c}").unwrap(),
+            [Text("x."), Claim("a"), Text("-"), Claim("urn:b/c")]
+        );
+        for bad in [
+            "",
+            "me@mail.test",
+            "{}@x",
+            "{a@x",
+            "a}@x",
+            "{a{b}@x",
+            "{a}}",
+        ] {
+            assert!(parse_target_template(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bad_target_template_is_refused() {
+        let with = |t: &str| {
+            RelayFile::parse(&RELAY.replace(
+                "admin_group = \"hopmail-admins\"",
+                &format!("admin_group = \"hopmail-admins\"\ntarget_template = \"{t}\""),
+            ))
+        };
+        let ok = with("{preferred_username}@mail.test").unwrap();
+        assert_eq!(
+            ok.relay
+                .api
+                .and_then(|a| a.oidc)
+                .and_then(|o| o.target_template)
+                .as_deref(),
+            Some("{preferred_username}@mail.test")
+        );
+        let err = with("{preferred_username@mail.test").unwrap_err();
+        assert!(err.to_string().contains("target_template"), "{err}");
     }
 
     #[test]

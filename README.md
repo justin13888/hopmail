@@ -331,6 +331,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `mta_sts.mx`, `mta_sts.max_age` | `[hostname]`, `7d` | |
 | `oidc.admin_group`, `oidc.user_group` | none | Admins; if set, the only users allowed to sign in |
 | `oidc.target_claim` | `email` | A new user's delivery target (only if `email_verified` isn't false) |
+| `oidc.target_template` | none | Replaces `target_claim`: a new user's target built from string claims, e.g. `{preferred_username}@mail.example.com`. A missing claim, or a result that isn't one address, leaves them on `default_target`. Use claims users can't choose themselves |
 | `oidc.session_ttl` | `12h` | |
 
 **`[relay.link]`**
@@ -386,6 +387,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `hopmail-relay link-key --out FILE`, `hopmail-drain link-key --out FILE` | Make the link key if missing; print its public key |
 | `hopmail-relay directory-key --out FILE` | Make the directory key; never overwrites |
 | `hopmail-relay user add\|list\|remove` | Users (`--target`, `--admin`, `--no-admin`). `add` on an existing name updates it: `--target` re-seals its target, and the admin flag changes only with `--admin` or `--no-admin` |
+| `hopmail-relay user set-target ID TARGET\|--clear` | Set or clear any user's own target by id, `oidc:` users included; sign-in never overwrites it |
 | `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state, by id or address. `list` shows ids, not addresses: the relay keeps those sealed to their owner |
 | `hopmail-relay token create\|list\|revoke` | API tokens |
 | `hopmail-relay status` | Spool fill and oldest message |
