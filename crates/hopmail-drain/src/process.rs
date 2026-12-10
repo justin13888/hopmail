@@ -55,6 +55,39 @@ fn one_line(s: &str) -> String {
         .collect()
 }
 
+/// Ends a word that may be an address: whitespace, and the brackets and punctuation servers put
+/// around one (`<a@b>:`, `(a@b)`, `"a@b",`).
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"')
+}
+
+/// A downstream reply as the logs may show it: code, enhanced code, and the text with every
+/// address in it replaced by its keyed hash. Servers routinely quote the recipient in a refusal
+/// (Postfix's `<user@domain>: Recipient address rejected`), and that is the target mailbox.
+///
+/// Any word holding an `@` counts as an address, bracketed or not, less a sentence's trailing
+/// `.`: hashing a word that wasn't one costs only readability.
+fn redacted(reply: &Reply, hash: &HashKey) -> String {
+    let mut text = String::with_capacity(reply.text.len());
+    let mut rest = reply.text.as_str();
+    while let Some(start) = rest.find(|c| !ends_word(c)) {
+        text.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(ends_word).unwrap_or(rest.len());
+        let word = &rest[..end];
+        let address = word.trim_end_matches('.');
+        if address.contains('@') {
+            text.push_str(&hash.address(address));
+            text.push_str(&word[address.len()..]);
+        } else {
+            text.push_str(word);
+        }
+        rest = &rest[end..];
+    }
+    text.push_str(rest);
+    format!("{} {} {text}", reply.code, reply.enhanced)
+}
+
 fn rfc5322_date(rfc3339: &str) -> String {
     let fmt = time::macros::format_description!(
         "[weekday repr:short], [day padding:none] [month repr:short] [year] [hour]:[minute]:[second] +0000"
@@ -246,7 +279,8 @@ impl Processor {
                 }
                 Outcome::TempFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "tempfail")]);
-                    warn!(kind = kind::DELIVERY, rcpt, reply = %reply, "downstream deferred; will retry");
+                    let reply_text = redacted(reply, &self.hash);
+                    warn!(kind = kind::DELIVERY, rcpt, reply = %reply_text, "downstream deferred; will retry");
                     if !matches!(worst, Some(Handled::Refused(_))) {
                         worst = Some(Handled::Retry(reply.clone()));
                     }
@@ -254,7 +288,8 @@ impl Processor {
                 Outcome::PermFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "permfail")]);
                     self.metrics.error(kind::DELIVERY);
-                    error!(kind = kind::DELIVERY, rcpt, reply = %reply, "downstream refused; the message stays in custody (hopmail never bounces)");
+                    let reply_text = redacted(reply, &self.hash);
+                    error!(kind = kind::DELIVERY, rcpt, reply = %reply_text, "downstream refused; the message stays in custody (hopmail never bounces)");
                     worst = Some(Handled::Refused(reply.clone()));
                 }
             }
@@ -327,8 +362,9 @@ mod tests {
         addr
     }
 
-    #[tokio::test]
-    async fn each_recipients_reply_is_logged_with_its_address_hashed() {
+    /// Delivers one message for `shop@example.org` (target `me@mail.internal`) to a downstream
+    /// that answers its end with `last`, recording what gets logged.
+    async fn deliver_once(last: &'static str) -> (Handled, Events, HashKey) {
         let dir = tempfile::tempdir().unwrap();
         let (drain, recovery) = (generate(), generate());
         let key = dir.path().join("drain.key");
@@ -354,7 +390,7 @@ mod tests {
             handoff: None,
         };
         let sealed = seal_all(&to, b"Subject: t\r\n\r\nhello\r\n", &meta).unwrap();
-        let addr = downstream("250 2.0.0 <me@mail.internal> Saved\r\n").await;
+        let addr = downstream(last).await;
         let deliver = hopmail_core::config::Deliver {
             lmtp: None,
             smtp: Some(addr),
@@ -379,6 +415,20 @@ mod tests {
         let events = Events::default();
         let _guard = tracing::subscriber::set_default(events.clone());
         let handled = proc.handle(&custody, &meta.id.to_string(), &sealed).await;
+        (handled, events, hash)
+    }
+
+    fn assert_no_plaintext_address(line: &impl std::fmt::Debug) {
+        let text = format!("{line:?}");
+        assert!(
+            !text.contains("example.org") && !text.contains("mail.internal"),
+            "no plaintext address: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_recipients_reply_is_logged_with_its_address_hashed() {
+        let (handled, events, hash) = deliver_once("250 2.0.0 <me@mail.internal> Saved\r\n").await;
         assert!(matches!(handled, Handled::Delivered(_)), "{handled:?}");
 
         let line = events.find("downstream accepted").unwrap();
@@ -386,10 +436,64 @@ mod tests {
         assert_eq!(field(&line, "rcpt"), Some(address.as_str()));
         assert_eq!(field(&line, "code"), Some("250"));
         assert_eq!(field(&line, "enhanced"), Some("2.0.0"));
-        let text = format!("{line:?}");
-        assert!(
-            !text.contains("example.org") && !text.contains("mail.internal"),
-            "no plaintext address: {text}"
+        assert_no_plaintext_address(&line);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_logged_with_the_address_in_its_text_hashed() {
+        let (handled, events, hash) = deliver_once(
+            "550 5.1.1 <me@mail.internal>: Recipient address rejected: User unknown\r\n",
+        )
+        .await;
+        assert!(matches!(handled, Handled::Refused(_)), "{handled:?}");
+
+        let line = events
+            .find("downstream refused; the message stays in custody (hopmail never bounces)")
+            .unwrap();
+        let target = hash.address("me@mail.internal");
+        assert_eq!(
+            field(&line, "reply"),
+            Some(
+                format!("550 5.1.1 <{target}>: Recipient address rejected: User unknown").as_str()
+            )
         );
+        assert_no_plaintext_address(&line);
+    }
+
+    #[tokio::test]
+    async fn a_deferral_is_logged_with_the_address_in_its_text_hashed() {
+        let (handled, events, hash) =
+            deliver_once("452 4.2.2 Mailbox full for me@mail.internal.\r\n").await;
+        assert!(matches!(handled, Handled::Retry(_)), "{handled:?}");
+
+        let line = events.find("downstream deferred; will retry").unwrap();
+        let target = hash.address("me@mail.internal");
+        assert_eq!(
+            field(&line, "reply"),
+            Some(format!("452 4.2.2 Mailbox full for {target}.").as_str())
+        );
+        assert_no_plaintext_address(&line);
+    }
+
+    #[test]
+    fn redaction_hashes_every_address_and_keeps_the_rest() {
+        let hash = HashKey::new([7; 32]);
+        let reply = |text: &str| Reply {
+            code: 550,
+            enhanced: "5.1.1".into(),
+            text: text.into(),
+        };
+        let (a, b) = (hash.address("a@x.test"), hash.address("b@y.test"));
+        let cases = [
+            ("User unknown", "User unknown".to_owned()),
+            ("<a@x.test>: rejected", format!("<{a}>: rejected")),
+            ("(A@X.test), \"b@y.test\";", format!("({a}), \"{b}\";")),
+            ("to a@x.test.", format!("to {a}.")),
+            ("  spaced   out  ", "  spaced   out  ".to_owned()),
+            ("", String::new()),
+        ];
+        for (text, want) in cases {
+            assert_eq!(redacted(&reply(text), &hash), format!("550 5.1.1 {want}"));
+        }
     }
 }
