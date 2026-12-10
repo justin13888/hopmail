@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use mail_auth::spf::verify::SpfParameters;
 use mail_auth::stream::MessageStream;
-use mail_auth::{AuthenticationResults, DkimResult, DmarcResult, MessageAuthenticator, SpfResult};
+use mail_auth::{
+    AuthenticationResults, DkimResult, DmarcResult, DnsCache, MessageAuthenticator, SpfResult,
+};
 
 /// SPF's verdict on a session's HELO and MAIL FROM.
 #[derive(Clone, Debug)]
@@ -126,10 +128,19 @@ pub trait Verify: Send + Sync + 'static {
     }
 }
 
+/// The DNS cache mail-auth is handed: none in a real build; with `fuzzing`, the fixed records
+/// [`Dns::fixed`] answers from.
+#[cfg(not(feature = "fuzzing"))]
+type Records = mail_auth::NoCache;
+#[cfg(feature = "fuzzing")]
+type Records = fixed::Records;
+
 /// The real checks, over DNS.
 pub struct Dns {
     auth: Arc<MessageAuthenticator>,
     hostname: String,
+    /// Answers every lookup in place of DNS; set only by [`Dns::fixed`].
+    records: Option<Arc<Records>>,
 }
 
 impl Dns {
@@ -150,7 +161,37 @@ impl Dns {
         Ok(Self {
             auth: Arc::new(auth),
             hostname: hostname.to_owned(),
+            records: None,
         })
+    }
+
+    /// Checks that answer DNS from `txt` (name, TXT record) alone, and every other name and
+    /// record type with NXDOMAIN: no lookup leaves the process. For `fuzz/`.
+    ///
+    /// A name holding `._domainkey.` is read as a DKIM key, one starting `_dmarc.` as a DMARC
+    /// record, and any other as SPF.
+    #[cfg(feature = "fuzzing")]
+    pub fn fixed(hostname: &str, txt: &[(&str, &str)]) -> Self {
+        use mail_auth::hickory_resolver::config::{ResolverConfig, ResolverOpts};
+        // No name servers, so a lookup the records don't answer fails instead of going out.
+        let auth = MessageAuthenticator::new(
+            ResolverConfig::from_name_servers(Vec::new()),
+            ResolverOpts::default(),
+        )
+        .expect("a resolver with no name servers builds");
+        Self {
+            auth: Arc::new(auth),
+            hostname: hostname.to_owned(),
+            records: Some(Arc::new(fixed::Records::new(txt))),
+        }
+    }
+
+    /// `input` with the fixed records as its cache, when there are any.
+    fn params<P>(&self, input: P) -> mail_auth::Parameters<'_, P, Records> {
+        mail_auth::Parameters {
+            input,
+            cache: self.records.as_deref(),
+        }
     }
 }
 
@@ -203,7 +244,7 @@ fn iprev_name(r: &mail_auth::IprevResult) -> &'static str {
 
 /// Whether the EHLO name resolves to the client: a comment for the Authentication-Results
 /// header, since no registered method covers it. Recorded for downstream, never enforced.
-async fn helo_matches(auth: &MessageAuthenticator, helo: &str, ip: IpAddr) -> String {
+async fn helo_matches(dns: &Dns, helo: &str, ip: IpAddr) -> String {
     let literal = helo
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -214,14 +255,16 @@ async fn helo_matches(auth: &MessageAuthenticator, helo: &str, ip: IpAddr) -> St
             _ => "helo is another address literal".into(),
         };
     }
-    let none = None::<&mail_auth::NoCache>;
+    let cache = dns.records.as_deref();
     let found = match ip {
-        IpAddr::V4(v4) => auth
-            .ipv4_lookup(helo, none)
+        IpAddr::V4(v4) => dns
+            .auth
+            .ipv4_lookup(helo, cache.and_then(DnsCache::ipv4))
             .await
             .map(|r| r.records.contains(&v4)),
-        IpAddr::V6(v6) => auth
-            .ipv6_lookup(helo, none)
+        IpAddr::V6(v6) => dns
+            .auth
+            .ipv6_lookup(helo, cache.and_then(DnsCache::ipv6))
             .await
             .map(|r| r.records.contains(&v6)),
     };
@@ -240,7 +283,7 @@ impl Verify for Dns {
         Box::pin(async move {
             let params =
                 SpfParameters::helo_and_mail_from(env.ip, env.helo, &self.hostname, env.mail_from);
-            let out = self.auth.verify_spf(params).await;
+            let out = self.auth.verify_spf(self.params(params)).await;
             let clause = AuthenticationResults::new(&self.hostname)
                 .with_spf_result(&out, &params)
                 .to_string();
@@ -301,33 +344,33 @@ impl Verify for Dns {
             };
             let msg = streamed.message();
             let (iprev, helo_note) = tokio::join!(
-                self.auth.verify_iprev(env.ip),
-                helo_matches(&self.auth, env.helo, env.ip)
+                self.auth.verify_iprev(self.params(env.ip)),
+                helo_matches(self, env.helo, env.ip)
             );
-            let dkim = self.auth.verify_dkim(&msg).await;
-            let arc = self.auth.verify_arc(&msg).await;
+            let dkim = self.auth.verify_dkim(self.params(&msg)).await;
+            let arc = self.auth.verify_arc(self.params(&msg)).await;
             let mail_from_domain = env.mail_from.rsplit_once('@').map_or(env.helo, |(_, d)| d);
             let spf_out = match &spf.raw {
                 Some(raw) => (**raw).clone(),
                 None => {
                     self.auth
-                        .verify_spf(SpfParameters::helo_and_mail_from(
+                        .verify_spf(self.params(SpfParameters::helo_and_mail_from(
                             env.ip,
                             env.helo,
                             &self.hostname,
                             env.mail_from,
-                        ))
+                        )))
                         .await
                 }
             };
             let dmarc = self
                 .auth
-                .verify_dmarc(mail_from_dmarc_params(
+                .verify_dmarc(self.params(mail_from_dmarc_params(
                     &msg,
                     &dkim,
                     mail_from_domain,
                     &spf_out,
-                ))
+                )))
                 .await;
             let header = AuthenticationResults::new(&self.hostname)
                 .with_dkim_results(&dkim, msg.first_from_address())
@@ -431,6 +474,128 @@ impl Verify for Offline {
     }
 }
 
+/// DNS answered from a fixed set of TXT records, for [`Dns::fixed`].
+#[cfg(feature = "fuzzing")]
+mod fixed {
+    use std::borrow::Borrow;
+    use std::collections::HashMap;
+    use std::hash::Hash;
+
+    use mail_auth::dns::TxtRecordParser;
+    use mail_auth::hickory_resolver::proto::op::ResponseCode;
+    use mail_auth::{DnsCache, Negative, RecordSet, ResolverCache, TxtRecord};
+
+    const NXDOMAIN: Negative = Negative {
+        code: ResponseCode::NXDomain,
+    };
+
+    /// The fixed TXT records; a name they don't hold is NXDOMAIN.
+    pub struct Txt(HashMap<Box<str>, TxtRecord>);
+
+    impl ResolverCache<Box<str>, TxtRecord> for Txt {
+        fn get<Q>(&self, name: &Q) -> Option<TxtRecord>
+        where
+            Box<str>: Borrow<Q>,
+            Q: Hash + Eq + ?Sized,
+        {
+            Some(
+                self.0
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(TxtRecord::Error(NXDOMAIN.into())),
+            )
+        }
+
+        fn remove<Q>(&self, _: &Q) -> Option<TxtRecord>
+        where
+            Box<str>: Borrow<Q>,
+            Q: Hash + Eq + ?Sized,
+        {
+            None
+        }
+
+        fn insert(&self, _: Box<str>, _: TxtRecord, _: std::time::Instant) {}
+    }
+
+    /// Every MX, A, AAAA and PTR name is NXDOMAIN.
+    pub struct Nxdomain;
+
+    impl<K, V> ResolverCache<K, Result<RecordSet<V>, Negative>> for Nxdomain {
+        fn get<Q>(&self, _: &Q) -> Option<Result<RecordSet<V>, Negative>>
+        where
+            K: Borrow<Q>,
+            Q: Hash + Eq + ?Sized,
+        {
+            Some(Err(NXDOMAIN))
+        }
+
+        fn remove<Q>(&self, _: &Q) -> Option<Result<RecordSet<V>, Negative>>
+        where
+            K: Borrow<Q>,
+            Q: Hash + Eq + ?Sized,
+        {
+            None
+        }
+
+        fn insert(&self, _: K, _: Result<RecordSet<V>, Negative>, _: std::time::Instant) {}
+    }
+
+    /// Answers every lookup mail-auth makes from its cache, so none reaches the resolver.
+    pub struct Records {
+        txt: Txt,
+        nx: Nxdomain,
+    }
+
+    impl Records {
+        pub fn new(txt: &[(&str, &str)]) -> Self {
+            let txt = txt
+                .iter()
+                .map(|&(name, record)| {
+                    let raw = [record.as_bytes().to_vec()];
+                    let parsed: TxtRecord = if name.contains("._domainkey.") {
+                        mail_auth::dkim::DomainKey::parse_records(&raw).into()
+                    } else if name.starts_with("_dmarc.") {
+                        mail_auth::dmarc::DmarcRecord::parse_records(&raw).into()
+                    } else {
+                        mail_auth::spf::SpfRecord::parse_records(&raw).into()
+                    };
+                    // mail-auth looks names up lowercased and fully qualified.
+                    let fqdn = format!("{}.", name.trim_end_matches('.').to_ascii_lowercase());
+                    (fqdn.into_boxed_str(), parsed)
+                })
+                .collect();
+            Self {
+                txt: Txt(txt),
+                nx: Nxdomain,
+            }
+        }
+    }
+
+    impl DnsCache for Records {
+        type Txt = Txt;
+        type Mx = Nxdomain;
+        type Ipv4 = Nxdomain;
+        type Ipv6 = Nxdomain;
+        type Ptr = Nxdomain;
+
+        fn txt(&self) -> Option<&Txt> {
+            Some(&self.txt)
+        }
+        fn mx(&self) -> Option<&Nxdomain> {
+            Some(&self.nx)
+        }
+        fn ipv4(&self) -> Option<&Nxdomain> {
+            Some(&self.nx)
+        }
+        fn ipv6(&self) -> Option<&Nxdomain> {
+            Some(&self.nx)
+        }
+        fn ptr(&self) -> Option<&Nxdomain> {
+            Some(&self.nx)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +606,63 @@ mod tests {
         assert!(domain_within("Duck.com.", "duck.com"));
         assert!(!domain_within("notduck.com", "duck.com"));
         assert!(!domain_within("duck.com.evil", "duck.com"));
+    }
+
+    /// RFC 8463's ed25519 example, signed by `brisbane._domainkey.football.example.com`.
+    #[cfg(feature = "fuzzing")]
+    const RFC8463: &str = "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed;\r
+ d=football.example.com; i=@football.example.com;\r
+ q=dns/txt; s=brisbane; t=1528637909; h=from : to :\r
+ subject : date : message-id : from : subject : date;\r
+ bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;\r
+ b=/gCrinpcQOoIfuHNQIbq4pgh9kyIK3AQUdt9OdqQehSwhEIug4D11Bus\r
+ Fa3bT3FY5OsU7ZbnKELq+eXdp1Q1Dw==\r
+From: Joe SixPack <joe@football.example.com>\r
+To: Suzie Q <suzie@shopping.example.net>\r
+Subject: Is dinner ready?\r
+Date: Fri, 11 Jul 2003 21:00:37 -0700 (PDT)\r
+Message-ID: <20030712040037.46341.5F8J@football.example.com>\r
+\r
+Hi.\r
+\r
+We lost the game.  Are you hungry yet?\r
+\r
+Joe.\r
+";
+
+    #[cfg(feature = "fuzzing")]
+    async fn fixed_verdict(message: &str) -> Verdict {
+        let dns = Dns::fixed(
+            "mx.example.org",
+            &[
+                (
+                    "brisbane._domainkey.football.example.com",
+                    "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+                ),
+                ("_dmarc.football.example.com", "v=DMARC1; p=reject"),
+            ],
+        );
+        let env = Envelope {
+            ip: "192.0.2.1".parse().unwrap(),
+            helo: "mail.football.example.com",
+            mail_from: "joe@football.example.com",
+        };
+        let spf = dns.spf(env.clone()).await;
+        let mut acc = Accumulator::new();
+        acc.write(message.as_bytes());
+        dns.verify(env, &spf, acc).await
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn fixed_records_answer_dkim_and_dmarc() {
+        let v = fixed_verdict(RFC8463).await;
+        assert_eq!(v.dkim_pass, ["football.example.com"]);
+        assert!(!v.dmarc_reject);
+
+        let forged = RFC8463.replace("We lost", "We won");
+        let v = fixed_verdict(&forged).await;
+        assert_eq!(v.dkim_pass, Vec::<String>::new());
+        assert!(v.dmarc_reject, "{}", v.header);
     }
 }
