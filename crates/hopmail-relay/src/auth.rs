@@ -14,7 +14,7 @@ use mail_auth::{
     AuthenticationResults, DkimResult, DmarcResult, DnsCache, MessageAuthenticator, SpfResult,
 };
 
-/// SPF's verdict on a session's HELO and MAIL FROM.
+/// SPF's verdict on a session's MAIL FROM, or its HELO for the null sender.
 #[derive(Clone, Debug)]
 pub struct Spf {
     /// `pass`, `fail`, `softfail`, `neutral`, `none`, `temperror` or `permerror`.
@@ -103,7 +103,7 @@ pub struct Envelope<'a> {
 
 /// The checks.
 pub trait Verify: Send + Sync + 'static {
-    /// SPF for HELO and MAIL FROM.
+    /// SPF for MAIL FROM, or for HELO when MAIL FROM is the null sender.
     fn spf<'a>(
         &'a self,
         env: Envelope<'a>,
@@ -242,6 +242,19 @@ fn iprev_name(r: &mail_auth::IprevResult) -> &'static str {
     }
 }
 
+/// The SPF identity to check (RFC 7208 §2.4): MAIL FROM, or HELO for the null sender.
+///
+/// mail-auth's `helo_and_mail_from` is not used: it stops at a HELO `fail` and reports that
+/// instead, so a forwarder whose HELO name's record doesn't list it never gets a MAIL FROM
+/// result, and a handoff class's `spf_domain` can't match.
+fn spf_params<'a>(env: &Envelope<'a>, hostname: &'a str) -> SpfParameters<'a> {
+    if env.mail_from.is_empty() {
+        SpfParameters::helo(env.ip, env.helo, hostname)
+    } else {
+        SpfParameters::mail_from(env.ip, env.helo, hostname, env.mail_from)
+    }
+}
+
 /// Whether the EHLO name resolves to the client: a comment for the Authentication-Results
 /// header, since no registered method covers it. Recorded for downstream, never enforced.
 async fn helo_matches(dns: &Dns, helo: &str, ip: IpAddr) -> String {
@@ -281,8 +294,7 @@ impl Verify for Dns {
         env: Envelope<'a>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Spf> + Send + 'a>> {
         Box::pin(async move {
-            let params =
-                SpfParameters::helo_and_mail_from(env.ip, env.helo, &self.hostname, env.mail_from);
+            let params = spf_params(&env, &self.hostname);
             let out = self.auth.verify_spf(self.params(params)).await;
             let clause = AuthenticationResults::new(&self.hostname)
                 .with_spf_result(&out, &params)
@@ -358,12 +370,7 @@ impl Verify for Dns {
                 Some(raw) => (**raw).clone(),
                 None => {
                     self.auth
-                        .verify_spf(self.params(SpfParameters::helo_and_mail_from(
-                            env.ip,
-                            env.helo,
-                            &self.hostname,
-                            env.mail_from,
-                        )))
+                        .verify_spf(self.params(spf_params(&env, &self.hostname)))
                         .await
                 }
             };
@@ -382,7 +389,15 @@ impl Verify for Dns {
                 .with_dmarc_result(&dmarc)
                 .with_iprev_result(&iprev, env.ip)
                 .to_string();
-            let header = format!("{header} ({helo_note})");
+            // The note goes after the authserv-id, where it reads as a comment on the whole
+            // header: at the end it would read as iprev's reason, which is about the PTR instead.
+            let header = format!(
+                "{} ({helo_note}){}",
+                self.hostname,
+                header
+                    .strip_prefix(self.hostname.as_str())
+                    .unwrap_or(&header)
+            );
             let header = if spf.clause.is_empty() {
                 header
             } else {
@@ -678,5 +693,71 @@ Joe.\r
             dns.tlsa("_25._tcp.mx.football.example.com.").await,
             Ok(Vec::new())
         );
+    }
+
+    /// A forwarder whose HELO name refuses every sender, sending from a domain that lists it.
+    #[cfg(feature = "fuzzing")]
+    fn forwarder() -> Dns {
+        Dns::fixed(
+            "mx.example.org",
+            &[
+                ("out.fwd.example", "v=spf1 -all"),
+                ("fwd.example", "v=spf1 ip4:192.0.2.0/24 -all"),
+            ],
+        )
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn spf_checks_mail_from_not_helo() {
+        let dns = forwarder();
+        let env = Envelope {
+            ip: "192.0.2.1".parse().unwrap(),
+            helo: "out.fwd.example",
+            mail_from: "bounce@fwd.example",
+        };
+        let spf = dns.spf(env).await;
+        assert_eq!(spf.result, "pass", "{}", spf.clause);
+        assert_eq!(spf.domain, "fwd.example");
+        assert!(spf.passes_for("fwd.example"));
+        assert!(
+            spf.clause.contains("smtp.mailfrom=bounce@fwd.example"),
+            "{}",
+            spf.clause
+        );
+        assert!(!spf.clause.contains("smtp.helo"), "{}", spf.clause);
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn spf_checks_helo_for_the_null_sender() {
+        let dns = forwarder();
+        let env = Envelope {
+            ip: "192.0.2.1".parse().unwrap(),
+            helo: "out.fwd.example",
+            mail_from: "",
+        };
+        let spf = dns.spf(env).await;
+        assert_eq!(spf.result, "fail", "{}", spf.clause);
+        assert_eq!(spf.domain, "out.fwd.example");
+        assert!(
+            spf.clause.contains("smtp.helo=out.fwd.example"),
+            "{}",
+            spf.clause
+        );
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn helo_note_is_not_read_as_iprevs_reason() {
+        let v = fixed_verdict(RFC8463).await;
+        assert!(
+            v.header
+                .starts_with("mx.example.org (helo name doesn't resolve);"),
+            "{}",
+            v.header
+        );
+        let iprev = v.header.split(';').find(|r| r.contains("iprev=")).unwrap();
+        assert!(!iprev.contains("helo"), "{iprev}");
     }
 }
