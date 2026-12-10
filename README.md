@@ -130,7 +130,7 @@ Each check runs at the earliest stage that has its information.
 | Connect | PROXY header from `proxy_protocol.trusted` networks only; `max_concurrency`; `per_source` sessions and rate (an IPv4 address or IPv6 /64); a client that talks before the greeting, which waits `banner_delay` | Accept, `421`, `554` |
 | EHLO | Syntax; STARTTLS offered when `tls` is set | Continue |
 | MAIL | TLS required (unless `tls.exempt`); declared size against `max_message_size` and the spool | `530`, `552`, `452` |
-| RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source | `250`, `450`, `452`, `550`, `421` |
+| RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source ([`max_unknown_recipients`](#configuration)) | `250`, `450`, `452`, `550`, `421` |
 | DATA | Line endings (bare CR or LF refused, against [SMTP smuggling](https://www.postfix.org/smtp-smuggling.html)); size; SPF, DKIM, DMARC and ARC; handoff authentication; spool limits | `250`, `451`, `452`, `550`, `552` |
 
 DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`); every other result goes inside the seal for downstream, in the `Authentication-Results` header: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
@@ -259,7 +259,7 @@ Give the drain a listener of its own, reachable only from the drain (LMTP for St
 
 ## Configuration
 
-One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml` unless `-c` or `HOPMAIL_CONFIG` says otherwise. Unknown keys are errors. Durations are like `30s`, `5m`, `7d`; sizes like `25MiB`; rates like `20/min`. [`examples/`](examples) has every table.
+One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml` unless `-c` or `HOPMAIL_CONFIG` says otherwise. Unknown keys are errors. Durations are like `30s`, `5m`, `7d`; sizes like `25MiB`; rates like `20/min`. In the tables below, a key `a.b` is TOML's dotted key: `b` under `[table.a]`. [`examples/`](examples) has every table.
 
 **`[log]`, `[telemetry]`, `[sandbox]`** (both)
 
@@ -309,6 +309,8 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 
 `session_timeout` caps a whole session and `data_timeout` one message's DATA, against senders that trickle bytes to stay under `idle_timeout`; both end with `421`.
 
+`max_unknown_recipients` counts unknown and malformed recipients per source (an IPv4 address or IPv6 /64), in memory, for an hour from the source's first one; a restart resets the count. Up to the limit each gets its `550` at once; past it, each `550` waits (count − limit) seconds, at most 10. At twice the limit the session ends with `421`, and the source's new connections get `421` until the hour is up. A monitoring probe that checks the `550` for an unknown address must stay under these.
+
 `inflight_memory` is what sessions may hold, together, of sealed messages on their way to the drain; a message that doesn't fit, or would take over a quarter of it, is written to the spool's `tmp/` as it arrives.
 
 **`[[relay.class]]`**: `name`, `kind = "handoff"`, and `require.spf_domain` and/or `require.dkim_domain`; either passing is enough.
@@ -353,15 +355,25 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `concurrency` | `4` | Deliveries at once, and offers taken from the relay at once |
 | `max_message_size` | `25MiB` | Set it to the relay's `limits.max_message_size`. A larger sealed message is rejected, and memory is sized from it |
 | `retry_interval` | `1m` | Wait after downstream defers a message, doubling per attempt up to an hour. Refused or unopenable messages are retried hourly |
-| `link.relay` | required | The relay's link address, `host:port` |
-| `link.key` | required | The drain's link key; `hopmail-drain link-key` makes one |
-| `link.relay_key` | required | The relay's link public key, `ed25519:…` |
-| `link.initial_mtu` | unset | See [the link](#the-link) |
 | `junk_header` | `X-Spam-Flag: YES` | Added for `disabled` aliases |
-| `deliver.lmtp` or `deliver.smtp` | required | `host:port` |
-| `deliver.starttls`, `deliver.ca` | `off`, system roots | `require` to insist on STARTTLS, verified against `ca` |
-| `deliver.timeout`, `deliver.helo` | `2m`, `hopmail-drain` | |
-| `deliver.add_headers` | `{}` | Extra `Name = "value"` headers on every message |
+
+**`[drain.link]`**
+
+| Key | Default | |
+| --- | --- | --- |
+| `relay` | required | The relay's link address, `host:port` |
+| `key` | required | The drain's link key; `hopmail-drain link-key` makes one |
+| `relay_key` | required | The relay's link public key, `ed25519:…` |
+| `initial_mtu` | unset | See [the link](#the-link) |
+
+**`[drain.deliver]`**
+
+| Key | Default | |
+| --- | --- | --- |
+| `lmtp` or `smtp` | required | `host:port` |
+| `starttls`, `ca` | `off`, system roots | `require` to insist on STARTTLS, verified against `ca` |
+| `timeout`, `helo` | `2m`, `hopmail-drain` | |
+| `add_headers` | `{}` | Extra `Name = "value"` headers on every message |
 
 ## Command line
 
