@@ -18,6 +18,8 @@ struct Api {
     create: String,
     cookie: String,
     account: String,
+    /// The relay's spool, to queue messages the drain hasn't acked.
+    spool: hopmail_relay::spool::Spool,
     _dir: tempfile::TempDir,
 }
 
@@ -84,6 +86,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
         .run(move |s| s.put_session(&digest, &session))
         .await
         .unwrap();
+    let spool = parts.spool.clone();
     let api = Arc::new(q.api.clone().unwrap());
     let client = TestClient::new(hopmail_relay::api::service(parts, api, None).unwrap());
     Api {
@@ -92,6 +95,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
         create,
         cookie,
         account: hopmail_relay::api::account_id("local:me"),
+        spool,
         _dir: dir,
     }
 }
@@ -259,6 +263,8 @@ async fn masked_email_lifecycle() {
     assert_eq!(r[1][1]["created"], json!([]));
     assert_eq!(r[2][1]["ids"], json!([two.clone()]));
     assert_eq!(r[3][1]["list"][0]["state"], "paused");
+    assert_eq!(r[3][1]["list"][0]["pendingCount"], 0);
+    assert!(r[3][1]["list"][0]["pendingSince"].is_string());
     assert_eq!(r[3][1]["notFound"], json!(["nope"]));
 
     // A deleted alias stays deleted.
@@ -272,6 +278,54 @@ async fn masked_email_lifecycle() {
         )
         .await;
     assert_eq!(r[0][1]["type"], "accountNotFound");
+    a.client.assert_conformance();
+}
+
+/// A message spooled for an alias and not yet acked shows as `pendingCount`, next to an unchanged
+/// `messageCount`, and leaves it once the drain acks it.
+#[tokio::test]
+async fn masked_email_pending_count_follows_the_spool() {
+    let a = api(false).await;
+    let r = a
+        .jmap(
+            &a.manage,
+            json!([["MaskedEmail/set", {"accountId": a.account, "create": {"one": {"state": "enabled"}}}, "0"]]),
+        )
+        .await;
+    let one = r[0][1]["created"]["one"]["id"].as_str().unwrap().to_owned();
+    let get = json!([["MaskedEmail/get", {"accountId": a.account, "ids": [one.clone()]}, "0"]]);
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let mut draft = a.spool.begin();
+        draft.write(b"sealed").await.unwrap();
+        let seq = a.spool.ledger().assign();
+        // Both recipients map to the one alias: it counts once.
+        let id = a
+            .spool
+            .commit(
+                draft,
+                seq,
+                vec![],
+                String::new(),
+                vec![one.clone(), one.clone()],
+            )
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let r = a.jmap(&a.manage, get.clone()).await;
+    let got = &r[0][1]["list"][0];
+    assert_eq!(got["pendingCount"], 2);
+    assert_eq!(got["messageCount"], 0, "accepted counts at SMTP, not here");
+    assert!(got["pendingSince"].is_string());
+
+    a.spool.remove(ids[0]).await.unwrap();
+    let r = a.jmap(&a.manage, get.clone()).await;
+    assert_eq!(r[0][1]["list"][0]["pendingCount"], 1);
+    a.spool.remove(ids[1]).await.unwrap();
+    let r = a.jmap(&a.manage, get).await;
+    assert_eq!(r[0][1]["list"][0]["pendingCount"], 0);
     a.client.assert_conformance();
 }
 
