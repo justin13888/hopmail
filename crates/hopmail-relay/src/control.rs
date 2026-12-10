@@ -157,13 +157,14 @@ pub async fn issue_token(
 }
 
 /// The user `user add` stores: `existing` with only what the request gives changed, or a new
-/// non-admin user where there is none.
+/// non-admin user with `chosen_alias_limit` where there is none.
 fn upsert_local_user(
     existing: Option<User>,
     id: String,
     name: String,
     sealed_target: Option<String>,
     admin: Option<bool>,
+    chosen_alias_limit: u32,
 ) -> User {
     let mut u = existing.unwrap_or_else(|| User {
         id,
@@ -171,6 +172,7 @@ fn upsert_local_user(
         sealed_target: None,
         account_public: None,
         admin: false,
+        chosen_alias_limit,
         created_at: now_ms(),
     });
     u.sealed_target = sealed_target.or(u.sealed_target);
@@ -196,9 +198,10 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 Err(e) => return err(&e),
             };
             let id = format!("local:{name}");
+            let limit = aliases.chosen_alias_limit();
             match store
                 .run(move |s| {
-                    let u = upsert_local_user(s.user(&id)?, id, name, sealed, admin);
+                    let u = upsert_local_user(s.user(&id)?, id, name, sealed, admin, limit);
                     s.put_user(&u)?;
                     Ok(u)
                 })
@@ -412,6 +415,7 @@ mod tests {
             "alice".into(),
             target.map(str::to_owned),
             admin,
+            10,
         )
     }
 
@@ -468,6 +472,7 @@ mod tests {
             sealed_target: None,
             account_public: None,
             admin: true,
+            chosen_alias_limit: 10,
             created_at: 7,
         };
         al.ensure_user(u.clone()).await.unwrap();

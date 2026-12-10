@@ -180,6 +180,7 @@ pub struct Aliases {
     domains: Arc<Vec<String>>,
     classes: Arc<Vec<String>>,
     seal: Recipients,
+    chosen_alias_limit: u32,
 }
 
 impl Aliases {
@@ -196,6 +197,7 @@ impl Aliases {
             domains: Arc::new(domains),
             classes: Arc::new(classes),
             seal,
+            chosen_alias_limit: hopmail_core::config::DEFAULT_CHOSEN_ALIAS_LIMIT,
         }
     }
 
@@ -204,6 +206,18 @@ impl Aliases {
     pub fn keeping_history(mut self, days: u32) -> Self {
         self.history = self.history.keeping(days);
         self
+    }
+
+    /// Gives new users this chosen-address limit (`relay.chosen_alias_limit`).
+    #[must_use]
+    pub fn with_chosen_alias_limit(mut self, limit: u32) -> Self {
+        self.chosen_alias_limit = limit;
+        self
+    }
+
+    /// The chosen-address limit a new user gets.
+    pub fn chosen_alias_limit(&self) -> u32 {
+        self.chosen_alias_limit
     }
 
     /// The served domains.
@@ -638,6 +652,7 @@ mod tests {
             sealed_target: None,
             account_public,
             admin: false,
+            chosen_alias_limit: 10,
             created_at: 0,
         };
         al.ensure_user(user(None)).await.unwrap();

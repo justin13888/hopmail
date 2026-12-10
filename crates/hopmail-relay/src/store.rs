@@ -45,7 +45,36 @@ const VOIDS: TableDefinition<(u64, u64), ()> = TableDefinition::new("voids");
 pub const SCHEMA_VERSION: u64 = 1 + MIGRATIONS.len() as u64;
 
 /// Migration `i` takes the database from version `i + 1` to `i + 2`. Append only.
-const MIGRATIONS: &[fn(&redb::WriteTransaction) -> Result<()>] = &[];
+const MIGRATIONS: &[fn(&redb::WriteTransaction, Migrating) -> Result<()>] =
+    &[give_users_a_chosen_alias_limit];
+
+/// What a migration may need from the config.
+#[derive(Clone, Copy, Debug)]
+struct Migrating {
+    /// `relay.chosen_alias_limit`.
+    chosen_alias_limit: u32,
+}
+
+/// 1 → 2: every user gets `relay.chosen_alias_limit` as their own limit, so
+/// [`User::chosen_alias_limit`] is never missing.
+fn give_users_a_chosen_alias_limit(tx: &redb::WriteTransaction, m: Migrating) -> Result<()> {
+    let mut users = tx.open_table(USERS)?;
+    let rows: Vec<(String, serde_json::Value)> = users
+        .iter()?
+        .map(|r| {
+            let (k, v) = r?;
+            Ok((k.value().to_owned(), dec(v.value())?))
+        })
+        .collect::<Result<_>>()?;
+    for (id, mut v) in rows {
+        if let Some(o) = v.as_object_mut() {
+            o.entry("chosen_alias_limit")
+                .or_insert(m.chosen_alias_limit.into());
+        }
+        users.insert(id.as_str(), enc(&v)?.as_slice())?;
+    }
+    Ok(())
+}
 
 /// Why a state operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -132,9 +161,20 @@ fn dec<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
 }
 
 impl Store {
-    /// Opens or creates `path`, and makes sure every table exists. `directory` keys the alias
-    /// directory; with a different key every alias is unknown.
+    /// [`Store::open_with`] with the default `relay.chosen_alias_limit`.
     pub fn open(path: &Path, directory: HashKey) -> Result<Self> {
+        Self::open_with(
+            path,
+            directory,
+            hopmail_core::config::DEFAULT_CHOSEN_ALIAS_LIMIT,
+        )
+    }
+
+    /// Opens or creates `path`, and makes sure every table exists. `directory` keys the alias
+    /// directory; with a different key every alias is unknown. `chosen_alias_limit` is what a
+    /// migration gives users from before the limit existed.
+    pub fn open_with(path: &Path, directory: HashKey, chosen_alias_limit: u32) -> Result<Self> {
+        let migrating = Migrating { chosen_alias_limit };
         #[allow(clippy::cast_possible_truncation, reason = "32 MiB")]
         let db = redb::Builder::new()
             .set_cache_size(hopmail_core::memory::RELAY_DB_CACHE as usize)
@@ -161,7 +201,7 @@ impl Store {
             drop(meta);
             for v in steps {
                 let i = usize::try_from(v - 2).expect("small");
-                MIGRATIONS[i](&tx)?;
+                MIGRATIONS[i](&tx, migrating)?;
                 tracing::info!(version = v, "migrated state.redb");
             }
             tx.open_table(META)?
@@ -1132,6 +1172,7 @@ mod tests {
             sealed_target: Some("user-old".into()),
             account_public: None,
             admin: false,
+            chosen_alias_limit: 10,
             created_at: now_ms(),
         })
         .unwrap();
@@ -1190,6 +1231,50 @@ mod tests {
             Store::open(&path, key),
             Err(StoreError::Schema(_))
         ));
+    }
+
+    #[test]
+    fn users_from_version_1_get_the_configured_chosen_alias_limit_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let key = HashKey::generate();
+        let reopen = |limit| {
+            Store::open_with(&path, HashKey::from_hex(&key.to_hex()).unwrap(), limit).unwrap()
+        };
+        {
+            // A version 1 database: users as 0.1 wrote them, without a limit.
+            let s = reopen(99);
+            let tx = s.db.begin_write().unwrap();
+            {
+                let mut users = tx.open_table(USERS).unwrap();
+                let old = r#"{"id":"local:me","name":"me","admin":false,"created_at":5}"#;
+                users.insert("local:me", old.as_bytes()).unwrap();
+            }
+            tx.open_table(META)
+                .unwrap()
+                .insert("schema_version", 1)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let s = reopen(7);
+        let me = s.user("local:me").unwrap().unwrap();
+        assert_eq!((me.chosen_alias_limit, me.created_at), (7, 5));
+        let version = {
+            let tx = s.db.begin_read().unwrap();
+            let meta = tx.open_table(META).unwrap();
+            meta.get("schema_version").unwrap().map(|v| v.value())
+        };
+        assert_eq!(version, Some(SCHEMA_VERSION));
+        drop(s);
+        // Once: a later start with another default leaves it.
+        assert_eq!(
+            reopen(3)
+                .user("local:me")
+                .unwrap()
+                .unwrap()
+                .chosen_alias_limit,
+            7
+        );
     }
 
     #[test]

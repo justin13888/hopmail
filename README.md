@@ -291,6 +291,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `directory_key_file` | required | Key the alias directory is indexed by, so `state.redb` holds no addresses. Outside `data_dir`, on a secret mount; back it up apart from `data_dir`: without it every alias is unknown |
 | `pending_ttl` | `7d` | Unclaimed `pending` aliases are deleted after this |
 | `history_days` | `365` | Days of each user's history kept, counting only days with activity (and relay restarts), so `state.redb` holds no dates |
+| `chosen_alias_limit` | `10` | Addresses a new user may choose rather than have generated, deleted ones included |
 | `default_target` | none | Mailbox for aliases whose owner has no target, and for `postmaster@` |
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
 | `seal.none` | `false` | Store plaintext instead |

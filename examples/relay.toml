@@ -20,6 +20,7 @@ data_dir = "/var/lib/hopmail"
 directory_key_file = "/etc/hopmail/keys/directory.key"
 pending_ttl = "7d"
 history_days = 365
+chosen_alias_limit = 10
 default_target = "me@mail.internal.example.org"
 
 [relay.limits]

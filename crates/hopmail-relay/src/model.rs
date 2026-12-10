@@ -1,7 +1,7 @@
 //! What the queue stores about users, aliases, tokens and sessions.
 //!
 //! Records are JSON inside redb so fields can be added without a migration; a field added later
-//! must be `#[serde(default)]`.
+//! must be `#[serde(default)]`, unless a migration in `store` fills it in for every existing record.
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,10 @@ pub struct User {
     /// From the OIDC admin group at the last sign-in, or set with the CLI.
     #[serde(default)]
     pub admin: bool,
+    /// How many addresses the user may choose rather than have generated, deleted ones included:
+    /// `relay.chosen_alias_limit` when they were created, then whatever an admin sets. Users from
+    /// before the limit existed got the configured default once, in a migration.
+    pub chosen_alias_limit: u32,
     /// When the user first appeared.
     pub created_at: Millis,
 }

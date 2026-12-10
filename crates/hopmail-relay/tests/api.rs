@@ -58,6 +58,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
         sealed_target: None,
         account_public: None,
         admin,
+        chosen_alias_limit: 10,
         created_at: 0,
     };
     parts.aliases.ensure_user(user).await.unwrap();
