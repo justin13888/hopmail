@@ -32,6 +32,13 @@ function passphrases(form: HTMLFormElement): string {
   return p;
 }
 
+/**
+ * A recovery key not yet dismissed. Module state, not a component's: a `/api/ui/me` refetch swaps
+ * the whole page for "Loading…", and leaving the Account page unmounts it, and either would
+ * otherwise lose a key that is never shown again.
+ */
+const [recovery, setRecovery] = createSignal("");
+
 /** Shown once: the recovery key, until the user says it's saved. */
 function RecoveryKey(props: { value: string; onDone: () => void }) {
   return (
@@ -57,10 +64,9 @@ function RecoveryKey(props: { value: string; onDone: () => void }) {
   );
 }
 
-function Setup(props: { onDone: () => void }) {
+function Setup() {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
-  const [recovery, setRecovery] = createSignal("");
 
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -79,32 +85,30 @@ function Setup(props: { onDone: () => void }) {
   };
 
   return (
-    <Show when={!recovery()} fallback={<RecoveryKey value={recovery()} onDone={props.onDone} />}>
-      <form class="card create" onSubmit={submit}>
-        <h3>Set up your account key</h3>
-        <p class="muted small">
-          New aliases' addresses and their history are sealed to a key only your browser can open,
-          with this passphrase. The server can't read them, and can't reset the passphrase: if you
-          lose both it and the recovery key, they're gone. Aliases made before this keep no address.
-        </p>
-        <label>
-          Passphrase
-          <input name="passphrase" type="password" autocomplete="new-password" required />
-        </label>
-        <label>
-          Again
-          <input name="confirm" type="password" autocomplete="new-password" required />
-        </label>
-        <Show when={error()}>
-          <p class="error">{error()}</p>
-        </Show>
-        <div class="row">
-          <button type="submit" class="primary" disabled={busy()}>
-            {busy() ? "Making the key…" : "Create key"}
-          </button>
-        </div>
-      </form>
-    </Show>
+    <form class="card create" onSubmit={submit}>
+      <h3>Set up your account key</h3>
+      <p class="muted small">
+        New aliases' addresses and their history are sealed to a key only your browser can open,
+        with this passphrase. The server can't read them, and can't reset the passphrase: if you
+        lose both it and the recovery key, they're gone. Aliases made before this keep no address.
+      </p>
+      <label>
+        Passphrase
+        <input name="passphrase" type="password" autocomplete="new-password" required />
+      </label>
+      <label>
+        Again
+        <input name="confirm" type="password" autocomplete="new-password" required />
+      </label>
+      <Show when={error()}>
+        <p class="error">{error()}</p>
+      </Show>
+      <div class="row">
+        <button type="submit" class="primary" disabled={busy()}>
+          {busy() ? "Making the key…" : "Create key"}
+        </button>
+      </div>
+    </form>
   );
 }
 
@@ -162,7 +166,6 @@ function Change() {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const [done, setDone] = createSignal("");
-  const [recovery, setRecovery] = createSignal("");
 
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -187,52 +190,56 @@ function Change() {
   };
 
   return (
-    <>
-      <Show when={recovery()}>
-        <RecoveryKey value={recovery()} onDone={() => setRecovery("")} />
+    <form class="card create" onSubmit={submit}>
+      <h3>Change passphrase</h3>
+      <label>
+        New passphrase
+        <input name="passphrase" type="password" autocomplete="new-password" required />
+      </label>
+      <label>
+        Again
+        <input name="confirm" type="password" autocomplete="new-password" required />
+      </label>
+      <label class="check">
+        <input name="recovery" type="checkbox" /> Also make a new recovery key (the old one stops
+        working)
+      </label>
+      <Show when={error()}>
+        <p class="error">{error()}</p>
       </Show>
-      <form class="card create" onSubmit={submit}>
-        <h3>Change passphrase</h3>
-        <label>
-          New passphrase
-          <input name="passphrase" type="password" autocomplete="new-password" required />
-        </label>
-        <label>
-          Again
-          <input name="confirm" type="password" autocomplete="new-password" required />
-        </label>
-        <label class="check">
-          <input name="recovery" type="checkbox" /> Also make a new recovery key (the old one stops
-          working)
-        </label>
-        <Show when={error()}>
-          <p class="error">{error()}</p>
-        </Show>
-        <Show when={done()}>
-          <p class="muted">{done()}</p>
-        </Show>
-        <div class="row">
-          <button type="submit" class="primary" disabled={busy()}>
-            {busy() ? "Saving…" : "Save"}
-          </button>
-          <button type="button" class="ghost" onClick={lock}>
-            Lock now
-          </button>
-        </div>
-      </form>
-    </>
+      <Show when={done()}>
+        <p class="muted">{done()}</p>
+      </Show>
+      <div class="row">
+        <button type="submit" class="primary" disabled={busy()}>
+          {busy() ? "Saving…" : "Save"}
+        </button>
+        <button type="button" class="ghost" onClick={lock}>
+          Lock now
+        </button>
+      </div>
+    </form>
   );
 }
 
 export function Account(props: { me: Me; onChange: () => void }) {
+  const dismiss = () => {
+    setRecovery("");
+    // Until `/api/ui/me` is fetched again it still says there's no key, as it did before setup.
+    if (!props.me.hasAccountKey) props.onChange();
+  };
   return (
     <section>
       <div class="heading">
         <h2>Account key</h2>
       </div>
+      <Show when={recovery()}>{(r) => <RecoveryKey value={r()} onDone={dismiss} />}</Show>
       <Switch>
         <Match when={!props.me.hasAccountKey}>
-          <Setup onDone={props.onChange} />
+          {/* The key exists once its recovery key is up: don't offer to make another. */}
+          <Show when={!recovery()}>
+            <Setup />
+          </Show>
         </Match>
         <Match when={!identity()}>
           <Unlock />

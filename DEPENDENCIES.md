@@ -91,3 +91,6 @@ Web packages install through pnpm, which refuses releases younger than a week
 | typescript | Type-checking (dev) | 5.x, which openapi-typescript requires |
 | vite | Dev server and build (dev) | The standard; Solid's plugin targets it |
 | vite-plugin-solid | Solid's JSX compiler (dev) | Solid's own |
+| vitest | Component tests (dev) | Runs on the build's own Vite config and Solid plugin, so tests compile as the UI does |
+| @solidjs/testing-library | Rendering components in tests (dev) | Solid's own binding of Testing Library |
+| jsdom | The DOM tests render into (dev) | The environment vitest and Testing Library are tested against |

@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import solid from "vite-plugin-solid";
 
@@ -31,5 +32,6 @@ export default defineConfig(({ mode }) => {
     server: {
       proxy: Object.fromEntries(["/api", "/jmap", "/auth", "/.well-known"].map((p) => [p, api])),
     },
+    test: { environment: "jsdom" },
   };
 });
