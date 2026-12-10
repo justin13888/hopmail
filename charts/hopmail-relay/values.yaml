@@ -37,10 +37,15 @@ persistence:
 
 # The SMTP service, usually a LoadBalancer. Keep the client address with
 # `externalTrafficPolicy: Local`, or turn on `relay.proxy_protocol` and use a load balancer that
-# sends PROXY headers.
+# sends PROXY headers. Behind a TCP proxy on the node instead, use `type: ClusterIP` with a fixed
+# `clusterIP` for the proxy to forward to.
 smtpService:
   type: LoadBalancer
+  # The Service's port; it forwards to the `smtp` container port.
+  port: 25
   externalTrafficPolicy: Local
+  # A fixed address from the cluster's service range; empty lets Kubernetes pick one.
+  clusterIP: ""
   annotations: {}
   loadBalancerClass: ""
 
@@ -48,6 +53,7 @@ smtpService:
 # drain holding the pinned key gets past the handshake.
 linkService:
   type: LoadBalancer
+  clusterIP: ""
   annotations: {}
   loadBalancerClass: ""
 

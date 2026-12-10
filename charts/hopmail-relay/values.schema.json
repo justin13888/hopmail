@@ -35,12 +35,17 @@
       "type": "object",
       "properties": {
         "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
-        "externalTrafficPolicy": { "enum": ["Local", "Cluster"] }
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "externalTrafficPolicy": { "enum": ["Local", "Cluster"] },
+        "clusterIP": { "type": "string" }
       }
     },
     "linkService": {
       "type": "object",
-      "properties": { "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] } }
+      "properties": {
+        "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+        "clusterIP": { "type": "string" }
+      }
     },
     "volumes": { "type": "array" },
     "volumeMounts": { "type": "array" },
