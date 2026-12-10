@@ -62,6 +62,9 @@ pub struct Me {
     pub public_url: String,
     /// The user has an account key (see `/api/ui/account-key`).
     pub has_account_key: bool,
+    /// How many addresses the user may choose rather than have generated, deleted ones
+    /// included. MaskedEmail objects say which are `chosen`.
+    pub chosen_alias_limit: u32,
 }
 
 /// The account key: an age hybrid keypair made in the browser. The relay keeps the public half
@@ -182,8 +185,39 @@ pub struct UserInfo {
     pub admin: bool,
     /// The user has their own delivery target (sealed to the drain, so not shown).
     pub has_target: bool,
+    /// How many addresses they may choose, deleted ones included.
+    pub chosen_alias_limit: u32,
+    /// How many they've chosen, deleted ones included.
+    pub chosen_aliases: u64,
     /// RFC 3339.
     pub created_at: String,
+}
+
+/// A new chosen-address limit.
+#[derive(Debug, Schema, Deserialize)]
+pub struct ChosenAliasLimit {
+    /// How many addresses the user may choose, deleted ones included. Below what they hold, it
+    /// only stops new choices.
+    pub limit: u32,
+}
+
+/// A user path.
+#[derive(Debug, Schema, PathParams, Deserialize)]
+pub struct UserPath {
+    /// User id, e.g. `oidc:<subject>`.
+    pub id: String,
+}
+
+fn user_info(u: crate::model::User, chosen: u64) -> UserInfo {
+    UserInfo {
+        id: u.id,
+        name: u.name,
+        admin: u.admin,
+        has_target: u.sealed_target.is_some(),
+        chosen_alias_limit: u.chosen_alias_limit,
+        chosen_aliases: chosen,
+        created_at: rfc3339(u.created_at),
+    }
 }
 
 fn info(t: &crate::model::Token) -> TokenInfo {
@@ -228,6 +262,7 @@ pub(super) async fn me(
         bitwarden_addy: ctx.api.bitwarden_addy,
         public_url: ctx.api.public_url.clone(),
         has_account_key: user.account_public.is_some(),
+        chosen_alias_limit: user.chosen_alias_limit,
     }))
 }
 
@@ -444,23 +479,54 @@ pub(super) async fn list_users(
     if !who.into_inner().admin {
         return Err(UiError::NotAdmin);
     }
-    let users = ctx
+    let (users, chosen) = ctx
         .parts
         .aliases
         .store()
-        .run(super::super::store::Store::users)
+        .run(|s| Ok((s.users()?, s.chosen_counts()?)))
         .await
         .map_err(|e| storage(&e))?;
     Ok(Json(
         users
             .into_iter()
-            .map(|u| UserInfo {
-                id: u.id,
-                name: u.name,
-                admin: u.admin,
-                has_target: u.sealed_target.is_some(),
-                created_at: rfc3339(u.created_at),
+            .map(|u| {
+                let n = chosen.get(&u.id).copied().unwrap_or(0);
+                user_info(u, n)
             })
             .collect(),
     ))
+}
+
+/// Sets how many addresses a user may choose. Admins only.
+#[kynos::put(
+    "/api/ui/admin/users/{id}/chosen-alias-limit",
+    operation_id = "setChosenAliasLimit"
+)]
+pub(super) async fn set_chosen_alias_limit(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+    Path(p): Path<UserPath>,
+    Json(req): Json<ChosenAliasLimit>,
+) -> Result<Json<UserInfo>, UiError> {
+    if !who.into_inner().admin {
+        return Err(UiError::NotAdmin);
+    }
+    let limit = req.limit;
+    let (user, chosen) = ctx
+        .parts
+        .aliases
+        .store()
+        .run(move |s| {
+            let u = s.set_chosen_alias_limit(&p.id, limit)?;
+            let n = match &u {
+                Some(u) => s.chosen_counts()?.get(&u.id).copied().unwrap_or(0),
+                None => 0,
+            };
+            Ok((u, n))
+        })
+        .await
+        .map_err(|e| storage(&e))?;
+    let user = user.ok_or(UiError::NotFound)?;
+    tracing::info!(user = %user.id, limit, "chosen-address limit set from the web UI");
+    Ok(Json(user_info(user, chosen)))
 }

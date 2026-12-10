@@ -97,6 +97,17 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
 }
 
 impl Api {
+    async fn me(&self) -> Value {
+        let r = self
+            .client
+            .get("/api/ui/me")
+            .cookie(SESSION_COOKIE, &self.cookie)
+            .send()
+            .await;
+        r.assert_status(StatusCode::OK);
+        r.json()
+    }
+
     async fn jmap(&self, token: &str, calls: Value) -> Value {
         let r = self
             .client
@@ -412,6 +423,58 @@ async fn sessions_refuse_cross_site() {
         .send()
         .await
         .assert_status(StatusCode::FORBIDDEN);
+    a.client
+        .put("/api/ui/admin/users/local:me/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": 50}))
+        .send()
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    a.client.assert_conformance();
+}
+
+#[tokio::test]
+async fn an_admin_sets_a_users_chosen_alias_limit() {
+    let a = api(true).await;
+    assert_eq!(a.me().await["chosenAliasLimit"], 10);
+    a.jmap(&a.manage, json!([["MaskedEmail/set", {"accountId": a.account, "create": {"c": {"email": "c@example.org"}}}, "0"]])).await;
+    let r = a
+        .client
+        .put("/api/ui/admin/users/local:me/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": 1}))
+        .send()
+        .await;
+    r.assert_status(StatusCode::OK);
+    let u: Value = r.json();
+    assert_eq!(
+        (&u["chosenAliasLimit"], &u["chosenAliases"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(a.me().await["chosenAliasLimit"], 1);
+    let r = a
+        .client
+        .get("/api/ui/admin/users")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .send()
+        .await;
+    assert_eq!(r.json::<Value>()[0]["chosenAliases"], 1);
+    let r = a.jmap(&a.manage, json!([["MaskedEmail/set", {"accountId": a.account, "create": {"d": {"email": "d@example.org"}}}, "0"]])).await;
+    assert_eq!(r[0][1]["notCreated"]["d"]["type"], "overQuota");
+    a.client
+        .put("/api/ui/admin/users/local:nobody/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": 1}))
+        .send()
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    a.client
+        .put("/api/ui/admin/users/local:me/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": -1}))
+        .send()
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
     a.client.assert_conformance();
 }
 
