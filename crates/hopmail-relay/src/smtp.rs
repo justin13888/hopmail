@@ -845,15 +845,11 @@ impl Session {
                     if let Some(d) = self.ctx.limiter.unknown_recipient(Source::of(self.ip)) {
                         self.delay = d;
                     } else {
-                        reply(
-                            &mut self.out,
-                            421,
-                            "4.7.0",
-                            &format!(
-                                "{} Too many unknown recipients, closing",
-                                self.ctx.cfg.hostname
-                            ),
+                        let text = format!(
+                            "{} Too many unknown recipients, closing",
+                            self.ctx.cfg.hostname
                         );
+                        self.refuse("rcpt", 421, "4.7.0", &text, "unknown_limit");
                         self.disconnect = true;
                     }
                 }
