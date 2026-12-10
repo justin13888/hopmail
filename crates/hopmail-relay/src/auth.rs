@@ -306,6 +306,10 @@ impl Verify for Dns {
     {
         Box::pin(async move {
             use mail_auth::hickory_resolver::proto::rr::{RData, RecordType};
+            // The fixed records hold no TLSA: NXDOMAIN, which DANE reads as none.
+            if self.records.is_some() {
+                return Ok(Vec::new());
+            }
             match self.auth.resolver().lookup(name, RecordType::TLSA).await {
                 Ok(l) => Ok(l
                     .answers()
@@ -664,5 +668,15 @@ Joe.\r
         let v = fixed_verdict(&forged).await;
         assert_eq!(v.dkim_pass, Vec::<String>::new());
         assert!(v.dmarc_reject, "{}", v.header);
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn fixed_records_answer_tlsa_with_none() {
+        let dns = Dns::fixed("mx.example.org", &[]);
+        assert_eq!(
+            dns.tlsa("_25._tcp.mx.football.example.com.").await,
+            Ok(Vec::new())
+        );
     }
 }
