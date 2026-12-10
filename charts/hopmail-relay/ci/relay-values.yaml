@@ -14,6 +14,10 @@ config: |
   key = "/etc/hopmail/keys/link.key"
   drain_key = "ed25519:o3+X1vBKQzYz8m8T9JY0n2bq8fQ0tWkqv4W2e5JqZVk="
 ports: {smtp: 2525, link: 4433, metrics: 9090}
+hostPorts:
+  link: {hostPort: 4433, hostIP: 192.0.2.10}
+smtpService: {port: 2525, clusterIP: 10.96.0.25}
+linkService: {clusterIP: 10.96.0.44}
 volumes:
   - name: keys
     secret: {secretName: hopmail-keys}
