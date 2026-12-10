@@ -355,6 +355,12 @@ pub struct RelayConfig {
     /// off the disk.
     #[serde(default = "default_history_days")]
     pub history_days: u32,
+    /// How many addresses a new user may choose rather than have generated, deleted ones
+    /// included (their addresses stay reserved). Each user keeps their own limit, which an admin
+    /// can change; this is what a user gets when they're created, and what users from before
+    /// the limit existed were given once.
+    #[serde(default = "default_chosen_alias_limit")]
+    pub chosen_alias_limit: u32,
     /// Mailbox used when an alias's owner has none, e.g. `me@mail.internal`. Messages to an alias
     /// with no target and no default are refused with 550.
     pub default_target: Option<String>,
@@ -380,6 +386,11 @@ fn default_smtp_listen() -> SocketAddr {
 }
 fn default_history_days() -> u32 {
     365
+}
+/// `relay.chosen_alias_limit` when the config doesn't set it.
+pub const DEFAULT_CHOSEN_ALIAS_LIMIT: u32 = 10;
+fn default_chosen_alias_limit() -> u32 {
+    DEFAULT_CHOSEN_ALIAS_LIMIT
 }
 fn default_pending_ttl() -> Span {
     Span(std::time::Duration::from_hours(168))

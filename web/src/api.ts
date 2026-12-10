@@ -40,6 +40,8 @@ export interface MaskedEmail {
   state: AliasState;
   createdAt: string;
   createdBy: string;
+  /** Chosen rather than generated: counts toward `Me.chosenAliasLimit`, even once deleted. */
+  chosen: boolean;
   lastMessageAt: string | null;
   class: string;
   messageCount: number;

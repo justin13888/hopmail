@@ -292,6 +292,7 @@ mod tests {
             sealed_target: None,
             account_public,
             admin: false,
+            chosen_alias_limit: 10,
             created_at: 0,
         };
         let h = History::new(store.clone());

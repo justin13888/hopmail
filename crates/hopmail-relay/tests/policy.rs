@@ -83,6 +83,7 @@ require = {{ spf_domain = "fwd.example" }}
         sealed_target: None,
         account_public: None,
         admin: false,
+        chosen_alias_limit: 10,
         created_at: 0,
     };
     parts.aliases.ensure_user(user).await.unwrap();

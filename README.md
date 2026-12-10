@@ -291,6 +291,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `directory_key_file` | required | Key the alias directory is indexed by, so `state.redb` holds no addresses. Outside `data_dir`, on a secret mount; back it up apart from `data_dir`: without it every alias is unknown |
 | `pending_ttl` | `7d` | Unclaimed `pending` aliases are deleted after this |
 | `history_days` | `365` | Days of each user's history kept, counting only days with activity (and relay restarts), so `state.redb` holds no dates |
+| `chosen_alias_limit` | `10` | Addresses a new user may choose rather than have generated, deleted ones included. An admin changes it per user with `user set-limit` or in the web UI |
 | `default_target` | none | Mailbox for aliases whose owner has no target, and for `postmaster@` |
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
 | `seal.none` | `false` | Store plaintext instead |
@@ -391,6 +392,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `hopmail-relay directory-key --out FILE` | Make the directory key; never overwrites |
 | `hopmail-relay user add\|list\|remove` | Users (`--target`, `--admin`, `--no-admin`). `add` on an existing name updates it: `--target` re-seals its target, and the admin flag changes only with `--admin` or `--no-admin` |
 | `hopmail-relay user set-target ID TARGET\|--clear` | Set or clear any user's own target by id, `oidc:` users included; sign-in never overwrites it |
+| `hopmail-relay user set-limit ID N` | How many addresses a user may choose, deleted ones included (new users get `chosen_alias_limit`) |
 | `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state, by id or address. `list` shows ids, not addresses: the relay keeps those sealed to their owner |
 | `hopmail-relay token create\|list\|revoke` | API tokens |
 | `hopmail-relay status` | Spool fill and oldest message |

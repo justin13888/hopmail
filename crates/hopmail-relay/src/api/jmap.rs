@@ -10,7 +10,11 @@
 //! - State `paused` (refused with 450) exists besides the four standard ones.
 //! - Extra properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email`
 //!   on create (a chosen address instead of a generated one). `target` is admin-only and
-//!   write-only (it's sealed to the drain); `get` says only `hasTarget`.
+//!   write-only (it's sealed to the drain); `get` says only `hasTarget`. `chosen` (read-only)
+//!   says the address was chosen, so it counts toward the owner's limit.
+//! - Each user may choose only so many addresses, deleted ones included; past that, `create`
+//!   with `email` fails with `overQuota`. A taken address (deleted ones included) fails with
+//!   `alreadyExists`, and a domain that isn't served with `invalidProperties`.
 //! - `/set` `destroy` moves an alias to `deleted`; it's never removed, so the address is never
 //!   handed out again.
 //! - Result references (`#ids`) aren't supported.
@@ -174,6 +178,7 @@ fn masked(a: &Alias, admin: bool) -> Value {
         "url": null,
         "createdAt": rfc3339(a.created_at),
         "createdBy": a.created_by,
+        "chosen": a.chosen,
         "lastMessageAt": a.last_message_at.map(rfc3339),
         "class": a.class,
         "messageCount": a.message_count,
@@ -199,6 +204,7 @@ fn alias_set_error(e: &AliasError) -> Value {
         }
         AliasError::NotFound => set_error("notFound", e),
         AliasError::Exists(_) => set_error("alreadyExists", e),
+        AliasError::Limit(_) => set_error("overQuota", e),
         AliasError::Deleted | AliasError::Refused(_) => set_error("forbidden", e),
         AliasError::Domain(_)
         | AliasError::Invalid(_)

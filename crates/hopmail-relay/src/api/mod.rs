@@ -170,6 +170,7 @@ macro_rules! router {
                 ui::revoke_token,
                 ui::queue_status,
                 ui::list_users,
+                ui::set_chosen_alias_limit,
                 oidc::login,
                 oidc::callback,
                 oidc::logout,

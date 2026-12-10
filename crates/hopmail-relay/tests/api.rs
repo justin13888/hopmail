@@ -58,6 +58,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
         sealed_target: None,
         account_public: None,
         admin,
+        chosen_alias_limit: 10,
         created_at: 0,
     };
     parts.aliases.ensure_user(user).await.unwrap();
@@ -96,6 +97,17 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
 }
 
 impl Api {
+    async fn me(&self) -> Value {
+        let r = self
+            .client
+            .get("/api/ui/me")
+            .cookie(SESSION_COOKIE, &self.cookie)
+            .send()
+            .await;
+        r.assert_status(StatusCode::OK);
+        r.json()
+    }
+
     async fn jmap(&self, token: &str, calls: Value) -> Value {
         let r = self
             .client
@@ -264,6 +276,77 @@ async fn masked_email_lifecycle() {
 }
 
 #[tokio::test]
+async fn chosen_addresses_are_limited_and_never_reissued() {
+    let a = api(false).await;
+    let create =
+        |c: Value| json!([["MaskedEmail/set", {"accountId": a.account, "create": c}, "0"]]);
+    let r = a
+        .jmap(
+            &a.manage,
+            create(json!({"gone": {"email": "Gone@Example.net"}})),
+        )
+        .await;
+    let gone = &r[0][1]["created"]["gone"];
+    assert_eq!(gone["chosen"], true);
+    assert_eq!(gone["email"], "gone@example.net");
+    let gone = gone["id"].as_str().unwrap().to_owned();
+    a.jmap(
+        &a.manage,
+        json!([["MaskedEmail/set", {"accountId": a.account, "destroy": [gone]}, "0"]]),
+    )
+    .await;
+    // Deleted, but the address stays taken, for its owner too.
+    let r = a
+        .jmap(
+            &a.manage,
+            create(json!({"again": {"email": "gone@example.net"}})),
+        )
+        .await;
+    let refused = &r[0][1]["notCreated"]["again"];
+    assert_eq!(refused["type"], "alreadyExists");
+    assert!(
+        refused["description"]
+            .as_str()
+            .unwrap()
+            .contains("is taken")
+    );
+    let r = a
+        .jmap(
+            &a.manage,
+            create(json!({"far": {"email": "far@elsewhere.test"}})),
+        )
+        .await;
+    let refused = &r[0][1]["notCreated"]["far"];
+    assert_eq!(refused["type"], "invalidProperties");
+    assert!(
+        refused["description"]
+            .as_str()
+            .unwrap()
+            .contains("isn't served here")
+    );
+    // The default limit is 10, and the deleted one counts: nine more, then no more.
+    let many: serde_json::Map<String, Value> = (0..10)
+        .map(|i| {
+            (
+                format!("c{i}"),
+                json!({"email": format!("c{i}@example.org")}),
+            )
+        })
+        .collect();
+    let r = a.jmap(&a.manage, create(Value::Object(many))).await;
+    assert_eq!(r[0][1]["created"].as_object().unwrap().len(), 9);
+    let refused = r[0][1]["notCreated"].as_object().unwrap();
+    assert_eq!(refused.len(), 1);
+    let (_, why) = refused.iter().next().unwrap();
+    assert_eq!(why["type"], "overQuota");
+    assert!(why["description"].as_str().unwrap().contains("limit"));
+    // Generated addresses aren't limited.
+    let r = a.jmap(&a.manage, create(json!({"gen": {}}))).await;
+    assert_eq!(r[0][1]["created"]["gen"]["chosen"], false);
+    a.client.assert_conformance();
+}
+
+#[tokio::test]
 async fn mta_sts_policy() {
     let a = api(false).await;
     let r = a.client.get("/.well-known/mta-sts.txt").send().await;
@@ -340,6 +423,58 @@ async fn sessions_refuse_cross_site() {
         .send()
         .await
         .assert_status(StatusCode::FORBIDDEN);
+    a.client
+        .put("/api/ui/admin/users/local:me/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": 50}))
+        .send()
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    a.client.assert_conformance();
+}
+
+#[tokio::test]
+async fn an_admin_sets_a_users_chosen_alias_limit() {
+    let a = api(true).await;
+    assert_eq!(a.me().await["chosenAliasLimit"], 10);
+    a.jmap(&a.manage, json!([["MaskedEmail/set", {"accountId": a.account, "create": {"c": {"email": "c@example.org"}}}, "0"]])).await;
+    let r = a
+        .client
+        .put("/api/ui/admin/users/local:me/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": 1}))
+        .send()
+        .await;
+    r.assert_status(StatusCode::OK);
+    let u: Value = r.json();
+    assert_eq!(
+        (&u["chosenAliasLimit"], &u["chosenAliases"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(a.me().await["chosenAliasLimit"], 1);
+    let r = a
+        .client
+        .get("/api/ui/admin/users")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .send()
+        .await;
+    assert_eq!(r.json::<Value>()[0]["chosenAliases"], 1);
+    let r = a.jmap(&a.manage, json!([["MaskedEmail/set", {"accountId": a.account, "create": {"d": {"email": "d@example.org"}}}, "0"]])).await;
+    assert_eq!(r[0][1]["notCreated"]["d"]["type"], "overQuota");
+    a.client
+        .put("/api/ui/admin/users/local:nobody/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": 1}))
+        .send()
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    a.client
+        .put("/api/ui/admin/users/local:me/chosen-alias-limit")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"limit": -1}))
+        .send()
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
     a.client.assert_conformance();
 }
 
