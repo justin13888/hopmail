@@ -147,7 +147,7 @@ pub async fn issue_token(
         hopmail_core::id::random_token()
     );
     let token = Token {
-        id: ulid::Ulid::new().to_string()[18..].to_ascii_lowercase(),
+        id: ulid::Ulid::generate().to_string()[18..].to_ascii_lowercase(),
         owner: owner.to_owned(),
         scope,
         name: name.to_owned(),

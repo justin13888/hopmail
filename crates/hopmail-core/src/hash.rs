@@ -3,7 +3,7 @@
 //! An HMAC-SHA-256 under a per-instance secret, truncated to 128 bits and hex-encoded. Without the
 //! secret, a copy of the disk can't test a guessed address against the stored hashes.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 /// The secret that keys every address hash of one instance. Zeroed on drop.
@@ -60,7 +60,7 @@ impl HashKey {
     /// correlate). Addresses are lowercased first, matching the directory's case-insensitivity.
     pub fn hash(&self, purpose: &str, value: &str) -> String {
         let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");
+            <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0).expect("HMAC takes any key length");
         mac.update(purpose.as_bytes());
         mac.update(&[0]);
         mac.update(value.to_ascii_lowercase().as_bytes());

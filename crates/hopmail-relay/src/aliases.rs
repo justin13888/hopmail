@@ -21,7 +21,7 @@ pub fn generate_address(domain: &str) -> String {
     let pick =
         |rng: &mut rand::rngs::ThreadRng| *words.choose(rng).expect("the word list isn't empty");
     let (a, b, c) = (pick(&mut rng), pick(&mut rng), pick(&mut rng));
-    let n: u8 = rand::Rng::random_range(&mut rng, 10..100);
+    let n: u8 = rand::RngExt::random_range(&mut rng, 10..100);
     format!("{a}-{b}-{c}-{n}@{domain}")
 }
 
@@ -372,7 +372,7 @@ impl Aliases {
                 None => None,
             };
             let mut alias = Alias {
-                id: ulid::Ulid::new().to_string(),
+                id: ulid::Ulid::generate().to_string(),
                 sealed_email,
                 email,
                 owner: owner.to_owned(),

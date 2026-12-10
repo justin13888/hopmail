@@ -1189,7 +1189,7 @@ mod tests {
 
     pub(crate) fn alias(email: &str, owner: &str) -> Alias {
         Alias {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             email: email.into(),
             sealed_email: None,
             owner: owner.into(),

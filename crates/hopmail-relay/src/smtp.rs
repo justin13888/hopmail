@@ -86,7 +86,7 @@ pub async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
                     let ctx = Arc::clone(&ctx);
-                    let span = tracing::info_span!("session", session = %ulid::Ulid::new(), peer = %peer.ip());
+                    let span = tracing::info_span!("session", session = %ulid::Ulid::generate(), peer = %peer.ip());
                     let stop = shutdown.clone();
                     tasks.spawn(async move { connection(ctx, stream, peer, stop).await }.instrument(span));
                 }
