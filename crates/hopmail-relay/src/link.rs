@@ -72,6 +72,8 @@ impl Link {
 
     /// Hands a sealed message to the drain and waits up to `handoff_timeout` for `durable`.
     /// `Err` names why not, for `hopmail_relay_spills_total{reason}`; the caller spills it.
+    ///
+    /// Logs the start and the outcome at info, within the caller's `message` span.
     pub async fn hand_over(
         &self,
         id: MessageId,
@@ -81,6 +83,7 @@ impl Link {
         let Some(conn) = self.current.borrow().clone() else {
             return Err("link_down");
         };
+        info!(size = sealed.len(), "handing over to the drain");
         let start = std::time::Instant::now();
         let res = tokio::time::timeout(
             self.cfg.handoff_timeout.get(),
@@ -93,23 +96,29 @@ impl Link {
             ),
         )
         .await;
-        self.metrics
-            .handoff_seconds
-            .observe(start.elapsed().as_secs_f64());
+        let elapsed = start.elapsed();
+        self.metrics.handoff_seconds.observe(elapsed.as_secs_f64());
         match res {
             Ok(Ok(v)) if v.outcome == Outcome::Durable => {
                 inc(&self.metrics.handoff, &[("result", "durable")]);
+                info!(?elapsed, "the drain has it");
                 Ok(())
             }
             Ok(Ok(v)) => {
-                debug!(outcome = ?v.outcome, detail = %v.detail, "the drain didn't take it at once");
+                info!(?elapsed, outcome = ?v.outcome, detail = %v.detail, "the drain didn't take it at once");
                 Err("deferred")
             }
             Ok(Err(e)) => {
-                debug!(error = %e, "handing over failed");
+                info!(?elapsed, error = %e, "handing over failed");
                 Err("link_error")
             }
-            Err(_) => Err("timeout"),
+            Err(_) => {
+                info!(
+                    ?elapsed,
+                    "the drain didn't answer within relay.link.handoff_timeout"
+                );
+                Err("timeout")
+            }
         }
     }
 }

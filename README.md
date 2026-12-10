@@ -352,7 +352,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 
 | Key | Default | |
 | --- | --- | --- |
-| `data_dir` | required | Custody: `custody/` (sealed files) and `custody.redb`. Must be a filesystem where fsync means durable |
+| `data_dir` | required | Custody: `custody/` (sealed files) and `custody.redb`; `hash.key`, the drain's own key behind the hashed recipients in its logs. Must be a filesystem where fsync means durable |
 | `identities` | required | Files of `AGE-SECRET-KEY-PQ-1…` keys |
 | `expect_stanzas` | required | Recipients every message is sealed to, e.g. `2`, or `[2, 3]` during a rotation; see [pinning](#sealing-and-keys) |
 | `seal_recipients` | unset | The relay's `seal.recipients` (`age1pq1…` or files), which the drain seals stored targets and notes to again when the relay's keys change. Unset, it refuses; see [stored fields](#sealing-and-keys) |
