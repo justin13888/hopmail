@@ -77,7 +77,7 @@ toml = "1"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt", "ansi"] }
-ulid = { version = "1", features = ["serde"] }
+ulid = { version = "3", features = ["serde"] }
 zeroize = { version = "1.8", features = ["std", "zeroize_derive"] }
 
 [workspace.lints.rust]
