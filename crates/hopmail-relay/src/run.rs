@@ -81,7 +81,7 @@ pub fn open(cfg: &RelayConfig, registry: &mut Registry) -> Result<Parts, String>
     if let Some(t) = &cfg.tls {
         check_networks(&t.exempt).map_err(|e| format!("relay.tls.exempt: {e}"))?;
     }
-    std::fs::create_dir_all(&cfg.data_dir)
+    hopmail_core::cli::create_private_dir(&cfg.data_dir)
         .map_err(|e| format!("creating {}: {e}", cfg.data_dir.display()))?;
     let seal = if cfg.seal.none {
         warn!("relay.seal.none is set: messages are stored as plaintext");

@@ -161,7 +161,7 @@ impl Custody {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join("custody");
         let tmp = dir.join("tmp");
-        std::fs::create_dir_all(&tmp)?;
+        hopmail_core::cli::create_private_dir(&tmp)?;
         for e in std::fs::read_dir(&tmp)? {
             std::fs::remove_file(e?.path())?;
         }
@@ -279,12 +279,11 @@ impl Custody {
             return Ok(());
         }
         let tmp = self.tmp.join(id);
-        let mut f = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .await?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp).await?;
         f.write_all(sealed).await?;
         f.flush().await?;
         f.sync_all().await?;
@@ -496,6 +495,19 @@ mod tests {
         assert_eq!(c.usage().unwrap().messages, 0);
         assert!(!dir.path().join("custody/01D.hop").exists());
         assert!(!dir.path().join("custody/tmp/01C").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custody_files_and_directories_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let c = Custody::open(dir.path()).unwrap();
+        c.receive("01A", None, b"sealed").await.unwrap();
+        assert_eq!(mode(&dir.path().join("custody")), 0o700);
+        assert_eq!(mode(&dir.path().join("custody/tmp")), 0o700);
+        assert_eq!(mode(&dir.path().join("custody/01A.hop")), 0o600);
     }
 
     #[tokio::test]

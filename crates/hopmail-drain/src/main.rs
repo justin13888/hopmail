@@ -67,6 +67,7 @@ enum ConfigCmd {
 }
 
 fn main() -> ExitCode {
+    hopmail_core::cli::owner_only_umask();
     if let Err(e) = hopmail_core::harden::process() {
         hopmail_core::cli::err("hopmail-drain", &e);
         return ExitCode::FAILURE;
@@ -127,7 +128,7 @@ fn serve(path: &Path, cfg: DrainFile, verbosity: i8) -> Result<(), String> {
         hopmail_core::memory::cgroup_limit(),
     );
     // The sandbox only grants paths that exist.
-    std::fs::create_dir_all(&d.data_dir)
+    hopmail_core::cli::create_private_dir(&d.data_dir)
         .map_err(|e| format!("drain.data_dir {}: {e}", d.data_dir.display()))?;
     // Before the runtime starts any thread, so every thread is inside the sandbox.
     let sandbox = match cfg
