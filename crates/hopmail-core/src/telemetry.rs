@@ -6,12 +6,25 @@
 //! message text. Addresses never appear; they're logged as keyed hashes.
 
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use tracing_subscriber::{EnvFilter, Layer};
 
-use crate::config::{LogConfig, LogFormat, TelemetryConfig};
+use crate::config::{LogConfig, LogFormat, RefusalLevel, TelemetryConfig};
+
+/// Whether `log.refusals` is `debug`; set once by [`init`].
+static REFUSALS_AT_DEBUG: AtomicBool = AtomicBool::new(false);
+
+/// The level SMTP refusals are logged at (`log.refusals`): `info` until [`init`] says otherwise.
+pub fn refusal_level() -> RefusalLevel {
+    if REFUSALS_AT_DEBUG.load(Ordering::Relaxed) {
+        RefusalLevel::Debug
+    } else {
+        RefusalLevel::Info
+    }
+}
 
 /// Stable values of the `kind` field on warnings and errors. Alert on these.
 pub mod kind {
@@ -97,6 +110,7 @@ pub fn init(
     service: &str,
 ) -> Result<Guard, String> {
     let filter = filter(log, verbosity)?;
+    REFUSALS_AT_DEBUG.store(log.refusals == RefusalLevel::Debug, Ordering::Relaxed);
     let fmt = match log.format {
         LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()

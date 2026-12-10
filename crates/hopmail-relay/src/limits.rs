@@ -1,5 +1,5 @@
 //! In-memory limits: sessions per source, new-session rate per source, unknown-recipient
-//! counts per source, and per-alias message rates. Lost on restart, which only resets the windows.
+//! counts per source, refusal log lines per source, and per-alias message rates. Lost on restart, which only resets the windows.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -56,6 +56,14 @@ struct State {
     connects: HashMap<Source, Window>,
     unknown: HashMap<Source, Window>,
     alias_rates: HashMap<String, Window>,
+    refusal_logs: HashMap<Source, LogBudget>,
+}
+
+/// Refusal log lines from one source in the current window, and those left out.
+#[derive(Debug, Default)]
+struct LogBudget {
+    window: Window,
+    suppressed: u32,
 }
 
 /// The limits, shared by every session.
@@ -118,6 +126,9 @@ impl Drop for Slot {
 }
 
 const UNKNOWN_WINDOW: Duration = Duration::from_secs(3_600);
+/// Refusals logged per source per [`REFUSAL_LOG_WINDOW`]; the rest are only counted.
+const REFUSAL_LOGS: u32 = 10;
+const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(60);
 
 impl Limiter {
     /// From the configured limits.
@@ -162,6 +173,9 @@ impl Limiter {
             let per = self.per_source_rate.per;
             s.connects.retain(|_, w| w.current(now, per) > 0);
             s.unknown.retain(|_, w| w.current(now, UNKNOWN_WINDOW) > 0);
+            // A forgotten source loses its count of unlogged refusals; the metric still has them.
+            s.refusal_logs
+                .retain(|_, b| b.window.current(now, REFUSAL_LOG_WINDOW) > 0);
         }
         Ok(Slot {
             limiter: self.clone(),
@@ -184,6 +198,20 @@ impl Limiter {
             Some(Duration::from_secs(u64::from(n - self.max_unknown).min(10)))
         } else {
             Some(Duration::ZERO)
+        }
+    }
+
+    /// Counts a refusal to log for `source`, so a flood can't fill the log. Returns `None` when
+    /// this source is over its budget (ten a minute), or how many of its refusals went unlogged
+    /// since the last line that was logged.
+    pub fn refusal_log(&self, source: Source) -> Option<u32> {
+        let mut s = self.state.lock().expect("limiter lock is never poisoned");
+        let budget = s.refusal_logs.entry(source).or_default();
+        if budget.window.hit(Instant::now(), REFUSAL_LOG_WINDOW) > REFUSAL_LOGS {
+            budget.suppressed = budget.suppressed.saturating_add(1);
+            None
+        } else {
+            Some(std::mem::take(&mut budget.suppressed))
         }
     }
 
@@ -307,6 +335,29 @@ mod tests {
         assert_eq!(l.unknown_recipient(s), Some(Duration::from_secs(1)));
         assert_eq!(l.unknown_recipient(s), None);
         assert_eq!(l.connect(s).unwrap_err(), ConnectRefusal::SourceBlocked);
+    }
+
+    #[test]
+    fn refusal_logs_are_limited_per_source() {
+        let l = Limiter::new(&Limits::default());
+        let s = Source::of(ip("192.0.2.3"));
+        for _ in 0..REFUSAL_LOGS {
+            assert_eq!(l.refusal_log(s), Some(0));
+        }
+        assert_eq!(l.refusal_log(s), None);
+        assert_eq!(l.refusal_log(s), None);
+        assert_eq!(l.refusal_log(Source::of(ip("192.0.2.4"))), Some(0));
+        // The next window's first line says how many were left out.
+        l.state
+            .lock()
+            .unwrap()
+            .refusal_logs
+            .get_mut(&s)
+            .unwrap()
+            .window
+            .start = Instant::now().checked_sub(REFUSAL_LOG_WINDOW);
+        assert_eq!(l.refusal_log(s), Some(2));
+        assert_eq!(l.refusal_log(s), Some(0));
     }
 
     #[test]

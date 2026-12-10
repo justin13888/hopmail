@@ -3,6 +3,7 @@
 [log]
 level = "info"
 format = "json"
+refusals = "info"
 
 [telemetry]
 listen = "[::]:9090"

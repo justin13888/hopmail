@@ -116,7 +116,7 @@ The relay keeps an alias's address only sealed to its owner's **account key**, a
 A forwarding service sends everything to one destination you give it. Make that destination an alias of a `handoff` class, used for nothing else. Only the forwarder may then deliver to it:
 
 - the session must authenticate as the forwarder: SPF passing for its domain, or a valid DKIM signature from it (`[[relay.class]] require`), checked live, never against a copied IP list;
-- anything else is refused with `550`, so knowing the destination isn't enough to inject mail;
+- anything else is refused with `550`, so knowing the destination isn't enough to inject mail. The `refused` log line with `reason` `handoff` says what the sender did present (`spf`, `spf_domain`, and at DATA `dkim_pass`), which is what `require` should name;
 - the original sender's DKIM is verified again where it survived forwarding. The result goes inside the seal and arrives in `Authentication-Results` and `X-Hopmail-Handoff`, so the mail server can tell "authenticated original" from "vouched for by the forwarder only".
 
 Which forwarded alias a message arrived on is only as reliable as the headers the forwarder adds. DuckDuckGo doesn't document them; *to be measured* from real forwarded mail.
@@ -267,6 +267,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | --- | --- | --- |
 | `log.level` | `info` | A `tracing` filter. Bare `debug`/`trace` apply to hopmail only. `RUST_LOG` and `-v`/`-q` override it |
 | `log.format` | `json` | `json` (one object per line) or `pretty` |
+| `log.refusals` | `info` | The level the relay logs SMTP refusals at: `info` or `debug`. At most ten lines a minute per source |
 | `telemetry.listen` | off | `/metrics`, `/healthz`, `/readyz`. Unauthenticated: keep it private |
 | `telemetry.otlp_endpoint` | off | OTLP/HTTP traces, e.g. `http://otel-collector:4318` |
 | `telemetry.otlp_sample_ratio` | `1.0` | Fraction of traces kept |
@@ -397,7 +398,7 @@ The user, alias, token and status commands talk to the running relay through `da
 
 ## Operations
 
-**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`, `memory`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
+**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`, `memory`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. Each SMTP refusal is a `refused` line with its `stage`, `code` and `reason` (`log.refusals`); `suppressed` counts the ones left out while a source was over its budget. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
 
 **Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the relay fails when the spool isn't writable (a full spool stays ready: senders get `452`, and the link that empties it stays up).
 
