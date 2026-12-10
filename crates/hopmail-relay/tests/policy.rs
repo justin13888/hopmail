@@ -19,6 +19,7 @@ struct Queue {
     spool: Spool,
     /// The key recipients are hashed with in logs.
     hash: hopmail_core::hash::HashKey,
+    metrics: hopmail_relay::metrics::RelayMetrics,
     _stop: watch::Sender<bool>,
     _dir: tempfile::TempDir,
 }
@@ -101,6 +102,7 @@ require = {{ spf_domain = "fwd.example" }}
         parts.aliases.create("local:me", req).await.unwrap();
     }
     let spool = parts.spool.clone();
+    let metrics = parts.metrics.clone();
     let (stop_tx, stop) = watch::channel(false);
     let deps = hopmail_relay::run::Deps {
         verify: Arc::new(verify),
@@ -116,6 +118,7 @@ require = {{ spf_domain = "fwd.example" }}
         port,
         spool,
         hash,
+        metrics,
         _stop: stop_tx,
         _dir: dir,
     }
@@ -206,6 +209,35 @@ async fn accepts_and_spools() {
     assert_eq!(spill[0]["span"]["msg"], id);
     let spooled = logs.with_message("spooled");
     assert_eq!(spooled[0]["span"]["msg"], id);
+}
+
+#[tokio::test]
+async fn sessions_are_counted_once_at_their_first_accepted_mail() {
+    let q = start("", Offline::default()).await;
+    let plaintext = || {
+        let labels = vec![("tls", "none".to_owned()), ("group", "none".to_owned())];
+        q.metrics.sessions.get(&labels).map_or(0, |c| c.get())
+    };
+
+    // A session that never gets as far as an accepted MAIL isn't counted.
+    let mut c = Client::connect(&q).await;
+    assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("503"));
+    assert!(c.cmd("QUIT").await.starts_with("221"));
+    assert_eq!(plaintext(), 0);
+
+    // One that sends two messages counts once.
+    let mut c = Client::connect(&q).await;
+    assert!(
+        c.send("a@shop.test", "shop@example.org", MSG)
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        c.send("a@shop.test", "shop@example.org", MSG)
+            .await
+            .starts_with("250")
+    );
+    assert_eq!(plaintext(), 1);
 }
 
 #[tokio::test]

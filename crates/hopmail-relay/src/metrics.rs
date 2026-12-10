@@ -34,6 +34,10 @@ pub struct RelayMetrics {
     pub auth: Counters,
     /// `hopmail_relay_smtp_tls_total{version}`: `none` for sessions that never started TLS.
     pub tls: Counters,
+    /// `hopmail_relay_sessions_total{tls,group}`: sessions by TLS version (`1.2`, `1.3`) and
+    /// key-exchange group as rustls names it, counted at a session's first accepted MAIL;
+    /// `none` for both when the session is plaintext.
+    pub sessions: Counters,
     /// `hopmail_relay_spool_bytes`.
     pub queue_bytes: Gauge,
     /// `hopmail_relay_spool_messages`.
@@ -77,6 +81,7 @@ impl RelayMetrics {
             message_size: Histogram::new([4e3, 16e3, 64e3, 256e3, 1e6, 4e6, 16e6, 64e6]),
             auth: Counters::default(),
             tls: Counters::default(),
+            sessions: Counters::default(),
             queue_bytes: Gauge::default(),
             queue_messages: Gauge::default(),
             queue_max_bytes: Gauge::default(),
@@ -128,6 +133,11 @@ impl RelayMetrics {
             "hopmail_relay_smtp_tls",
             "SMTP sessions by TLS version",
             m.tls.clone(),
+        );
+        r.register(
+            "hopmail_relay_sessions",
+            "SMTP sessions that got as far as an accepted MAIL, by TLS version and key-exchange group",
+            m.sessions.clone(),
         );
         r.register(
             "hopmail_relay_spool_bytes",
