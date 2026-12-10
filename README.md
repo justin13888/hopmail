@@ -172,6 +172,7 @@ The relay host is semi-trusted: assume its provider can read its disk and memory
 | --- | --- | --- |
 | Someone who copies the disk or backups | See how many aliases each user has, in which states; with the directory key too, test whether a guessed address is an alias. Sizes and counts of spooled messages, and when they arrived (to the minute in hopmail's records, exactly in the files' inode ctime, which no filesystem lets a process set: put `data_dir` on an encrypted filesystem) | Read any message, header, alias note or target; tell who a spooled message is for |
 | Root on the running relay host | Read mail as it arrives, and see which alias it's for; read the day's history; drop, delay or forge mail; add aliases; serve a web UI that takes an account key the next time it's unlocked | Read mail already spooled, or earlier days' history; seal to an extra key unnoticed; reach the private site through the drain |
+| Another unprivileged user on the relay or drain host | See that `data_dir` exists | Read anything in it: both binaries create its files 0600 and its directories 0700, whatever the umask |
 | A network attacker on port 25 | Strip STARTTLS from a sender that doesn't require it (that sender is then refused with `530`); see that mail flows | Read or alter mail sent with TLS |
 | A forwarding service | Read the mail it forwards | Inject mail to `direct` aliases as anyone but itself |
 
@@ -420,7 +421,7 @@ The user, alias, token and status commands talk to the running relay through `da
 
 The charts' `prometheusRule` installs the first six, and `hopmail_relay_link_up == 0` for 15m. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
 
-**Backups**: the relay's spool and the drain's custody are ciphertext and safe to back up anywhere; the relay's `state.redb` holds aliases (keyed by `directory_key_file`, without their addresses), users and token hashes, and `hash.key` the key behind the hashed recipients in logs. Back up the directory key separately: it's what makes the aliases findable, and what a stolen backup lacks. The recovery key belongs offline.
+**Backups**: the relay's spool and the drain's custody are ciphertext and safe to back up anywhere; the relay's `state.redb` holds aliases (keyed by `directory_key_file`, without their addresses), users and token hashes, and `hash.key` the key behind the hashed recipients in logs. Back up the directory key separately: it's what makes the aliases findable, and what a stolen backup lacks. The recovery key belongs offline. Everything the binaries create is owner-only (files 0600, directories 0700); they don't change the modes of what already exists, so `chmod -R go= DATA_DIR` a tree created by an earlier version, and restore backups the same way.
 
 **Outbound connections**: the relay makes DNS queries and connects to the OIDC provider. It never sends mail, and never connects to the drain; the drain dials it.
 
