@@ -259,6 +259,8 @@ async fn masked_email_lifecycle() {
     assert_eq!(r[1][1]["created"], json!([]));
     assert_eq!(r[2][1]["ids"], json!([two.clone()]));
     assert_eq!(r[3][1]["list"][0]["state"], "paused");
+    assert_eq!(r[3][1]["list"][0]["pendingCount"], 0);
+    assert!(r[3][1]["list"][0]["pendingSince"].is_string());
     assert_eq!(r[3][1]["notFound"], json!(["nope"]));
 
     // A deleted alias stays deleted.

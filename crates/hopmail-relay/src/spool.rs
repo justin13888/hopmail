@@ -53,17 +53,28 @@ pub enum Admission {
     SenderShare,
 }
 
-/// Spool totals, and each recipient's and sending domain's share. The shares are kept in memory
-/// only, so the disk doesn't link messages to recipients; after a restart they count from zero.
+/// Spool totals, each recipient's and sending domain's share, and each alias's pending count. The
+/// shares and counts are kept in memory only, so the disk doesn't link messages to recipients;
+/// after a restart they count from zero.
 #[derive(Debug, Default)]
 struct Stats {
     bytes: u64,
     messages: u64,
     per_rcpt: HashMap<String, u64>,
     per_sender: HashMap<String, u64>,
+    /// Messages spooled since start and not yet acked, by alias id.
+    per_alias: HashMap<String, u64>,
     /// Who each message spooled since start counts against.
-    shares: HashMap<MessageId, (Vec<String>, String)>,
+    shares: HashMap<MessageId, Share>,
     refusing: bool,
+}
+
+/// Who one spooled message counts against.
+#[derive(Debug)]
+struct Share {
+    rcpts: Vec<String>,
+    sender: String,
+    aliases: Vec<String>,
 }
 
 fn sub_share(m: &mut HashMap<String, u64>, k: &str, size: u64) {
@@ -81,22 +92,28 @@ impl Stats {
         self.messages += 1;
     }
 
-    fn add_shares(&mut self, id: MessageId, size: u64, rcpts: Vec<String>, sender: String) {
-        for h in &rcpts {
+    fn add_shares(&mut self, id: MessageId, size: u64, share: Share) {
+        for h in &share.rcpts {
             *self.per_rcpt.entry(h.clone()).or_default() += size;
         }
-        *self.per_sender.entry(sender.clone()).or_default() += size;
-        self.shares.insert(id, (rcpts, sender));
+        *self.per_sender.entry(share.sender.clone()).or_default() += size;
+        for a in &share.aliases {
+            *self.per_alias.entry(a.clone()).or_default() += 1;
+        }
+        self.shares.insert(id, share);
     }
 
     fn sub(&mut self, id: MessageId, size: u64) {
         self.bytes = self.bytes.saturating_sub(size);
         self.messages = self.messages.saturating_sub(1);
-        if let Some((rcpts, sender)) = self.shares.remove(&id) {
-            for h in &rcpts {
+        if let Some(share) = self.shares.remove(&id) {
+            for h in &share.rcpts {
                 sub_share(&mut self.per_rcpt, h, size);
             }
-            sub_share(&mut self.per_sender, &sender, size);
+            sub_share(&mut self.per_sender, &share.sender, size);
+            for a in &share.aliases {
+                sub_share(&mut self.per_alias, a, 1);
+            }
         }
     }
 }
@@ -136,6 +153,8 @@ pub struct Spool {
     ledger: Arc<Ledger>,
     /// Bytes drafts have written to `tmp/`.
     drafting: Arc<AtomicU64>,
+    /// When the spool was opened: pending counts start here.
+    since: Millis,
 }
 
 /// The memory drafts may hold, all together.
@@ -321,6 +340,7 @@ impl Spool {
             }),
             ledger,
             drafting: Arc::new(AtomicU64::new(0)),
+            since: now_ms(),
         };
         this.update_refusing();
         Ok(this)
@@ -361,17 +381,25 @@ impl Spool {
     }
 
     /// Makes a draft durable and indexes it under `seq`. On success the relay may answer 250;
-    /// on failure `seq` is voided.
+    /// on failure `seq` is voided. The message counts as pending for each of `alias_ids` (once
+    /// each) until [`Self::remove`].
     pub async fn commit(
         &self,
         draft: Draft,
         seq: Seq,
         rcpt_hashes: Vec<String>,
         sender_domain_hash: String,
+        alias_ids: Vec<String>,
     ) -> Result<MessageId, SpoolError> {
-        let r = self
-            .commit_inner(draft, seq, rcpt_hashes, sender_domain_hash)
-            .await;
+        let mut aliases = alias_ids;
+        aliases.sort_unstable();
+        aliases.dedup();
+        let share = Share {
+            rcpts: rcpt_hashes,
+            sender: sender_domain_hash,
+            aliases,
+        };
+        let r = self.commit_inner(draft, seq, share).await;
         if r.is_err() {
             self.ledger.void(seq).await;
         }
@@ -382,8 +410,7 @@ impl Spool {
         &self,
         mut draft: Draft,
         seq: Seq,
-        rcpt_hashes: Vec<String>,
-        sender_domain_hash: String,
+        share: Share,
     ) -> Result<MessageId, SpoolError> {
         if matches!(draft.body, Body::Memory(_)) {
             draft.move_to_file().await?;
@@ -422,7 +449,7 @@ impl Spool {
         {
             let mut s = self.stats.lock().expect("stats lock is never poisoned");
             s.add(q.size);
-            s.add_shares(id, q.size, rcpt_hashes, sender_domain_hash);
+            s.add_shares(id, q.size, share);
         }
         self.update_refusing();
         self.added.notify_one();
@@ -533,6 +560,19 @@ impl Spool {
         Admission::Ok
     }
 
+    /// Messages for `alias_id` spooled since [`Self::pending_since`] and not yet acked by the
+    /// drain. Messages already spooled when the relay started aren't counted: the disk doesn't
+    /// say whose they are.
+    pub fn pending(&self, alias_id: &str) -> u64 {
+        let s = self.stats.lock().expect("stats lock is never poisoned");
+        s.per_alias.get(alias_id).copied().unwrap_or(0)
+    }
+
+    /// When pending counts started: the spool's opening.
+    pub fn pending_since(&self) -> Millis {
+        self.since
+    }
+
     /// Current usage.
     pub fn usage(&self) -> Usage {
         let s = self.stats.lock().expect("stats lock is never poisoned");
@@ -600,9 +640,37 @@ mod tests {
         let mut d = s.begin();
         d.write(&vec![b'x'; bytes]).await.unwrap();
         let seq = s.ledger().assign();
-        s.commit(d, seq, vec![rcpt.into()], sender.into())
+        s.commit(d, seq, vec![rcpt.into()], sender.into(), vec![])
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pending_counts_each_alias_once_until_acked() {
+        let (_dir, s) = spool(Limits::default());
+        let before = now_ms();
+        let commit = |aliases: Vec<String>| {
+            let s = s.clone();
+            async move {
+                let mut d = s.begin();
+                d.write(b"sealed").await.unwrap();
+                let seq = s.ledger().assign();
+                s.commit(d, seq, vec![], String::new(), aliases)
+                    .await
+                    .unwrap()
+            }
+        };
+        let a = commit(vec!["al1".into(), "al2".into(), "al1".into()]).await;
+        let b = commit(vec!["al1".into()]).await;
+        assert_eq!(s.pending("al1"), 2, "counted once per message");
+        assert_eq!(s.pending("al2"), 1);
+        assert_eq!(s.pending("other"), 0);
+        assert!(s.pending_since() <= before);
+        s.remove(a).await.unwrap();
+        assert_eq!(s.pending("al1"), 1);
+        assert_eq!(s.pending("al2"), 0);
+        s.remove(b).await.unwrap();
+        assert!(s.stats.lock().unwrap().per_alias.is_empty());
     }
 
     #[tokio::test]
@@ -653,13 +721,19 @@ mod tests {
         d.write(b"sealed").await.unwrap();
         let seq = s.ledger().assign();
         let id = s
-            .commit(d, seq, vec!["rcpt-hash".into()], "sender-hash".into())
+            .commit(
+                d,
+                seq,
+                vec!["rcpt-hash".into()],
+                "sender-hash".into(),
+                vec!["alias-id".into()],
+            )
             .await
             .unwrap();
         let (_, q) = s.store().all_queued().unwrap().pop().unwrap();
         assert_eq!(q.arrived_at % 60_000, 0);
         let row = serde_json::to_string(&q).unwrap();
-        assert!(!row.contains("hash"), "{row}");
+        assert!(!row.contains("hash") && !row.contains("alias"), "{row}");
         let mtime = std::fs::metadata(s.path_of(id))
             .unwrap()
             .modified()
@@ -700,7 +774,10 @@ mod tests {
         assert!(dir.path().join(format!("spool/tmp/{}", big.id())).exists());
 
         let seq = s.ledger().assign();
-        let id = s.commit(big, seq, vec![], String::new()).await.unwrap();
+        let id = s
+            .commit(big, seq, vec![], String::new(), vec![])
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(s.path_of(id)).unwrap().len(), 1_100);
         small.abort().await;
         assert_eq!(s.inflight_memory(), 0, "freed on abort");

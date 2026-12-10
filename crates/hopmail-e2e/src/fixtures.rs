@@ -217,7 +217,7 @@ pub async fn generate(out: &Path, seed: u64) -> Result<Expect, String> {
         draft.write(&sealed).await.map_err(err)?;
         let seq = spool.ledger().assign();
         spool
-            .commit(draft, seq, vec![], String::new())
+            .commit(draft, seq, vec![], String::new(), vec![])
             .await
             .map_err(err)?;
         expect.spooled += 1;

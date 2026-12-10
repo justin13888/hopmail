@@ -1251,10 +1251,17 @@ impl Session {
                     }
                 }
             }
+            // Pending for the same aliases `accepted` counts a delivery on.
+            let alias_ids = tx
+                .rcpts
+                .iter()
+                .filter(|r| !r.system)
+                .map(|r| r.alias_id.clone())
+                .collect();
             match self
                 .ctx
                 .spool
-                .commit(draft, seq, hashes, tx.sender_domain_hash.clone())
+                .commit(draft, seq, hashes, tx.sender_domain_hash.clone(), alias_ids)
                 .await
             {
                 Ok(id) => {
