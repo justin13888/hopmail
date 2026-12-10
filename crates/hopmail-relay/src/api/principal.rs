@@ -30,6 +30,10 @@ pub struct Principal {
     pub admin: bool,
     /// Which credential, for the owner's history: `token "<name>"` or `web session`.
     pub credential: String,
+    /// The caller is the web UI, signed in with the session cookie, rather than an API token.
+    /// A session can't create an alias until its user has an account key: the web UI has nowhere
+    /// to keep an address it was shown once, while a token client stores the address it gets.
+    pub session: bool,
 }
 
 /// An API token, as issued by `hopmail-relay token create` or the web UI.
@@ -97,6 +101,7 @@ impl<C: Sync> Authenticator<ApiToken, C> for Tokens {
             scope: token.scope,
             admin: false,
             credential: format!("token {:?}", token.name),
+            session: false,
         })
     }
 }
@@ -147,6 +152,7 @@ impl<C: Sync> Authenticator<SessionCookie, C> for Sessions {
             scope: Scope::Manage,
             admin: user.admin,
             credential: "web session".into(),
+            session: true,
         })
     }
 }

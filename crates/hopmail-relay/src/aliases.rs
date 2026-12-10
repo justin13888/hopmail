@@ -91,6 +91,10 @@ pub struct NewAlias {
     pub rate: Option<String>,
     /// Optional target override.
     pub target: Option<String>,
+    /// Refuse unless the owner has an account key, so the address is sealed to it and can be
+    /// shown again. Set for the web UI, which has nowhere else to keep the address; token
+    /// clients and the control socket leave it unset, since they keep the address they get.
+    pub require_account_key: bool,
 }
 
 /// A change to an alias. `None` leaves a field as it is.
@@ -304,6 +308,11 @@ impl Aliases {
             .store
             .run(move |s| Ok(s.user(&o)?.and_then(|u| u.account_public)))
             .await?;
+        if req.require_account_key && account.is_none() {
+            return Err(AliasError::Refused(
+                "set up an account key before creating an alias".into(),
+            ));
+        }
         for _ in 0..8 {
             let email = if let Some(e) = &req.email {
                 let (local, domain) = e
@@ -697,10 +706,22 @@ mod tests {
         al.ensure_user(user(None)).await.unwrap();
         let a = al.create("local:me", NewAlias::default()).await.unwrap();
         assert_eq!(a.sealed_email, None, "no key, so shown once only");
+        let web = || NewAlias {
+            require_account_key: true,
+            ..NewAlias::default()
+        };
+        assert!(
+            matches!(
+                al.create("local:me", web()).await,
+                Err(e @ AliasError::Refused(_))
+                    if e.to_string() == "set up an account key before creating an alias"
+            ),
+            "the web UI can't make an alias it has nowhere to keep"
+        );
         al.store()
             .put_user(&user(Some(kp.recipient.clone())))
             .unwrap();
-        let b = al.create("local:me", NewAlias::default()).await.unwrap();
+        let b = al.create("local:me", web()).await.unwrap();
         let sealed = b.sealed_email.unwrap();
         assert!(!sealed.contains(&b.email));
         let listed = al.store().aliases(Some("local:me")).unwrap();
