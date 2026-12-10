@@ -264,6 +264,7 @@ fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, Str
     let mut req = NewAlias {
         created_by: "jmap".into(),
         by: who.credential.clone(),
+        require_account_key: who.session,
         ..NewAlias::default()
     };
     for (k, v) in args {
@@ -693,6 +694,7 @@ mod tests {
             scope,
             admin: false,
             credential: "web session".into(),
+            session: true,
         }
     }
 
@@ -703,6 +705,18 @@ mod tests {
         assert_eq!(req.state, Some(AliasState::Enabled));
         assert_eq!(req.note.for_domain.as_deref(), Some("shop.test"));
         assert_eq!(req.email.as_deref(), Some("x@example.org"));
+        // The web UI needs an account key to create; a token client keeps the address itself.
+        assert!(req.require_account_key);
+        let token = Principal {
+            session: false,
+            credential: "token \"pm\"".into(),
+            ..who(Scope::Manage)
+        };
+        assert!(
+            !new_alias(args.as_object().unwrap(), &token)
+                .unwrap()
+                .require_account_key
+        );
         // A create token can't choose the address, and nobody but an admin the target.
         assert!(new_alias(args.as_object().unwrap(), &who(Scope::Create)).is_err());
         assert!(

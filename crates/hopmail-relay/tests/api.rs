@@ -600,6 +600,44 @@ async fn the_account_key_is_set_once_and_then_only_rewrapped() {
 }
 
 #[tokio::test]
+async fn the_web_ui_creates_aliases_only_once_it_has_an_account_key() {
+    let a = api(false).await;
+    let create = json!([["MaskedEmail/set", {"accountId": a.account, "create": {"c": {}}}, "0"]]);
+    let by_session = || async {
+        let r = a
+            .client
+            .post("/jmap/api/")
+            .cookie(SESSION_COOKIE, &a.cookie)
+            .json(&json!({"using": ["urn:ietf:params:jmap:core", "https://www.fastmail.com/dev/maskedemail"], "methodCalls": create}))
+            .send()
+            .await;
+        r.assert_status(StatusCode::OK);
+        r.json::<Value>()["methodResponses"].clone()
+    };
+    let r = by_session().await;
+    assert_eq!(r[0][1]["notCreated"]["c"]["type"], "forbidden", "{r}");
+    assert_eq!(
+        r[0][1]["notCreated"]["c"]["description"],
+        "set up an account key before creating an alias"
+    );
+    // A token client keeps the address it gets back, so it needs no account key.
+    let r = a.jmap(&a.manage, create.clone()).await;
+    assert!(r[0][1]["created"]["c"]["email"].is_string(), "{r}");
+
+    let kp = hopmail_core::seal::generate();
+    a.client
+        .put("/api/ui/account-key")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"public": kp.recipient, "passphrase": "w", "recovery": "r"}))
+        .send()
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    let r = by_session().await;
+    assert!(r[0][1]["created"]["c"]["email"].is_string(), "{r}");
+    a.client.assert_conformance();
+}
+
+#[tokio::test]
 async fn an_address_shown_once_is_kept_once_typed_back() {
     let a = api(false).await;
     let r = a
