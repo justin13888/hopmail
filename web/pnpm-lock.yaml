@@ -198,15 +198,15 @@ importers:
         specifier: ^0.17.0
         version: 0.17.0
       solid-js:
-        specifier: ^1.9.0
-        version: 1.9.20
+        specifier: ^2.0.4
+        version: 2.0.4
     devDependencies:
       '@biomejs/biome':
         specifier: ^2.6.0
         version: 2.6.9
       '@solidjs/testing-library':
         specifier: ^0.8.10
-        version: 0.8.10(solid-js@1.9.20)
+        version: 0.8.10(solid-js@2.0.4)
       jsdom:
         specifier: ^31.0.1
         version: 31.0.1(@noble/hashes@2.4.0)
@@ -221,7 +221,7 @@ importers:
         version: 8.4.1
       vite-plugin-solid:
         specifier: ^2.11.0
-        version: 2.11.17(solid-js@1.9.20)(supports-color@10.2.2)(vite@8.4.1)
+        version: 2.11.17(solid-js@2.0.4)(supports-color@10.2.2)(vite@8.4.1)
       vitest:
         specifier: ^5.1.2
         version: 5.1.2(jsdom@31.0.1(@noble/hashes@2.4.0))(vite@8.4.1)
@@ -551,6 +551,10 @@ packages:
   '@scure/base@2.4.0':
     resolution: {integrity: sha512-thZ1TuJwFwBblOhgsjDKvvGirBxNp+wSvY/DR6tJBJOTDhdAAcHJ8Vbr2eFnqaxeca4+t0i9KBf+uHYGWwZORg==}
 
+  '@solidjs/signals@2.0.4':
+    resolution: {integrity: sha512-U/Z0DOsoJO18Wsw/5piSrJhtj85nMOOD/ldn8ZP+CCA5RVcu4GDheNTOECOZwxCS+l7BVIzIakToJC91Q6lMXQ==}
+    engines: {node: '>=22.12.0'}
+
   '@solidjs/testing-library@0.8.10':
     resolution: {integrity: sha512-qdeuIerwyq7oQTIrrKvV0aL9aFeuwTd86VYD3afdq5HYEwoox1OBTJy4y8A3TFZr8oAR0nujYgCzY/8wgHGfeQ==}
     engines: {node: '>= 14'}
@@ -683,9 +687,6 @@ packages:
 
   convert-source-map@2.0.0:
     resolution: {integrity: sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg==}
-
-  csstype@3.2.4:
-    resolution: {integrity: sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==}
 
   data-urls@8.0.0:
     resolution: {integrity: sha512-JQUCCK+/CAGbGGx618PlFZMXH81Jtj7t73CHv9dd/zVWvxgGT2zLFRjnKb+Ng46GIwcy+f7f88qd4duqllK+WQ==}
@@ -1010,18 +1011,19 @@ packages:
     resolution: {integrity: sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==}
     hasBin: true
 
-  seroval-plugins@1.6.12:
-    resolution: {integrity: sha512-+reiwp/lYxiyctSrdvX7OQ1YLrcbWYgBiZrhSFL+V43b0/DGRLNVSDyZINbQe+tWplPOI2fw2dPrdv6hcc09kQ==}
-    engines: {node: '>=10'}
+  seroval-plugins@1.8.1:
+    resolution: {integrity: sha512-4sKSORDRE0pGQdOzaJidLHCHfAR1vQy4LgUe88Q3osb5pF/vbrrTnkSh6cJtjsoAFB6du+OeGzuiFiAz0hgGjg==}
+    engines: {node: '>=20'}
     peerDependencies:
-      seroval: ^1.0
+      seroval: ^1.8.0
 
-  seroval@1.6.12:
-    resolution: {integrity: sha512-CqbIVfk/7GL3ITwZI55lcPbpQbjHZ2DD5cUj4iH7E9YsCfHNJV1mx7yNp86Z84w5IpmkZZS/2s5vPOWmVWSdQg==}
-    engines: {node: '>=10'}
+  seroval@1.8.5:
+    resolution: {integrity: sha512-irQd4C+TzC1r9C1I7+O8mPwCW3FJPDqqRBCz/XamXfDu4M2cheeonpVjZeOD9T0hi7WeQez6J3g0TB1eo5SJjA==}
+    engines: {node: '>=20'}
 
-  solid-js@1.9.20:
-    resolution: {integrity: sha512-7zEbPxRU5/hHX8O/rYtQ34p/wq44w09gv0u4+myOW5Ode8unKhoG5FbcGlqRXKqqDuDW9yOJ1OXoHgUUl/1f3Q==}
+  solid-js@2.0.4:
+    resolution: {integrity: sha512-RaBVDtzYGgQEAcMa9QgyT8UdzOayFgXJ1w1/f8vz7aoeF5tQDZwrHLfM1PDTIuprb8RdMWFGZwwyKCXtXEUX0w==}
+    engines: {node: '>=22.12.0'}
 
   solid-refresh@0.6.3:
     resolution: {integrity: sha512-F3aPsX6hVw9ttm5LYlth8Q15x6MlI/J3Dn+o3EQyRTtTxidepSTwAYdozt01/YA+7ObcciagGEyXIopGZzQtbA==}
@@ -1507,10 +1509,12 @@ snapshots:
 
   '@scure/base@2.4.0': {}
 
-  '@solidjs/testing-library@0.8.10(solid-js@1.9.20)':
+  '@solidjs/signals@2.0.4': {}
+
+  '@solidjs/testing-library@0.8.10(solid-js@2.0.4)':
     dependencies:
       '@testing-library/dom': 10.4.2
-      solid-js: 1.9.20
+      solid-js: 2.0.4
 
   '@testing-library/dom@10.4.2':
     dependencies:
@@ -1599,12 +1603,12 @@ snapshots:
       html-entities: 2.3.3
       parse5: 7.3.0
 
-  babel-preset-solid@1.9.19(@babel/core@7.29.13(supports-color@10.2.2))(solid-js@1.9.20):
+  babel-preset-solid@1.9.19(@babel/core@7.29.13(supports-color@10.2.2))(solid-js@2.0.4):
     dependencies:
       '@babel/core': 7.29.13(supports-color@10.2.2)
       babel-plugin-jsx-dom-expressions: 0.40.14(@babel/core@7.29.13(supports-color@10.2.2))
     optionalDependencies:
-      solid-js: 1.9.20
+      solid-js: 2.0.4
 
   balanced-match@1.0.2: {}
 
@@ -1639,8 +1643,6 @@ snapshots:
   colorette@1.4.0: {}
 
   convert-source-map@2.0.0: {}
-
-  csstype@3.2.4: {}
 
   data-urls@8.0.0(@noble/hashes@2.4.0):
     dependencies:
@@ -1923,24 +1925,24 @@ snapshots:
 
   semver@6.3.2: {}
 
-  seroval-plugins@1.6.12(seroval@1.6.12):
+  seroval-plugins@1.8.1(seroval@1.8.5):
     dependencies:
-      seroval: 1.6.12
+      seroval: 1.8.5
 
-  seroval@1.6.12: {}
+  seroval@1.8.5: {}
 
-  solid-js@1.9.20:
+  solid-js@2.0.4:
     dependencies:
-      csstype: 3.2.4
-      seroval: 1.6.12
-      seroval-plugins: 1.6.12(seroval@1.6.12)
+      '@solidjs/signals': 2.0.4
+      seroval: 1.8.5
+      seroval-plugins: 1.8.1(seroval@1.8.5)
 
-  solid-refresh@0.6.3(solid-js@1.9.20)(supports-color@10.2.2):
+  solid-refresh@0.6.3(solid-js@2.0.4)(supports-color@10.2.2):
     dependencies:
       '@babel/generator': 7.29.15
       '@babel/helper-module-imports': 7.29.7(supports-color@10.2.2)
       '@babel/types': 7.29.15
-      solid-js: 1.9.20
+      solid-js: 2.0.4
     transitivePeerDependencies:
       - supports-color
 
@@ -1987,14 +1989,14 @@ snapshots:
 
   uri-js-replace@1.0.3: {}
 
-  vite-plugin-solid@2.11.17(solid-js@1.9.20)(supports-color@10.2.2)(vite@8.4.1):
+  vite-plugin-solid@2.11.17(solid-js@2.0.4)(supports-color@10.2.2)(vite@8.4.1):
     dependencies:
       '@babel/core': 7.29.13(supports-color@10.2.2)
       '@types/babel__core': 7.20.5
-      babel-preset-solid: 1.9.19(@babel/core@7.29.13(supports-color@10.2.2))(solid-js@1.9.20)
+      babel-preset-solid: 1.9.19(@babel/core@7.29.13(supports-color@10.2.2))(solid-js@2.0.4)
       merge-anything: 5.1.7
-      solid-js: 1.9.20
-      solid-refresh: 0.6.3(solid-js@1.9.20)(supports-color@10.2.2)
+      solid-js: 2.0.4
+      solid-refresh: 0.6.3(solid-js@2.0.4)(supports-color@10.2.2)
       vite: 8.4.1
       vitefu: 1.1.4(vite@8.4.1)
     transitivePeerDependencies:
