@@ -44,7 +44,12 @@ export interface MaskedEmail {
   chosen: boolean;
   lastMessageAt: string | null;
   class: string;
+  /** Messages accepted for it. */
   messageCount: number;
+  /** Of those, the ones the drain hasn't acked yet, counted since `pendingSince`. */
+  pendingCount: number;
+  /** When the relay started counting `pendingCount`: it counts in memory, from its start. */
+  pendingSince: string;
   expiresAt: string | null;
   maxMessages: number | null;
   rate: string | null;

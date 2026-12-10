@@ -50,6 +50,14 @@ export function Aliases(props: { me: Me }) {
     },
   );
   const address = (a: MaskedEmail) => a.email ?? opened()?.get(a.id) ?? null;
+  // The relay counts pending messages in memory, so only since it came online.
+  const pendingTitle = () => {
+    const since = aliases()?.[0]?.pendingSince;
+    return (
+      "Messages: accepted, and in parentheses those still pending delivery" +
+      (since ? `, counted since online at ${new Date(since).toLocaleString()}` : "")
+    );
+  };
 
   const shown = createMemo(() => {
     const q = query().trim().toLowerCase();
@@ -152,7 +160,9 @@ export function Aliases(props: { me: Me }) {
               <tr>
                 <th>Address</th>
                 <th>State</th>
-                <th class="num">Messages</th>
+                <th class="num" title={pendingTitle()}>
+                  Messages
+                </th>
                 <th>Last message</th>
                 <th>Created</th>
                 <th />
@@ -216,7 +226,15 @@ export function Aliases(props: { me: Me }) {
                         {a.state}
                       </span>
                     </td>
-                    <td class="num">{a.messageCount}</td>
+                    <td class="num">
+                      {a.messageCount}
+                      <Show when={a.pendingCount > 0}>
+                        {" "}
+                        <span class="muted" title={pendingTitle()}>
+                          ({a.pendingCount})
+                        </span>
+                      </Show>
+                    </td>
                     <td>{when(a.lastMessageAt)}</td>
                     <td title={`by ${a.createdBy}`}>{when(a.createdAt)}</td>
                     <td class="actions">
@@ -243,6 +261,7 @@ export function Aliases(props: { me: Me }) {
               </For>
             </tbody>
           </table>
+          <p class="muted small">{pendingTitle()}.</p>
         </Show>
       </Show>
     </section>
