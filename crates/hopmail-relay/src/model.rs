@@ -147,6 +147,11 @@ pub struct Alias {
     pub created_at: Millis,
     /// What created it: `bitwarden`, `jmap`, `web` or `cli`.
     pub created_by: String,
+    /// The address was chosen rather than generated, so it counts toward the owner's
+    /// [`User::chosen_alias_limit`] in every state, deleted included. False for aliases from
+    /// before the limit existed: which of those were chosen wasn't recorded.
+    #[serde(default)]
+    pub chosen: bool,
     /// Last accepted message.
     pub last_message_at: Option<Millis>,
     /// Refused with 550 after this time.

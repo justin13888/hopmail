@@ -287,6 +287,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 target,
                 created_by: "cli".into(),
                 by: "control socket".into(),
+                exempt_from_limit: true,
                 ..NewAlias::default()
             };
             aliases

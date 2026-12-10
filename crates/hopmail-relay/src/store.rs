@@ -139,6 +139,17 @@ pub enum PutKey {
     Different,
 }
 
+/// What [`Store::insert_alias_within`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inserted {
+    /// Stored.
+    Yes,
+    /// The address exists, in some state (deleted included).
+    Taken,
+    /// The owner already holds this many chosen aliases, their limit.
+    OverLimit(u32),
+}
+
 /// The open state database.
 #[derive(Clone)]
 pub struct Store {
@@ -510,13 +521,40 @@ impl Store {
     /// Inserts a new alias. Returns false (and changes nothing) if the address exists, in any
     /// state.
     pub fn insert_alias(&self, alias: &mut Alias) -> Result<bool> {
+        Ok(self.insert_alias_within(alias, false)? == Inserted::Yes)
+    }
+
+    /// Inserts a new alias, refusing (and changing nothing) if the address exists in any state,
+    /// or, with `limited`, if the alias is [`Alias::chosen`] and its owner already has
+    /// [`User::chosen_alias_limit`] chosen aliases, deleted ones included. The count and the
+    /// insert are one transaction, so concurrent creations can't pass the limit together. An
+    /// owner with no user record has a limit of 0.
+    pub fn insert_alias_within(&self, alias: &mut Alias, limited: bool) -> Result<Inserted> {
         alias.email = alias.email.to_ascii_lowercase();
         let key = self.key_of(&alias.email);
         let tx = self.db.begin_write()?;
         {
             let mut t = tx.open_table(ALIASES)?;
             if t.get(key.as_str())?.is_some() {
-                return Ok(false);
+                return Ok(Inserted::Taken);
+            }
+            if limited && alias.chosen {
+                let limit = tx
+                    .open_table(USERS)?
+                    .get(alias.owner.as_str())?
+                    .map(|v| dec::<User>(v.value()))
+                    .transpose()?
+                    .map_or(0, |u| u.chosen_alias_limit);
+                let mut held = 0_u64;
+                for r in t.iter()? {
+                    let a: Alias = dec(r?.1.value())?;
+                    if a.chosen && a.owner == alias.owner {
+                        held += 1;
+                    }
+                }
+                if held >= u64::from(limit) {
+                    return Ok(Inserted::OverLimit(limit));
+                }
             }
             let seq = next_seq(&tx)? + 1;
             alias.modseq = seq;
@@ -527,7 +565,36 @@ impl Store {
             tx.open_table(META)?.insert("modseq", seq)?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Inserted::Yes)
+    }
+
+    /// How many chosen aliases each user holds, deleted ones included.
+    pub fn chosen_counts(&self) -> Result<std::collections::HashMap<String, u64>> {
+        let tx = self.db.begin_read()?;
+        let mut out = std::collections::HashMap::new();
+        for r in tx.open_table(ALIASES)?.iter()? {
+            let a: Alias = dec(r?.1.value())?;
+            if a.chosen {
+                *out.entry(a.owner).or_default() += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sets a user's chosen-address limit. Returns the user, or `None` if there's no such user.
+    pub fn set_chosen_alias_limit(&self, id: &str, limit: u32) -> Result<Option<User>> {
+        let tx = self.db.begin_write()?;
+        let user = {
+            let mut users = tx.open_table(USERS)?;
+            let Some(mut u) = users.get(id)?.map(|v| dec::<User>(v.value())).transpose()? else {
+                return Ok(None);
+            };
+            u.chosen_alias_limit = limit;
+            users.insert(id, enc(&u)?.as_slice())?;
+            u
+        };
+        tx.commit()?;
+        Ok(Some(user))
     }
 
     /// Applies `f` to the alias with this address and saves it with a new modseq. Returns the
@@ -1121,6 +1188,7 @@ mod tests {
             state: AliasState::Pending,
             created_at: now_ms(),
             created_by: "cli".into(),
+            chosen: false,
             last_message_at: None,
             expires_at: None,
             max_messages: None,

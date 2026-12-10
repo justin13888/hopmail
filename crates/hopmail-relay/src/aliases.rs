@@ -8,7 +8,7 @@ use hopmail_core::seal::{Meta, Recipients};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Alias, AliasState, Millis, User, now_ms};
-use crate::store::{Store, StoreError};
+use crate::store::{Inserted, Store, StoreError};
 
 const WORDS: &str = include_str!("words.txt");
 
@@ -91,6 +91,9 @@ pub struct NewAlias {
     pub rate: Option<String>,
     /// Optional target override.
     pub target: Option<String>,
+    /// Lets a chosen `email` past the owner's [`User::chosen_alias_limit`] (it still counts
+    /// toward it). Only the control socket sets it: the admin's own tool.
+    pub exempt_from_limit: bool,
 }
 
 /// A change to an alias. `None` leaves a field as it is.
@@ -147,8 +150,13 @@ pub enum AliasError {
     #[error("domain `{0}` isn't served here")]
     Domain(String),
     /// The address exists (in any state, including deleted).
-    #[error("`{0}` already exists")]
+    #[error("`{0}` is taken: an address is never given out twice, even once it's deleted")]
     Exists(String),
+    /// The owner holds as many chosen addresses as their limit allows.
+    #[error(
+        "you've chosen {0} addresses, your limit; deleted ones count, since their addresses stay reserved"
+    )]
+    Limit(u32),
     /// Not a valid address.
     #[error("`{0}` isn't a valid address")]
     Invalid(String),
@@ -351,6 +359,7 @@ impl Aliases {
                 state: req.state.unwrap_or(AliasState::Pending),
                 created_at: now_ms(),
                 created_by: req.created_by.clone(),
+                chosen: explicit,
                 last_message_at: None,
                 expires_at: req.expires_at,
                 max_messages: req.max_messages,
@@ -361,11 +370,16 @@ impl Aliases {
                 modseq: 0,
                 created_seq: 0,
             };
-            let inserted = self
+            let limited = !req.exempt_from_limit;
+            let (inserted, alias) = self
                 .store
-                .run(move |s| Ok(s.insert_alias(&mut alias)?.then_some(alias)))
+                .run(move |s| Ok((s.insert_alias_within(&mut alias, limited)?, alias)))
                 .await?;
-            if let Some(a) = inserted {
+            if let Inserted::OverLimit(n) = inserted {
+                return Err(AliasError::Limit(n));
+            }
+            if inserted == Inserted::Yes {
+                let a = alias;
                 tracing::info!(alias = %a.id, created_by = %a.created_by, "alias created");
                 let n = req.note;
                 self.history
@@ -564,6 +578,7 @@ pub fn resolve(
                     state: AliasState::Enabled,
                     created_at: 0,
                     created_by: "system".into(),
+                    chosen: false,
                     last_message_at: None,
                     expires_at: None,
                     max_messages: None,
@@ -630,6 +645,105 @@ mod tests {
             dir,
             Aliases::new(store, vec!["Example.org".into()], vec!["duck".into()], seal),
         )
+    }
+
+    fn user(id: &str, chosen_alias_limit: u32) -> User {
+        User {
+            id: id.into(),
+            name: id.into(),
+            sealed_target: None,
+            account_public: None,
+            admin: false,
+            chosen_alias_limit,
+            created_at: 0,
+        }
+    }
+
+    fn chosen(email: &str) -> NewAlias {
+        NewAlias {
+            email: Some(email.into()),
+            created_by: "web".into(),
+            ..NewAlias::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn chosen_addresses_count_toward_the_limit_even_once_deleted() {
+        let (_d, al) = setup();
+        al.ensure_user(user("me", 2)).await.unwrap();
+        al.ensure_user(user("you", 2)).await.unwrap();
+        let first = al.create("me", chosen("one@example.org")).await.unwrap();
+        assert!(first.chosen);
+        // Generated addresses don't count.
+        let generated = al.create("me", NewAlias::default()).await.unwrap();
+        assert!(!generated.chosen);
+        al.update(
+            Some("me"),
+            &first.id,
+            AliasPatch {
+                state: Some(AliasState::Deleted),
+                ..AliasPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        // The deleted address stays taken, for its old owner and everyone else.
+        for who in ["me", "you"] {
+            assert!(matches!(
+                al.create(who, chosen("ONE@example.org")).await,
+                Err(AliasError::Exists(_))
+            ));
+        }
+        al.create("me", chosen("two@example.org")).await.unwrap();
+        // Two chosen, one of them deleted: the limit is reached.
+        let over = al.create("me", chosen("three@example.org")).await;
+        assert!(matches!(over, Err(AliasError::Limit(2))), "{over:?}");
+        assert!(al.store().alias("three@example.org").unwrap().is_none());
+        // Generated ones still work, and another user has their own count.
+        al.create("me", NewAlias::default()).await.unwrap();
+        al.create("you", chosen("three@example.org")).await.unwrap();
+        // Refusals say which rule.
+        assert!(matches!(
+            al.create("you", chosen("x@elsewhere.test")).await,
+            Err(AliasError::Domain(_))
+        ));
+        // The admin's control socket may go past it; the alias still counts.
+        let past = al
+            .create(
+                "me",
+                NewAlias {
+                    exempt_from_limit: true,
+                    ..chosen("four@example.org")
+                },
+            )
+            .await
+            .unwrap();
+        assert!(past.chosen);
+        assert_eq!(al.store().chosen_counts().unwrap().get("me"), Some(&3));
+        // A raised limit lets the user choose again.
+        al.store().set_chosen_alias_limit("me", 4).unwrap();
+        al.create("me", chosen("five@example.org")).await.unwrap();
+        assert!(matches!(
+            al.create("me", chosen("six@example.org")).await,
+            Err(AliasError::Limit(4))
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_choices_cannot_pass_the_limit_together() {
+        let (_d, al) = setup();
+        al.ensure_user(user("me", 3)).await.unwrap();
+        let tries = (0..12).map(|i| {
+            let al = al.clone();
+            tokio::spawn(async move { al.create("me", chosen(&format!("c{i}@example.org"))).await })
+        });
+        let mut made = 0;
+        for t in tries {
+            if t.await.unwrap().is_ok() {
+                made += 1;
+            }
+        }
+        assert_eq!(made, 3);
     }
 
     #[test]
@@ -741,6 +855,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_addresses_domains_and_classes_are_checked() {
         let (_d, al) = setup();
+        al.ensure_user(user("u", 10)).await.unwrap();
         let mk = |email: &str, class: Option<&str>| NewAlias {
             email: Some(email.into()),
             class: class.map(Into::into),
