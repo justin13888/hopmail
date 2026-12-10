@@ -135,6 +135,7 @@ pub async fn generate(out: &Path, seed: u64) -> Result<Expect, String> {
                 sealed_target: aliases.seal_target("me@mail.internal").ok(),
                 account_public: public.clone(),
                 admin: false,
+                chosen_alias_limit: 10,
                 created_at: 0,
             })
             .map_err(err)?;

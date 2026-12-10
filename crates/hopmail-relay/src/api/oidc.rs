@@ -523,6 +523,8 @@ pub(super) async fn callback(
         sealed_target,
         account_public: None,
         admin,
+        // A known user keeps their own: `ensure_user` changes only the name and admin flag.
+        chosen_alias_limit: ctx.parts.aliases.chosen_alias_limit(),
         created_at: now_ms(),
     };
     let user = ctx

@@ -601,6 +601,7 @@ mod tests {
                 sealed_target: Some(sealed.into()),
                 account_public: None,
                 admin: false,
+                chosen_alias_limit: 10,
                 created_at: 0,
             })
             .unwrap();

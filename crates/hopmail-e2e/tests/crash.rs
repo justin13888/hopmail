@@ -51,6 +51,7 @@ fn child() {
                 sealed_target: None,
                 account_public: None,
                 admin: true,
+                chosen_alias_limit: 10,
                 created_at: 0,
             };
             parts.aliases.ensure_user(me).await.unwrap();

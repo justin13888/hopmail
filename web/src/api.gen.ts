@@ -210,6 +210,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/admin/users/{id}/chosen-alias-limit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Sets how many addresses a user may choose. Admins only. */
+        put: operations["setChosenAliasLimit"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/login": {
         parameters: {
             query?: never;
@@ -386,6 +403,12 @@ export interface components {
             publicUrl: string;
             /** @description The user has an account key (see `/api/ui/account-key`). */
             hasAccountKey: boolean;
+            /**
+             * Format: uint32
+             * @description How many addresses the user may choose rather than have generated, deleted ones
+             *     included. MaskedEmail objects say which are `chosen`.
+             */
+            chosenAliasLimit: number;
         };
         /**
          * @description The account key: an age hybrid keypair made in the browser. The relay keeps the public half
@@ -492,8 +515,27 @@ export interface components {
             admin: boolean;
             /** @description The user has their own delivery target (sealed to the drain, so not shown). */
             hasTarget: boolean;
+            /**
+             * Format: uint32
+             * @description How many addresses they may choose, deleted ones included.
+             */
+            chosenAliasLimit: number;
+            /**
+             * Format: uint64
+             * @description How many they've chosen, deleted ones included.
+             */
+            chosenAliases: number;
             /** @description RFC 3339. */
             createdAt: string;
+        };
+        /** @description A new chosen-address limit. */
+        ChosenAliasLimit: {
+            /**
+             * Format: uint32
+             * @description How many addresses the user may choose, deleted ones included. Below what they hold, it
+             *     only stops new choices.
+             */
+            limit: number;
         };
     };
     responses: never;
@@ -2428,6 +2470,188 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"] & {
                         /** @constant */
                         type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Service Unavailable; Storage unavailable */
+            503: {
+                headers: {
+                    /** @description How long to wait before retrying, in seconds or as an HTTP-date */
+                    "Retry-After"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+        };
+    };
+    setChosenAliasLimit: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description `same-origin`, `same-site`, `cross-site` or `none`. */
+                "Sec-Fetch-Site"?: string;
+                /** @description The page's origin, on cross-origin and unsafe requests. */
+                Origin?: string;
+            };
+            path: {
+                /** @description User id, e.g. `oidc:<subject>`. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChosenAliasLimit"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserInfo"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                        errors?: {
+                            /** Format: json-pointer */
+                            pointer: string;
+                            detail: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    /**
+                     * @description The challenge the client must answer, per RFC 9110 section 11.6.1.
+                     * @example ApiKey
+                     */
+                    "WWW-Authenticate": string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Request Timeout */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Payload Too Large; the request body exceeds the configured limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Unprocessable Entity; Invalid request */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                        errors?: {
+                            /** Format: json-pointer */
+                            pointer: string;
+                            detail: string;
+                        }[];
                     };
                 };
             };

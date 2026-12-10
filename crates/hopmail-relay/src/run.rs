@@ -79,13 +79,18 @@ pub fn open(cfg: &RelayConfig, registry: &mut Registry) -> Result<Parts, String>
         Recipients::load(&cfg.seal.recipients).map_err(|e| format!("relay.seal.recipients: {e}"))?
     };
     let directory = load_directory_key(&cfg.directory_key_file)?;
-    let store =
-        Store::open(&cfg.data_dir.join("state.redb"), directory).map_err(|e| e.to_string())?;
+    let store = Store::open_with(
+        &cfg.data_dir.join("state.redb"),
+        directory,
+        cfg.chosen_alias_limit,
+    )
+    .map_err(|e| e.to_string())?;
     let limits = Arc::new(cfg.limits.clone());
     let spool = Spool::open(&cfg.data_dir, store.clone(), limits).map_err(|e| e.to_string())?;
     let classes = cfg.classes.iter().map(|c| c.name.clone()).collect();
     let aliases = Aliases::new(store, cfg.domains.clone(), classes, seal.clone())
-        .keeping_history(cfg.history_days);
+        .keeping_history(cfg.history_days)
+        .with_chosen_alias_limit(cfg.chosen_alias_limit);
     let metrics = RelayMetrics::new(registry);
     Ok(Parts {
         cfg: Arc::new(cfg.clone()),

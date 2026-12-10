@@ -111,6 +111,14 @@ enum UserCmd {
         #[arg(long)]
         clear: bool,
     },
+    /// Set how many addresses a user may choose rather than have generated, deleted ones
+    /// included. New users get `relay.chosen_alias_limit`.
+    SetLimit {
+        /// User id, e.g. `oidc:<subject>` as `user list` shows it.
+        id: String,
+        /// The new limit. One below what they already hold only stops new choices.
+        limit: u32,
+    },
     /// List users.
     List,
     /// Remove a user with their tokens and aliases.
@@ -233,6 +241,7 @@ fn user_request(c: UserCmd) -> Request {
             admin: (admin || no_admin).then_some(admin),
         },
         UserCmd::SetTarget { id, target, .. } => Request::UserSetTarget { id, target },
+        UserCmd::SetLimit { id, limit } => Request::UserSetLimit { id, limit },
         UserCmd::List => Request::UserList,
         UserCmd::Remove { id } => Request::UserRemove { id },
     }
@@ -444,6 +453,22 @@ mod tests {
         );
         assert!(set_target(&["oidc:abc"]).is_err());
         assert!(set_target(&["oidc:abc", "me@mail.test", "--clear"]).is_err());
+    }
+
+    #[test]
+    fn user_set_limit_needs_a_number() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["hopmail-relay", "user", "set-limit"].iter().chain(args))
+        };
+        let Cmd::User(c) = parse(&["oidc:abc", "25"]).unwrap().cmd else {
+            panic!("not a user command")
+        };
+        assert!(matches!(
+            user_request(c),
+            Request::UserSetLimit { ref id, limit: 25 } if id == "oidc:abc"
+        ));
+        assert!(parse(&["oidc:abc"]).is_err());
+        assert!(parse(&["oidc:abc", "-1"]).is_err());
     }
 
     #[test]
