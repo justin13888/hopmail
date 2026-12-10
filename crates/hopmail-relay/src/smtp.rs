@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hopmail_core::config::{ClassConfig, ClassKind, RelayConfig};
+use hopmail_core::config::{ClassConfig, ClassKind, RefusalLevel, RelayConfig};
 use hopmail_core::hash::HashKey;
 use hopmail_core::seal::{Meta, Recipients, SealedRecipient, Sealer};
 use hopmail_core::telemetry::kind;
@@ -141,7 +141,7 @@ async fn connection(
         Ok(slot) => slot,
         Err(why) => {
             inc(&ctx.metrics.connections, &[("result", why.as_str())]);
-            debug!(reason = why.as_str(), "connection refused");
+            log_refusal(&ctx.limiter, ip, "connect", 421, why.as_str(), &[], None);
             let _ = stream
                 .write_all(
                     format!(
@@ -247,6 +247,55 @@ struct Session {
     /// The tarpit delay to apply before the next flush (unknown recipients).
     delay: Duration,
     disconnect: bool,
+    /// Keyed hashes of the recipients the command in progress concerns, for refusal logs.
+    rcpt_hashes: Vec<String>,
+}
+
+/// What a refused handoff sender presented, so the log says what `require` would have matched.
+struct Presented {
+    /// The SPF result and the domain it was checked for.
+    spf: &'static str,
+    spf_domain: String,
+    /// The `d=` domains whose DKIM signatures verified; `None` at RCPT, before the body.
+    dkim_pass: Option<Vec<String>>,
+}
+
+/// Logs a refusal at `log.refusals`' level.
+macro_rules! refusal_event {
+    ($($field:tt)+) => {
+        match hopmail_core::telemetry::refusal_level() {
+            RefusalLevel::Info => info!($($field)+),
+            RefusalLevel::Debug => debug!($($field)+),
+        }
+    };
+}
+
+/// Logs a refused connection or command, unless its source is over its log budget.
+fn log_refusal(
+    limiter: &Limiter,
+    ip: IpAddr,
+    stage: &str,
+    code: u16,
+    reason: &str,
+    rcpts: &[String],
+    presented: Option<&Presented>,
+) {
+    let Some(suppressed) = limiter.refusal_log(Source::of(ip)) else {
+        return;
+    };
+    let rcpts = (!rcpts.is_empty()).then(|| rcpts.join(","));
+    let dkim_pass = presented.and_then(|p| p.dkim_pass.as_ref().map(|d| d.join(",")));
+    refusal_event!(
+        stage,
+        code,
+        reason,
+        rcpts = rcpts.as_deref(),
+        spf = presented.map(|p| p.spf),
+        spf_domain = presented.map(|p| p.spf_domain.as_str()),
+        dkim_pass = dkim_pass.as_deref(),
+        suppressed = (suppressed > 0).then_some(suppressed),
+        "refused"
+    );
 }
 
 fn reply(out: &mut Vec<u8>, code: u16, enhanced: &str, text: &str) {
@@ -269,6 +318,7 @@ impl Session {
             quit: false,
             delay: Duration::ZERO,
             disconnect: false,
+            rcpt_hashes: Vec::new(),
         }
     }
 
@@ -280,6 +330,19 @@ impl Session {
         text: &str,
         reason: &'static str,
     ) {
+        self.refuse_presenting(stage, code, enhanced, text, reason, None);
+    }
+
+    /// [`Self::refuse`], logging what a refused handoff sender presented.
+    fn refuse_presenting(
+        &mut self,
+        stage: &'static str,
+        code: u16,
+        enhanced: &str,
+        text: &str,
+        reason: &'static str,
+        presented: Option<&Presented>,
+    ) {
         inc(
             &self.ctx.metrics.refusals,
             &[
@@ -288,7 +351,15 @@ impl Session {
                 ("reason", reason),
             ],
         );
-        debug!(stage, code, reason, "refused");
+        log_refusal(
+            &self.ctx.limiter,
+            self.ip,
+            stage,
+            code,
+            reason,
+            &self.rcpt_hashes,
+            presented,
+        );
         reply(&mut self.out, code, enhanced, text);
     }
 
@@ -729,6 +800,12 @@ impl Session {
     }
 
     async fn rcpt(&mut self, address: &str) {
+        self.rcpt_hashes = vec![self.ctx.hash.address(&address.to_ascii_lowercase())];
+        self.rcpt_checked(address).await;
+        self.rcpt_hashes.clear();
+    }
+
+    async fn rcpt_checked(&mut self, address: &str) {
         let Some(tx) = &self.tx else {
             return self.refuse("rcpt", 503, "5.5.1", "Need MAIL first", "no_mail");
         };
@@ -823,17 +900,22 @@ impl Session {
                 .as_deref()
                 .is_some_and(|d| tx.spf.passes_for(d));
             if !spf_ok {
-                match &c.require.dkim_domain {
-                    Some(d) => needs_dkim = Some(d.clone()),
-                    None => {
-                        return self.refuse(
-                            "rcpt",
-                            550,
-                            "5.7.1",
-                            "Sender not authorized for this recipient",
-                            "handoff",
-                        );
-                    }
+                if let Some(d) = &c.require.dkim_domain {
+                    needs_dkim = Some(d.clone());
+                } else {
+                    let presented = Presented {
+                        spf: tx.spf.result,
+                        spf_domain: tx.spf.domain.clone(),
+                        dkim_pass: None,
+                    };
+                    return self.refuse_presenting(
+                        "rcpt",
+                        550,
+                        "5.7.1",
+                        "Sender not authorized for this recipient",
+                        "handoff",
+                        Some(&presented),
+                    );
                 }
             }
         }
@@ -993,6 +1075,15 @@ impl Session {
     }
 
     async fn end_of_data(&mut self) {
+        self.rcpt_hashes = self
+            .tx
+            .as_ref()
+            .map_or_default(|t| t.rcpts.iter().map(|r| r.hash.clone()).collect());
+        self.end_of_data_checked().await;
+        self.rcpt_hashes.clear();
+    }
+
+    async fn end_of_data_checked(&mut self) {
         let Some(body) = self.body.take() else { return };
         let Some(tx) = self.tx.take() else { return };
         let Some(mut draft) = self.draft.take() else {
@@ -1058,12 +1149,18 @@ impl Session {
             if let Some(dkim_domain) = &tx.needs_dkim {
                 if !verdict.dkim_passes_for(dkim_domain) {
                     draft.abort().await;
-                    return fail(
-                        self,
+                    let presented = Presented {
+                        spf: tx.spf.result,
+                        spf_domain: tx.spf.domain.clone(),
+                        dkim_pass: Some(verdict.dkim_pass.clone()),
+                    };
+                    return self.refuse_presenting(
+                        "data",
                         550,
                         "5.7.1",
                         "Sender not authorized for this recipient",
                         "handoff",
+                        Some(&presented),
                     );
                 }
                 handoff = Some(format!("class={class}; dkim={dkim_domain}"));
@@ -1232,4 +1329,89 @@ pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
         }
     };
     tokio::join!(feed, drain, serve);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Runs `f` with JSON logging into a buffer at info, and returns the lines.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = {
+            let buf = Arc::clone(&buf);
+            move || BufWriter(Arc::clone(&buf))
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(writer)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        out.lines().map(str::to_owned).collect()
+    }
+
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn refusals_are_logged_at_info_with_what_a_handoff_presented() {
+        let limiter = Limiter::new(&hopmail_core::config::Limits::default());
+        let ip: IpAddr = "192.0.2.5".parse().unwrap();
+        let presented = Presented {
+            spf: "pass",
+            spf_domain: "fwd.example".into(),
+            dkim_pass: Some(vec!["a.example".into(), "b.example".into()]),
+        };
+        let lines = logged(|| {
+            log_refusal(&limiter, ip, "connect", 421, "source_rate", &[], None);
+            log_refusal(
+                &limiter,
+                ip,
+                "data",
+                550,
+                "handoff",
+                &["h1".into(), "h2".into()],
+                Some(&presented),
+            );
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["level"], "INFO");
+        assert_eq!(first["stage"], "connect");
+        assert_eq!(first["code"], 421);
+        assert_eq!(first["reason"], "source_rate");
+        assert!(first.get("rcpts").is_none() && first.get("spf").is_none());
+        let second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(second["rcpts"], "h1,h2");
+        assert_eq!(second["spf"], "pass");
+        assert_eq!(second["spf_domain"], "fwd.example");
+        assert_eq!(second["dkim_pass"], "a.example,b.example");
+    }
+
+    #[test]
+    fn a_flood_of_refusals_is_logged_up_to_the_budget() {
+        let limiter = Limiter::new(&hopmail_core::config::Limits::default());
+        let ip: IpAddr = "192.0.2.6".parse().unwrap();
+        let lines = logged(|| {
+            for _ in 0..100 {
+                log_refusal(&limiter, ip, "rcpt", 550, "unknown", &[], None);
+            }
+        });
+        assert_eq!(lines.len(), 10);
+    }
 }

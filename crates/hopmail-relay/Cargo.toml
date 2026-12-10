@@ -58,3 +58,4 @@ reqwest.workspace = true
 age.workspace = true
 kynos = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true
