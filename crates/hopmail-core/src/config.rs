@@ -262,6 +262,9 @@ pub struct LogConfig {
     pub level: String,
     /// `json` (one object per line, for collectors) or `pretty` (for a terminal).
     pub format: LogFormat,
+    /// The level the relay logs SMTP refusals at: `info`, so a refused sender shows at the
+    /// default `level`, or `debug`. Rate-limited per source either way. The drain ignores it.
+    pub refusals: RefusalLevel,
 }
 
 impl Default for LogConfig {
@@ -269,8 +272,20 @@ impl Default for LogConfig {
         Self {
             level: "info".into(),
             format: LogFormat::Json,
+            refusals: RefusalLevel::Info,
         }
     }
+}
+
+/// The level SMTP refusals are logged at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefusalLevel {
+    /// Shown at the default `log.level`.
+    #[default]
+    Info,
+    /// Shown only when `log.level` includes debug.
+    Debug,
 }
 
 /// Log line format.
@@ -949,6 +964,17 @@ mod tests {
         for bad in ["expect_stanzas = []", "expect_stanzas = [0, 2]"] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn refusals_log_at_info_or_debug() {
+        let with = |v: &str| RelayFile::parse(&RELAY.replace("refusals = \"info\"", v));
+        assert_eq!(with("").unwrap().log.refusals, RefusalLevel::Info);
+        assert_eq!(
+            with("refusals = \"debug\"").unwrap().log.refusals,
+            RefusalLevel::Debug
+        );
+        assert!(with("refusals = \"warn\"").is_err());
     }
 
     #[test]

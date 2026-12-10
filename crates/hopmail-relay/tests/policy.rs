@@ -17,6 +17,8 @@ use tokio::sync::watch;
 struct Queue {
     port: u16,
     spool: Spool,
+    /// The key recipients are hashed with in logs.
+    hash: hopmail_core::hash::HashKey,
     _stop: watch::Sender<bool>,
     _dir: tempfile::TempDir,
 }
@@ -58,6 +60,10 @@ link = {{ listen = "127.0.0.1:0", key = "{key}", drain_key = "{drain}" }}
 name = "duck"
 kind = "handoff"
 require = {{ spf_domain = "duck.com", dkim_domain = "duck.com" }}
+[[relay.class]]
+name = "fwd"
+kind = "handoff"
+require = {{ spf_domain = "fwd.example" }}
 "#,
         data = dir.path().join("data").display(),
         key = dir.path().join("link.key").display(),
@@ -70,6 +76,7 @@ require = {{ spf_domain = "duck.com", dkim_domain = "duck.com" }}
     let q = hopmail_core::config::RelayFile::parse(&toml).unwrap().relay;
     let mut reg = prometheus_client::registry::Registry::default();
     let parts = hopmail_relay::run::open(&q, &mut reg).unwrap();
+    let hash = hopmail_relay::run::load_hash_key(&q.data_dir).unwrap();
     let user = User {
         id: "local:me".into(),
         name: "me".into(),
@@ -82,6 +89,7 @@ require = {{ spf_domain = "duck.com", dkim_domain = "duck.com" }}
     for (email, class) in [
         ("shop@example.org", None),
         ("duck@example.org", Some("duck")),
+        ("fwd@example.org", Some("fwd")),
     ] {
         let req = NewAlias {
             email: Some(email.into()),
@@ -106,6 +114,7 @@ require = {{ spf_domain = "duck.com", dkim_domain = "duck.com" }}
     Queue {
         port,
         spool,
+        hash,
         _stop: stop_tx,
         _dir: dir,
     }
@@ -195,6 +204,28 @@ async fn unknown_recipient_is_refused() {
 }
 
 #[tokio::test]
+async fn too_many_unknown_recipients_closes_with_a_refusal_line() {
+    let logs = Logs::capture();
+    let q = start(
+        "[relay.limits]\nmax_unknown_recipients = 1",
+        Offline::default(),
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    assert!(c.cmd("MAIL FROM:<a@shop.test>").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<x@example.org>").await.starts_with("550"));
+    assert!(c.cmd("RCPT TO:<y@example.org>").await.starts_with("550"));
+    let r = c.reply().await;
+    assert!(r.starts_with("421 4.7.0"), "{r}");
+    let refused = logs.refused();
+    let last = refused.last().unwrap();
+    assert_eq!(last["stage"], "rcpt");
+    assert_eq!(last["code"], 421);
+    assert_eq!(last["reason"], "unknown_limit");
+    assert_eq!(last["rcpts"], q.hash.address("y@example.org"));
+}
+
+#[tokio::test]
 async fn bare_lf_is_refused_and_nothing_is_kept() {
     let q = start("", Offline::default()).await;
     let mut c = Client::connect(&q).await;
@@ -209,8 +240,57 @@ async fn bare_lf_is_refused_and_nothing_is_kept() {
     assert_eq!(q.spool.usage().messages, 0);
 }
 
+/// JSON log lines written while a [`Logs`] guard is held on this thread.
+struct Logs {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl Logs {
+    /// Captures this thread's logs: on the current-thread test runtime, the queue's tasks too.
+    fn capture() -> Self {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = {
+            let buf = Arc::clone(&buf);
+            move || LogWriter(Arc::clone(&buf))
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(writer)
+            .finish();
+        Self {
+            buf,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// The `refused` lines so far, oldest first.
+    fn refused(&self) -> Vec<serde_json::Value> {
+        let out = String::from_utf8(self.buf.lock().unwrap().clone()).unwrap();
+        out.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["message"] == "refused")
+            .collect()
+    }
+}
+
+struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn handoff_needs_the_class_sender() {
+    let logs = Logs::capture();
     let q = start("", Offline::default()).await;
     let mut c = Client::connect(&q).await;
     let r = c.send("a@shop.test", "duck@example.org", MSG).await;
@@ -219,6 +299,31 @@ async fn handoff_needs_the_class_sender() {
         "no SPF or DKIM for duck.com: {r}"
     );
     assert_eq!(q.spool.usage().messages, 0);
+    // A class with no DKIM fallback refuses at RCPT, before the body.
+    let r = c.send("a@shop.test", "fwd@example.org", MSG).await;
+    assert!(r.starts_with("550 5.7.1"), "no SPF for fwd.example: {r}");
+
+    // Each refusal says what the sender presented, under the session's id.
+    let refused = logs.refused();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    let (data, rcpt) = (&refused[0], &refused[1]);
+    assert_eq!(data["level"], "INFO");
+    assert_eq!(data["stage"], "data");
+    assert_eq!(data["code"], 550);
+    assert_eq!(data["reason"], "handoff");
+    assert_eq!(data["rcpts"], q.hash.address("duck@example.org"));
+    assert_eq!(data["spf"], "none");
+    assert_eq!(data["spf_domain"], "shop.test");
+    assert_eq!(data["dkim_pass"], "", "no DKIM signature verified");
+    assert!(data["span"]["session"].is_string(), "{data}");
+    assert_eq!(rcpt["stage"], "rcpt");
+    assert_eq!(rcpt["reason"], "handoff");
+    assert_eq!(rcpt["rcpts"], q.hash.address("fwd@example.org"));
+    assert_eq!(rcpt["spf"], "none");
+    assert_eq!(rcpt["spf_domain"], "shop.test");
+    assert!(rcpt.get("dkim_pass").is_none(), "no body at RCPT: {rcpt}");
+    assert_eq!(rcpt["span"]["session"], data["span"]["session"]);
+    drop(logs);
 
     let spf = Spf {
         result: "pass",
@@ -249,6 +354,22 @@ async fn handoff_needs_the_class_sender() {
     let mut c = Client::connect(&q).await;
     let r = c.send("fwd@duck.com", "duck@example.org", MSG).await;
     assert!(r.starts_with("250"), "DKIM passes for duck.com: {r}");
+
+    let logs = Logs::capture();
+    let q = start(
+        "",
+        Offline {
+            dkim_pass: vec!["other.example".into()],
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("fwd@duck.com", "duck@example.org", MSG).await;
+    assert!(r.starts_with("550 5.7.1"), "DKIM for another domain: {r}");
+    let refused = logs.refused();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["dkim_pass"], "other.example");
 }
 
 #[tokio::test]
