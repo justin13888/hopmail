@@ -291,57 +291,10 @@ impl Processor {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
     use super::*;
+    use crate::test_log::{Events, field};
     use hopmail_core::seal::{Recipients, SealedRecipient, generate, seal_all};
     use hopmail_core::secret::ExposeSecret as _;
-    use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-
-    /// One event's message and fields, as text.
-    type Line = Vec<(String, String)>;
-
-    /// Events at info and above.
-    #[derive(Clone, Default)]
-    struct Events(Arc<Mutex<Vec<Line>>>);
-
-    struct Fields<'a>(&'a mut Vec<(String, String)>);
-
-    impl tracing::field::Visit for Fields<'_> {
-        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
-            self.0.push((f.name().to_owned(), format!("{v:?}")));
-        }
-        fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
-            self.0.push((f.name().to_owned(), v.to_owned()));
-        }
-    }
-
-    impl tracing::Subscriber for Events {
-        fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
-            *m.level() <= tracing::Level::INFO
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, e: &tracing::Event<'_>) {
-            let mut fields = Vec::new();
-            e.record(&mut Fields(&mut fields));
-            self.0.lock().unwrap().push(fields);
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    impl Events {
-        fn find(&self, message: &str) -> Option<Line> {
-            self.0
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|f| f.iter().any(|(k, v)| k == "message" && v == message))
-                .cloned()
-        }
-    }
 
     /// A one-connection SMTP server that takes the message and answers its end with `last`.
     async fn downstream(last: &'static str) -> String {
@@ -429,10 +382,10 @@ mod tests {
         assert!(matches!(handled, Handled::Delivered(_)), "{handled:?}");
 
         let line = events.find("downstream accepted").unwrap();
-        let get = |k: &str| line.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("rcpt"), Some(hash.address("shop@example.org").as_str()));
-        assert_eq!(get("code"), Some("250"));
-        assert_eq!(get("enhanced"), Some("2.0.0"));
+        let address = hash.address("shop@example.org");
+        assert_eq!(field(&line, "rcpt"), Some(address.as_str()));
+        assert_eq!(field(&line, "code"), Some("250"));
+        assert_eq!(field(&line, "enhanced"), Some("2.0.0"));
         let text = format!("{line:?}");
         assert!(
             !text.contains("example.org") && !text.contains("mail.internal"),
