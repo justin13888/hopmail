@@ -71,7 +71,7 @@ pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, S
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let link = crate::link::prepare(&cfg.link, cfg.concurrency)?;
-    std::fs::create_dir_all(&cfg.data_dir)
+    hopmail_core::cli::create_private_dir(&cfg.data_dir)
         .map_err(|e| format!("drain.data_dir {}: {e}", cfg.data_dir.display()))?;
     // The drain's own key for recipient hashes in its logs, never the relay's.
     let hash = HashKey::load_or_create(&cfg.data_dir.join("hash.key"))?;

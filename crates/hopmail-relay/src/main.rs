@@ -198,6 +198,7 @@ enum StateArg {
 }
 
 fn main() -> ExitCode {
+    hopmail_core::cli::owner_only_umask();
     if let Err(e) = hopmail_core::harden::process() {
         hopmail_core::cli::err("hopmail-relay", &e);
         return ExitCode::FAILURE;
@@ -349,7 +350,7 @@ fn serve(path: &Path, cfg: RelayFile, verbosity: i8) -> Result<(), String> {
         hopmail_core::memory::cgroup_limit(),
     );
     // The sandbox only grants paths that exist.
-    std::fs::create_dir_all(&q.data_dir)
+    hopmail_core::cli::create_private_dir(&q.data_dir)
         .map_err(|e| format!("relay.data_dir {}: {e}", q.data_dir.display()))?;
     // Before the runtime starts any thread, so every thread is inside the sandbox.
     let sandbox = match cfg

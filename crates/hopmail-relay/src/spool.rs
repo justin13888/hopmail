@@ -226,11 +226,11 @@ impl Draft {
     }
 
     async fn move_to_file(&mut self) -> Result<(), SpoolError> {
-        let mut f = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.path)
-            .await?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&self.path).await?;
         if let Body::Memory(v) = &self.body {
             f.write_all(v).await?;
             let n = v.len() as u64;
@@ -277,7 +277,7 @@ impl Spool {
     pub fn open(data_dir: &Path, store: Store, limits: Arc<Limits>) -> Result<Self, SpoolError> {
         let dir = data_dir.join("spool");
         let tmp = dir.join("tmp");
-        std::fs::create_dir_all(&tmp)?;
+        hopmail_core::cli::create_private_dir(&tmp)?;
         for e in std::fs::read_dir(&tmp)? {
             std::fs::remove_file(e?.path())?;
         }
@@ -632,6 +632,18 @@ mod tests {
             "b.hop and tmp/"
         );
         assert!(s.open_message(b).await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spool_files_and_directories_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (dir, s) = spool(Limits::default());
+        let id = put(&s, 100, "r1", "d1").await;
+        assert_eq!(mode(&dir.path().join("spool")), 0o700);
+        assert_eq!(mode(&dir.path().join("spool/tmp")), 0o700);
+        assert_eq!(mode(&s.path(id)), 0o600);
     }
 
     #[tokio::test]

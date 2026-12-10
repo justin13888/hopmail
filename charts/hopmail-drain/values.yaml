@@ -59,6 +59,10 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
   runAsGroup: 65532
+  # On each mount the kubelet gives the volume to this group and adds group read and write, so
+  # the drain's owner-only files (0600) and directories (0700) show as 0660 and 2770. The group
+  # is the pod's own, so nothing else gains access. Drop fsGroup only where the volume already
+  # belongs to runAsUser.
   fsGroup: 65532
   seccompProfile: {type: RuntimeDefault}
 
