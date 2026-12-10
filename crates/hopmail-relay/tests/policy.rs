@@ -183,11 +183,28 @@ const MSG: &[u8] = b"From: a@shop.test\r\nSubject: t\r\n\r\nhello";
 
 #[tokio::test]
 async fn accepts_and_spools() {
+    let logs = Logs::capture();
     let q = start("", Offline::default()).await;
     let mut c = Client::connect(&q).await;
     let r = c.send("a@shop.test", "shop@example.org", MSG).await;
     assert!(r.starts_with("250 2.0.0"), "{r}");
     assert_eq!(q.spool.usage().messages, 1);
+
+    // Each step is at info under the message's id: end of DATA, why it wasn't handed over (no
+    // drain is connected), and the spooling.
+    let id = r.trim().rsplit(' ').next().unwrap();
+    let end = logs.with_message("end of DATA");
+    assert_eq!(end.len(), 1, "{end:?}");
+    assert_eq!(end[0]["level"], "INFO");
+    assert_eq!(end[0]["msg"], id);
+    assert_eq!(end[0]["rcpts"], 1);
+    let spill = logs.with_message("not handed over; spilling to the spool");
+    assert_eq!(spill.len(), 1, "{spill:?}");
+    assert_eq!(spill[0]["level"], "INFO");
+    assert_eq!(spill[0]["reason"], "link_down");
+    assert_eq!(spill[0]["span"]["msg"], id);
+    let spooled = logs.with_message("spooled");
+    assert_eq!(spooled[0]["span"]["msg"], id);
 }
 
 #[tokio::test]
@@ -268,10 +285,15 @@ impl Logs {
 
     /// The `refused` lines so far, oldest first.
     fn refused(&self) -> Vec<serde_json::Value> {
+        self.with_message("refused")
+    }
+
+    /// The lines so far whose message is `message`, oldest first.
+    fn with_message(&self, message: &str) -> Vec<serde_json::Value> {
         let out = String::from_utf8(self.buf.lock().unwrap().clone()).unwrap();
         out.lines()
             .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-            .filter(|v| v["message"] == "refused")
+            .filter(|v| v["message"] == message)
             .collect()
     }
 }

@@ -1085,6 +1085,7 @@ impl Session {
         let Some(mut draft) = self.draft.take() else {
             return;
         };
+        info!(msg = %draft.id(), size = body.size, rcpts = tx.rcpts.len(), "end of DATA");
         let fail = |s: &mut Self, code, enh, text, reason| {
             s.refuse("data", code, enh, text, reason);
         };
@@ -1244,7 +1245,10 @@ impl Session {
                         reply(&mut self.out, 250, "2.0.0", &format!("Queued as {id}"));
                         return;
                     }
-                    Err(reason) => inc(&self.ctx.metrics.spills, &[("reason", reason)]),
+                    Err(reason) => {
+                        inc(&self.ctx.metrics.spills, &[("reason", reason)]);
+                        info!(reason, "not handed over; spilling to the spool");
+                    }
                 }
             }
             match self
