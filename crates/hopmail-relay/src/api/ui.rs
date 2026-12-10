@@ -519,7 +519,7 @@ pub(super) async fn set_chosen_alias_limit(
         .run(move |s| {
             let u = s.set_chosen_alias_limit(&p.id, limit)?;
             let n = match &u {
-                Some(u) => s.chosen_counts()?.get(&u.id).copied().unwrap_or(0),
+                Some(u) => s.chosen_count(&u.id)?,
                 None => 0,
             };
             Ok((u, n))

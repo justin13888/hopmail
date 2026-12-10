@@ -719,7 +719,10 @@ mod tests {
             .await
             .unwrap();
         assert!(past.chosen);
-        assert_eq!(al.store().chosen_counts().unwrap().get("me"), Some(&3));
+        // one (deleted), two and four; the generated one and the refused three don't count.
+        assert_eq!(al.store().chosen_count("me").unwrap(), 3);
+        assert_eq!(al.store().chosen_counts().unwrap().get("you"), Some(&1));
+        assert_eq!(al.store().chosen_count("nobody").unwrap(), 0);
         // A raised limit lets the user choose again.
         al.store().set_chosen_alias_limit("me", 4).unwrap();
         al.create("me", chosen("five@example.org")).await.unwrap();

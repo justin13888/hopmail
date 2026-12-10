@@ -25,6 +25,10 @@ const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 const ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");
 /// Alias id → directory key.
 const ALIAS_IDS: TableDefinition<&str, &str> = TableDefinition::new("alias_ids");
+/// Owner → how many [`Alias::chosen`] aliases they hold, deleted ones included. Kept by each
+/// insert, so the limit check reads one row: an alias's owner and `chosen` never change, and its
+/// row is never removed.
+const CHOSEN: TableDefinition<&str, u64> = TableDefinition::new("chosen_counts");
 const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
 /// `(user, key id)` → a history key, sealed to the user's account key (see [`crate::history`]).
 const HISTORY_KEYS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("history_keys");
@@ -56,7 +60,8 @@ struct Migrating {
 }
 
 /// 1 → 2: every user gets `relay.chosen_alias_limit` as their own limit, so
-/// [`User::chosen_alias_limit`] is never missing.
+/// [`User::chosen_alias_limit`] is never missing. `CHOSEN` starts empty: no version 1 alias is
+/// [`Alias::chosen`].
 fn give_users_a_chosen_alias_limit(tx: &redb::WriteTransaction, m: Migrating) -> Result<()> {
     let mut users = tx.open_table(USERS)?;
     let rows: Vec<(String, serde_json::Value)> = users
@@ -194,6 +199,7 @@ impl Store {
         tx.open_table(USERS)?;
         tx.open_table(ALIASES)?;
         tx.open_table(ALIAS_IDS)?;
+        tx.open_table(CHOSEN)?;
         tx.open_table(TOKENS)?;
         tx.open_table(ACCOUNT_KEYS)?;
         tx.open_table(HISTORY_KEYS)?;
@@ -538,23 +544,21 @@ impl Store {
             if t.get(key.as_str())?.is_some() {
                 return Ok(Inserted::Taken);
             }
-            if limited && alias.chosen {
-                let limit = tx
-                    .open_table(USERS)?
-                    .get(alias.owner.as_str())?
-                    .map(|v| dec::<User>(v.value()))
-                    .transpose()?
-                    .map_or(0, |u| u.chosen_alias_limit);
-                let mut held = 0_u64;
-                for r in t.iter()? {
-                    let a: Alias = dec(r?.1.value())?;
-                    if a.chosen && a.owner == alias.owner {
-                        held += 1;
+            if alias.chosen {
+                let mut chosen = tx.open_table(CHOSEN)?;
+                let held = chosen.get(alias.owner.as_str())?.map_or(0, |v| v.value());
+                if limited {
+                    let limit = tx
+                        .open_table(USERS)?
+                        .get(alias.owner.as_str())?
+                        .map(|v| dec::<User>(v.value()))
+                        .transpose()?
+                        .map_or(0, |u| u.chosen_alias_limit);
+                    if held >= u64::from(limit) {
+                        return Ok(Inserted::OverLimit(limit));
                     }
                 }
-                if held >= u64::from(limit) {
-                    return Ok(Inserted::OverLimit(limit));
-                }
+                chosen.insert(alias.owner.as_str(), held + 1)?;
             }
             let seq = next_seq(&tx)? + 1;
             alias.modseq = seq;
@@ -571,14 +575,19 @@ impl Store {
     /// How many chosen aliases each user holds, deleted ones included.
     pub fn chosen_counts(&self) -> Result<std::collections::HashMap<String, u64>> {
         let tx = self.db.begin_read()?;
-        let mut out = std::collections::HashMap::new();
-        for r in tx.open_table(ALIASES)?.iter()? {
-            let a: Alias = dec(r?.1.value())?;
-            if a.chosen {
-                *out.entry(a.owner).or_default() += 1;
-            }
-        }
-        Ok(out)
+        tx.open_table(CHOSEN)?
+            .iter()?
+            .map(|r| {
+                let (k, v) = r?;
+                Ok((k.value().to_owned(), v.value()))
+            })
+            .collect()
+    }
+
+    /// How many chosen aliases `owner` holds, deleted ones included.
+    pub fn chosen_count(&self, owner: &str) -> Result<u64> {
+        let tx = self.db.begin_read()?;
+        Ok(tx.open_table(CHOSEN)?.get(owner)?.map_or(0, |v| v.value()))
     }
 
     /// Sets a user's chosen-address limit. Returns the user, or `None` if there's no such user.
