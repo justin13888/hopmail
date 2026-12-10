@@ -1,4 +1,4 @@
-import { createResource, createSignal, Match, Show, Switch } from "solid-js";
+import { createMemo, createSignal, Match, Show, Switch } from "solid-js";
 import { api, call, type Me } from "./api";
 import {
   type AccountKeyBody,
@@ -33,8 +33,8 @@ function passphrases(form: HTMLFormElement): string {
 }
 
 /**
- * A recovery key not yet dismissed. Module state, not a component's: a `/api/ui/me` refetch swaps
- * the whole page for "Loading…", and leaving the Account page unmounts it, and either would
+ * A recovery key not yet dismissed. Module state, not a component's: leaving the Account page
+ * unmounts it, and so would anything that swaps the page for a fallback, and either would
  * otherwise lose a key that is never shown again.
  */
 const [recovery, setRecovery] = createSignal("");
@@ -123,7 +123,7 @@ function Setup() {
 
 /** The unlock form, also used as a banner above the alias list. */
 export function Unlock(props: { compact?: boolean }) {
-  const [body] = createResource(() => call(api.GET("/api/ui/account-key")));
+  const body = createMemo(() => call(api.GET("/api/ui/account-key")));
   const [useRecovery, setUseRecovery] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -171,7 +171,7 @@ export function Unlock(props: { compact?: boolean }) {
 }
 
 function Change() {
-  const [body] = createResource(() => call(api.GET("/api/ui/account-key")));
+  const body = createMemo(() => call(api.GET("/api/ui/account-key")));
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const [done, setDone] = createSignal("");

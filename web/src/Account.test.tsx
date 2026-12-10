@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
-import { createResource, Match, Switch } from "solid-js";
+import { createMemo, Loading, refresh, Show } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Account } from "./Account";
 import { api, call, type Me } from "./api";
@@ -52,17 +52,14 @@ vi.mock("./keys", async (original) => {
   };
 });
 
-/** Mirrors `App`: a `/api/ui/me` resource whose refetch swaps the page for "Loading…". */
+/** Mirrors `App`: a `/api/ui/me` memo under a Loading boundary, refreshed on change. */
 function Shell(props: { expose: (refetch: () => void) => void }) {
-  const [me, { refetch }] = createResource(() => call(api.GET("/api/ui/me")) as Promise<Me>);
-  props.expose(() => void refetch());
+  const me = createMemo(() => call(api.GET("/api/ui/me")) as Promise<Me>);
+  props.expose(() => void refresh(me));
   return (
-    <Switch>
-      <Match when={me.loading}>
-        <p>Loading…</p>
-      </Match>
-      <Match when={me()}>{(m) => <Account me={m()} onChange={() => refetch()} />}</Match>
-    </Switch>
+    <Loading fallback={<p>Loading…</p>}>
+      <Show when={me()}>{(m) => <Account me={m()} onChange={() => refresh(me)} />}</Show>
+    </Loading>
   );
 }
 

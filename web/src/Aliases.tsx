@@ -1,4 +1,14 @@
-import { createMemo, createResource, createSignal, For, Match, Show, Switch } from "solid-js";
+import {
+  action,
+  createMemo,
+  createOptimistic,
+  createSignal,
+  For,
+  Match,
+  refresh,
+  Show,
+  Switch,
+} from "solid-js";
 import { Unlock } from "./Account";
 import {
   type AliasState,
@@ -29,30 +39,29 @@ function when(iso: string | null): string {
 
 export function Aliases(props: { me: Me }) {
   const account = () => props.me.accountId;
-  const [aliases, { mutate, refetch }] = createResource(account, listAliases);
+  // Optimistic: a state change shows at once, and the refresh after it brings the server's answer.
+  const [aliases, setAliases] = createOptimistic(() => listAliases(account()));
   const [filter, setFilter] = createSignal<AliasState | "all">("all");
   const [query, setQuery] = createSignal("");
   const [error, setError] = createSignal("");
   const [copied, setCopied] = createSignal("");
   // Addresses the relay holds only sealed to the account key, opened here once unlocked.
-  const [opened] = createResource(
-    () => ({ list: aliases(), id: identity() }),
-    async ({ list, id }) => {
-      const m = new Map<string, string>();
-      if (!id || !list) return m;
-      await Promise.all(
-        list.map(async (a) => {
-          const e = a.sealedEmail ? await openSealed(a.sealedEmail) : null;
-          if (e) m.set(a.id, e);
-        }),
-      );
-      return m;
-    },
-  );
-  const address = (a: MaskedEmail) => a.email ?? opened()?.get(a.id) ?? null;
+  const opened = createMemo(async () => {
+    const list = aliases();
+    const m = new Map<string, string>();
+    if (!identity()) return m;
+    await Promise.all(
+      list.map(async (a) => {
+        const e = a.sealedEmail ? await openSealed(a.sealedEmail) : null;
+        if (e) m.set(a.id, e);
+      }),
+    );
+    return m;
+  });
+  const address = (a: MaskedEmail) => a.email ?? opened().get(a.id) ?? null;
   // The relay counts pending messages in memory, so only since it came online.
   const pendingTitle = () => {
-    const since = aliases()?.[0]?.pendingSince;
+    const since = aliases()[0]?.pendingSince;
     return (
       "Messages: accepted, and in parentheses those still pending delivery" +
       (since ? `, counted since online at ${new Date(since).toLocaleString()}` : "")
@@ -61,22 +70,38 @@ export function Aliases(props: { me: Me }) {
 
   const shown = createMemo(() => {
     const q = query().trim().toLowerCase();
-    return (aliases() ?? []).filter(
+    return aliases().filter(
       (a) =>
         (filter() === "all" ? a.state !== "deleted" : a.state === filter()) &&
         (!q || (address(a) ?? "").includes(q)),
     );
   });
 
+  const message = (e: unknown) => String(e instanceof Error ? e.message : e);
+
   const act = async (f: () => Promise<unknown>) => {
     setError("");
     try {
       await f();
-      await refetch();
+      refresh(aliases);
     } catch (e) {
-      setError(String(e instanceof Error ? e.message : e));
+      setError(message(e));
     }
   };
+
+  const changeState = action(async function* (a: MaskedEmail, state: AliasState) {
+    setError("");
+    setAliases((list) => list.map((x) => (x.id === a.id ? { ...x, state } : x)));
+    let failed: unknown;
+    try {
+      await updateAlias(account(), a.id, { state });
+    } catch (e) {
+      failed = e;
+    }
+    yield;
+    if (failed !== undefined) setError(message(failed));
+    refresh(aliases);
+  });
 
   const setState = (a: MaskedEmail, state: AliasState) => {
     if (
@@ -85,9 +110,7 @@ export function Aliases(props: { me: Me }) {
     ) {
       return;
     }
-    // Optimistic: the row moves at once, and the refetch corrects it if the server disagreed.
-    mutate((list) => list?.map((x) => (x.id === a.id ? { ...x, state } : x)));
-    act(() => updateAlias(account(), a.id, { state }));
+    changeState(a, state);
   };
 
   const copy = async (email: string) => {
@@ -114,7 +137,7 @@ export function Aliases(props: { me: Me }) {
         <h2>Aliases</h2>
         <CreateAlias
           me={props.me}
-          chosen={(aliases() ?? []).filter((a) => a.chosen).length}
+          chosen={aliases().filter((a) => a.chosen).length}
           onCreate={created}
         />
       </div>
@@ -144,7 +167,7 @@ export function Aliases(props: { me: Me }) {
             {(s) => (
               <button
                 type="button"
-                classList={{ chip: true, on: filter() === s }}
+                class={["chip", { on: filter() === s }]}
                 onClick={() => setFilter(s)}
               >
                 {s}
@@ -153,116 +176,114 @@ export function Aliases(props: { me: Me }) {
           </For>
         </div>
       </div>
-      <Show when={!aliases.loading} fallback={<p class="muted">Loading…</p>}>
-        <Show when={shown().length > 0} fallback={<p class="muted empty">No aliases here.</p>}>
-          <table class="list">
-            <thead>
-              <tr>
-                <th>Address</th>
-                <th>State</th>
-                <th class="num" title={pendingTitle()}>
-                  Messages
-                </th>
-                <th>Last message</th>
-                <th>Created</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              <For each={shown()}>
-                {(a) => (
-                  <tr classList={{ dim: a.state === "deleted" }}>
-                    <td>
-                      <Show
-                        when={address(a)}
-                        fallback={
-                          <>
-                            <span
-                              class="muted"
-                              title={
-                                a.sealedEmail
-                                  ? "Sealed to your account key: unlock to see it"
-                                  : "Made before your account key, so not kept"
-                              }
-                            >
-                              {a.sealedEmail ? "sealed address" : "address not kept"}
-                            </span>
-                            <Show when={!a.sealedEmail && props.me.hasAccountKey}>
-                              {" "}
-                              <button
-                                type="button"
-                                class="ghost"
-                                title="Type its address to keep it, sealed to your account key"
-                                onClick={() => keep(a)}
-                              >
-                                Keep…
-                              </button>
-                            </Show>
-                          </>
-                        }
-                      >
-                        {(email) => (
-                          <>
+      <Show when={shown().length > 0} fallback={<p class="muted empty">No aliases here.</p>}>
+        <table class="list">
+          <thead>
+            <tr>
+              <th>Address</th>
+              <th>State</th>
+              <th class="num" title={pendingTitle()}>
+                Messages
+              </th>
+              <th>Last message</th>
+              <th>Created</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            <For each={shown()}>
+              {(a) => (
+                <tr class={{ dim: a.state === "deleted" }}>
+                  <td>
+                    <Show
+                      when={address(a)}
+                      fallback={
+                        <>
+                          <span
+                            class="muted"
+                            title={
+                              a.sealedEmail
+                                ? "Sealed to your account key: unlock to see it"
+                                : "Made before your account key, so not kept"
+                            }
+                          >
+                            {a.sealedEmail ? "sealed address" : "address not kept"}
+                          </span>
+                          <Show when={!a.sealedEmail && props.me.hasAccountKey}>
+                            {" "}
                             <button
                               type="button"
-                              class="address"
-                              title="Copy"
-                              onClick={() => copy(email())}
+                              class="ghost"
+                              title="Type its address to keep it, sealed to your account key"
+                              onClick={() => keep(a)}
                             >
-                              {email()}
+                              Keep…
                             </button>
-                            <Show when={copied() === email()}>
-                              <span class="toast">copied</span>
-                            </Show>
-                          </>
-                        )}
-                      </Show>
-                      <Show when={a.class !== "direct"}>
-                        <span class="tag">{a.class}</span>
-                      </Show>
-                    </td>
-                    <td>
-                      <span class={`state ${a.state}`} title={HELP[a.state]}>
-                        {a.state}
+                          </Show>
+                        </>
+                      }
+                    >
+                      {(email) => (
+                        <>
+                          <button
+                            type="button"
+                            class="address"
+                            title="Copy"
+                            onClick={() => copy(email())}
+                          >
+                            {email()}
+                          </button>
+                          <Show when={copied() === email()}>
+                            <span class="toast">copied</span>
+                          </Show>
+                        </>
+                      )}
+                    </Show>
+                    <Show when={a.class !== "direct"}>
+                      <span class="tag">{a.class}</span>
+                    </Show>
+                  </td>
+                  <td>
+                    <span class={`state ${a.state}`} title={HELP[a.state]}>
+                      {a.state}
+                    </span>
+                  </td>
+                  <td class="num">
+                    {a.messageCount}
+                    <Show when={a.pendingCount > 0}>
+                      {" "}
+                      <span class="muted" title={pendingTitle()}>
+                        ({a.pendingCount})
                       </span>
-                    </td>
-                    <td class="num">
-                      {a.messageCount}
-                      <Show when={a.pendingCount > 0}>
-                        {" "}
-                        <span class="muted" title={pendingTitle()}>
-                          ({a.pendingCount})
-                        </span>
-                      </Show>
-                    </td>
-                    <td>{when(a.lastMessageAt)}</td>
-                    <td title={`by ${a.createdBy}`}>{when(a.createdAt)}</td>
-                    <td class="actions">
-                      <Show when={a.state !== "deleted"}>
-                        <select
-                          aria-label="Change state"
-                          onChange={(e) => {
-                            const v = e.currentTarget.value as AliasState;
-                            e.currentTarget.value = "";
-                            if (v) setState(a, v);
-                          }}
-                        >
-                          <option value="" disabled selected>
-                            Change…
-                          </option>
-                          <For each={STATES.filter((s) => s !== a.state && s !== "pending")}>
-                            {(s) => <option value={s}>{s}</option>}
-                          </For>
-                        </select>
-                      </Show>
-                    </td>
-                  </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
-          <p class="muted small">{pendingTitle()}.</p>
-        </Show>
+                    </Show>
+                  </td>
+                  <td>{when(a.lastMessageAt)}</td>
+                  <td title={`by ${a.createdBy}`}>{when(a.createdAt)}</td>
+                  <td class="actions">
+                    <Show when={a.state !== "deleted"}>
+                      <select
+                        aria-label="Change state"
+                        onChange={(e) => {
+                          const v = e.currentTarget.value as AliasState;
+                          e.currentTarget.value = "";
+                          if (v) setState(a, v);
+                        }}
+                      >
+                        <option value="" disabled selected>
+                          Change…
+                        </option>
+                        <For each={STATES.filter((s) => s !== a.state && s !== "pending")}>
+                          {(s) => <option value={s}>{s}</option>}
+                        </For>
+                      </select>
+                    </Show>
+                  </td>
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+        <p class="muted small">{pendingTitle()}.</p>
       </Show>
     </section>
   );
@@ -325,7 +346,7 @@ function CreateAlias(props: { me: Me; chosen: number; onCreate: (a: MaskedEmail)
             name="local"
             placeholder={atLimit() ? "generated (limit reached)" : "generated, or choose one"}
             disabled={atLimit()}
-            maxLength={64}
+            maxlength={64}
             autocomplete="off"
           />
         </label>

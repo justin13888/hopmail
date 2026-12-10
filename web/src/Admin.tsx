@@ -1,4 +1,4 @@
-import { createResource, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, refresh, Show } from "solid-js";
 import { api, call, type UserInfo } from "./api";
 
 function bytes(n: number): string {
@@ -23,14 +23,14 @@ function Meter(props: { label: string; used: number; max: number; format: (n: nu
         </span>
       </div>
       <div class="meter-track">
-        <div class="meter-fill" classList={{ hot: pct() > 80 }} style={{ width: `${pct()}%` }} />
+        <div class={["meter-fill", { hot: pct() > 80 }]} style={{ width: `${pct()}%` }} />
       </div>
     </div>
   );
 }
 
 /** A user's chosen addresses against their limit, which the admin can change in place. */
-function ChosenLimit(props: { user: UserInfo; onSaved: (u: UserInfo) => void }) {
+function ChosenLimit(props: { user: UserInfo; onSaved: () => void }) {
   const [editing, setEditing] = createSignal(false);
   const [error, setError] = createSignal("");
   const save = async (e: SubmitEvent) => {
@@ -39,13 +39,13 @@ function ChosenLimit(props: { user: UserInfo; onSaved: (u: UserInfo) => void }) 
     const limit = Number(raw);
     setError("");
     try {
-      const u = await call(
+      await call(
         api.PUT("/api/ui/admin/users/{id}/chosen-alias-limit", {
           params: { path: { id: props.user.id } },
           body: { limit },
         }),
       );
-      props.onSaved(u);
+      props.onSaved();
       setEditing(false);
     } catch (err) {
       setError(String(err instanceof Error ? err.message : err));
@@ -89,9 +89,9 @@ function ChosenLimit(props: { user: UserInfo; onSaved: (u: UserInfo) => void }) 
 }
 
 export function Admin() {
-  const [queue] = createResource(() => call(api.GET("/api/ui/admin/queue")));
-  const [users, { mutate }] = createResource(() => call(api.GET("/api/ui/admin/users")));
-  const saved = (u: UserInfo) => mutate((list) => list?.map((x) => (x.id === u.id ? u : x)));
+  const queue = createMemo(() => call(api.GET("/api/ui/admin/queue")));
+  const users = createMemo(() => call(api.GET("/api/ui/admin/users")));
+  const saved = () => refresh(users);
   return (
     <section>
       <div class="heading">

@@ -1,0 +1,14 @@
+{
+  "name": "hopmail-web-gen",
+  "private": true,
+  "type": "module",
+  "description": "Generates ../src/api.gen.ts. A package of its own because openapi-typescript drives the TypeScript 5 compiler API, which the UI's TypeScript 7 (the native compiler) doesn't have.",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "gen": "openapi-typescript ../../openapi/public.openapi.json -o ../src/api.gen.ts"
+  },
+  "devDependencies": {
+    "openapi-typescript": "^7.13.0",
+    "typescript": "~5.9.3"
+  }
+}

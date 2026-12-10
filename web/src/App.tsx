@@ -1,9 +1,11 @@
 import {
-  createResource,
+  createMemo,
   createSignal,
-  ErrorBoundary,
+  Errored,
+  Loading,
   Match,
-  onCleanup,
+  onSettled,
+  refresh,
   Show,
   Switch,
 } from "solid-js";
@@ -22,7 +24,8 @@ function currentPage(): Page {
 }
 
 export function App() {
-  const [me, { refetch }] = createResource(async () => {
+  // `null` when signed out. A refresh keeps the page on screen until the new answer lands.
+  const me = createMemo(async (): Promise<Me | null> => {
     try {
       return await call(api.GET("/api/ui/me"));
     } catch (e) {
@@ -31,27 +34,26 @@ export function App() {
     }
   });
   const [page, setPage] = createSignal<Page>(currentPage());
-  const onHash = () => setPage(currentPage());
-  window.addEventListener("hashchange", onHash);
-  onCleanup(() => window.removeEventListener("hashchange", onHash));
+  onSettled(() => {
+    const onHash = () => setPage(currentPage());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  });
 
   return (
-    <Switch>
-      <Match when={me.loading}>
-        <div class="center muted">Loading…</div>
-      </Match>
-      <Match when={me.error}>
+    <Errored
+      fallback={(e) => (
         <div class="center">
-          <p class="error">The server can't be reached: {String(me.error)}</p>
+          <p class="error">The server can't be reached: {String(e())}</p>
         </div>
-      </Match>
-      <Match when={me() === null}>
-        <SignIn />
-      </Match>
-      <Match when={me()}>
-        {(m) => <Shell me={m()} page={page()} onChange={() => refetch()} />}
-      </Match>
-    </Switch>
+      )}
+    >
+      <Loading fallback={<div class="center muted">Loading…</div>}>
+        <Show when={me()} fallback={<SignIn />}>
+          {(m) => <Shell me={m()} page={page()} onChange={() => refresh(me)} />}
+        </Show>
+      </Loading>
+    </Errored>
   );
 }
 
@@ -71,7 +73,7 @@ function SignIn() {
 
 function Shell(props: { me: Me; page: Page; onChange: () => void }) {
   const link = (p: Page, label: string) => (
-    <a href={`#${p}`} classList={{ active: props.page === p }}>
+    <a href={`#${p}`} class={{ active: props.page === p }}>
       {label}
     </a>
   );
@@ -94,31 +96,33 @@ function Shell(props: { me: Me; page: Page; onChange: () => void }) {
         </form>
       </header>
       <main>
-        <ErrorBoundary
+        <Errored
           fallback={(e) => (
             <p class="error">
-              {e instanceof SignedOut ? "Your session ended. Reload to sign in." : String(e)}
+              {e() instanceof SignedOut ? "Your session ended. Reload to sign in." : String(e())}
             </p>
           )}
         >
-          <Switch>
-            <Match when={props.page === "aliases"}>
-              <Aliases me={props.me} />
-            </Match>
-            <Match when={props.page === "tokens"}>
-              <Tokens me={props.me} />
-            </Match>
-            <Match when={props.page === "history"}>
-              <History me={props.me} />
-            </Match>
-            <Match when={props.page === "account"}>
-              <Account me={props.me} onChange={props.onChange} />
-            </Match>
-            <Match when={props.page === "admin" && props.me.admin}>
-              <Admin />
-            </Match>
-          </Switch>
-        </ErrorBoundary>
+          <Loading fallback={<p class="muted">Loading…</p>}>
+            <Switch>
+              <Match when={props.page === "aliases"}>
+                <Aliases me={props.me} />
+              </Match>
+              <Match when={props.page === "tokens"}>
+                <Tokens me={props.me} />
+              </Match>
+              <Match when={props.page === "history"}>
+                <History me={props.me} />
+              </Match>
+              <Match when={props.page === "account"}>
+                <Account me={props.me} onChange={props.onChange} />
+              </Match>
+              <Match when={props.page === "admin" && props.me.admin}>
+                <Admin />
+              </Match>
+            </Switch>
+          </Loading>
+        </Errored>
       </main>
     </>
   );

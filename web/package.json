@@ -6,7 +6,7 @@
   "license": "MIT OR Apache-2.0",
   "scripts": {
     "dev": "vite",
-    "gen": "openapi-typescript ../openapi/public.openapi.json -o src/api.gen.ts",
+    "gen": "pnpm -C gen run gen",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -16,18 +16,18 @@
   "dependencies": {
     "@noble/ciphers": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "@solidjs/web": "2.0.4",
     "age-encryption": "^0.3.1",
     "openapi-fetch": "^0.17.0",
-    "solid-js": "^2.0.4"
+    "solid-js": "2.0.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.0",
-    "@solidjs/testing-library": "^0.8.10",
+    "@solidjs/testing-library": "1.0.0-rc.2",
     "jsdom": "^31.0.1",
-    "openapi-typescript": "^7.13.0",
     "typescript": "~7.0.2",
     "vite": "^8.4.1",
-    "vite-plugin-solid": "^2.11.0",
+    "vite-plugin-solid": "3.0.0-next.27",
     "vitest": "^5.1.2"
   },
   "packageManager": "pnpm@12.25.1"

@@ -1,4 +1,4 @@
-import { createResource, For, Match, Show, Switch } from "solid-js";
+import { createMemo, Errored, For, Loading, Match, Show, Switch } from "solid-js";
 import { Unlock } from "./Account";
 import { api, call, listAliases, type Me } from "./api";
 import { type HistoryRecord, identity, openHistory, openSealed } from "./keys";
@@ -20,25 +20,25 @@ function size(bytes: number): string {
 }
 
 export function History(props: { me: Me }) {
-  const [records] = createResource(identity, async () => {
+  // Read only once unlocked; reopened when the identity changes.
+  const records = createMemo(async (): Promise<HistoryRecord[]> => {
+    if (!identity()) return [];
     const page = await call(api.GET("/api/ui/history", { params: { query: {} } }));
     return (await openHistory(props.me.id, page)).reverse();
   });
   // Alias id → address: from the history's own `created` records, then the alias list.
-  const [names] = createResource(
-    () => ({ id: identity(), list: records() }),
-    async ({ list }) => {
-      const m = new Map<string, string>();
-      for (const r of list ?? [])
-        if (r.type === "created" && r.alias && r.email) m.set(r.alias, r.email);
-      for (const a of await listAliases(props.me.accountId)) {
-        const e = a.email ?? (a.sealedEmail ? await openSealed(a.sealedEmail) : null);
-        if (e && !m.has(a.id)) m.set(a.id, e);
-      }
-      return m;
-    },
-  );
-  const name = (id?: string) => (id && names()?.get(id)) ?? "an alias";
+  const names = createMemo(async () => {
+    const list = records();
+    const accountId = props.me.accountId;
+    const m = new Map<string, string>();
+    for (const r of list) if (r.type === "created" && r.alias && r.email) m.set(r.alias, r.email);
+    for (const a of await listAliases(accountId)) {
+      const e = a.email ?? (a.sealedEmail ? await openSealed(a.sealedEmail) : null);
+      if (e && !m.has(a.id)) m.set(a.id, e);
+    }
+    return m;
+  });
+  const name = (id?: string) => (id && names().get(id)) ?? "an alias";
 
   const line = (r: HistoryRecord) => {
     switch (r.type) {
@@ -88,7 +88,28 @@ export function History(props: { me: Me }) {
       <div class="heading">
         <h2>History</h2>
       </div>
-      <Switch>
+      <Switch
+        fallback={
+          <Errored fallback={(e) => <p class="error">{String(e())}</p>}>
+            <Loading fallback={<p class="muted">Opening…</p>}>
+              <Show when={records().length > 0} fallback={<p class="muted empty">Nothing yet.</p>}>
+                <table class="list">
+                  <tbody>
+                    <For each={records()}>
+                      {(r) => (
+                        <tr>
+                          <td class="muted nowrap">{when(r.at)}</td>
+                          <td>{line(r)}</td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              </Show>
+            </Loading>
+          </Errored>
+        }
+      >
         <Match when={!props.me.hasAccountKey}>
           <p class="card notice small">
             History is sealed to your account key: <a href="#account">set one up</a> to start
@@ -97,29 +118,6 @@ export function History(props: { me: Me }) {
         </Match>
         <Match when={!identity()}>
           <Unlock />
-        </Match>
-        <Match when={records.loading}>
-          <p class="muted">Opening…</p>
-        </Match>
-        <Match when={records.error}>
-          <p class="error">{String(records.error)}</p>
-        </Match>
-        <Match when={(records() ?? []).length === 0}>
-          <p class="muted empty">Nothing yet.</p>
-        </Match>
-        <Match when={records()}>
-          <table class="list">
-            <tbody>
-              <For each={records()}>
-                {(r) => (
-                  <tr>
-                    <td class="muted nowrap">{when(r.at)}</td>
-                    <td>{line(r)}</td>
-                  </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
         </Match>
       </Switch>
     </section>

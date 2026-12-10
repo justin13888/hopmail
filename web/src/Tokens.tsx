@@ -1,8 +1,8 @@
-import { createResource, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, refresh, Show } from "solid-js";
 import { api, call, type Me } from "./api";
 
 export function Tokens(props: { me: Me }) {
-  const [tokens, { refetch }] = createResource(() => call(api.GET("/api/ui/tokens")));
+  const tokens = createMemo(() => call(api.GET("/api/ui/tokens")));
   const [secret, setSecret] = createSignal<{ name: string; value: string } | null>(null);
   const [error, setError] = createSignal("");
 
@@ -16,7 +16,7 @@ export function Tokens(props: { me: Me }) {
       const issued = await call(api.POST("/api/ui/tokens", { body }));
       setSecret({ name: issued.token.name, value: issued.secret });
       form.reset();
-      await refetch();
+      refresh(tokens);
     } catch (err) {
       setError(String(err instanceof Error ? err.message : err));
     }
@@ -25,7 +25,7 @@ export function Tokens(props: { me: Me }) {
   const revoke = async (id: string, name: string) => {
     if (!confirm(`Revoke “${name}”? Anything using it stops working.`)) return;
     await call(api.DELETE("/api/ui/tokens/{id}", { params: { path: { id } } }));
-    await refetch();
+    refresh(tokens);
   };
 
   return (
@@ -68,7 +68,7 @@ export function Tokens(props: { me: Me }) {
       <Show when={error()}>
         <p class="error">{error()}</p>
       </Show>
-      <Show when={(tokens() ?? []).length > 0} fallback={<p class="muted empty">No tokens yet.</p>}>
+      <Show when={tokens().length > 0} fallback={<p class="muted empty">No tokens yet.</p>}>
         <table class="list">
           <thead>
             <tr>

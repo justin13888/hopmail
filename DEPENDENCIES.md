@@ -81,16 +81,17 @@ Web packages install through pnpm, which refuses releases younger than a week
 
 | Package | Used for | Why this one |
 |---|---|---|
-| solid-js | The UI | Fine-grained reactivity, ~7 KB |
-| age-encryption | Account keys: hybrid post-quantum identities, opening what the relay sealed to them | typage, age's own TypeScript implementation by its author; interoperates with the Rust `age` the relay seals with. Most of the UI's 62 KB (gzipped) |
+| solid-js | The UI | Fine-grained reactivity, with async reads and optimistic writes built in; ~23 KB with its renderer |
+| @solidjs/web | Solid's DOM renderer and JSX types | Solid's own; split out of solid-js in 2.0 |
+| age-encryption | Account keys: hybrid post-quantum identities, opening what the relay sealed to them | typage, age's own TypeScript implementation by its author; interoperates with the Rust `age` the relay seals with. Most of the UI's 78 KB (gzipped) |
 | @noble/hashes | Argon2id and HKDF for wrapping the account key | Audited, no dependencies; already under age-encryption |
 | @noble/ciphers | XChaCha20-Poly1305 for the wrappings | Audited, no dependencies; already under age-encryption |
 | openapi-fetch | API calls | Types from the committed OpenAPI document; 6 KB, no runtime validation weight |
 | @biomejs/biome | Lint and format (dev) | One fast binary instead of ESLint plus Prettier and their plugins |
-| openapi-typescript | Generating `api.gen.ts` (dev) | The companion to openapi-fetch |
-| typescript | Type-checking (dev) | 5.x, which openapi-typescript requires |
+| openapi-typescript | Generating `api.gen.ts` (dev, in `web/gen/`) | The companion to openapi-fetch. It drives the TypeScript 5 compiler API, so it lives in a workspace package of its own with `typescript` 5.x |
+| typescript | Type-checking (dev) | 7.x, the native compiler; 5.x only in `web/gen/`, for openapi-typescript |
 | vite | Dev server and build (dev) | The standard; Solid's plugin targets it |
-| vite-plugin-solid | Solid's JSX compiler (dev) | Solid's own |
+| vite-plugin-solid | Solid's JSX compiler (dev) | Solid's own. A 3.0 prerelease, the first line that compiles Solid 2 |
 | vitest | Component tests (dev) | Runs on the build's own Vite config and Solid plugin, so tests compile as the UI does |
-| @solidjs/testing-library | Rendering components in tests (dev) | Solid's own binding of Testing Library |
+| @solidjs/testing-library | Rendering components in tests (dev) | Solid's own binding of Testing Library. A 1.0 release candidate, the first line for Solid 2 |
 | jsdom | The DOM tests render into (dev) | The environment vitest and Testing Library are tested against |

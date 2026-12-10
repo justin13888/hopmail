@@ -1,6 +1,10 @@
 # Supply-chain settings. Every direct dependency is reviewed in DEPENDENCIES.md and locked in
 # pnpm-lock.yaml; these limit what any dependency, direct or not, can do.
 
+# gen/ holds the API type generator, kept apart for its TypeScript 5 (gen/package.json).
+packages:
+  - gen
+
 # Don't install a version published less than a week ago: most malicious releases are caught
 # and pulled within days.
 minimumReleaseAge: 10080

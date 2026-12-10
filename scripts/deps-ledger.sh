@@ -10,8 +10,11 @@ import json, re, subprocess, sys
 meta = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"]))
 rust = {d["name"] for p in meta["packages"] for d in p["dependencies"] if not d.get("path")}
-pkg = json.load(open("web/package.json"))
-web = set(pkg.get("dependencies", {})) | set(pkg.get("devDependencies", {}))
+# The web workspace: the UI's own package, and web/gen/'s for the API type generator.
+web = set()
+for path in ("web/package.json", "web/gen/package.json"):
+    pkg = json.load(open(path))
+    web |= set(pkg.get("dependencies", {})) | set(pkg.get("devDependencies", {}))
 
 doc = open("DEPENDENCIES.md").read()
 sections = re.split(r"^## ", doc, flags=re.M)

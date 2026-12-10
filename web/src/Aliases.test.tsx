@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Aliases } from "./Aliases";
 import type { MaskedEmail, Me } from "./api";
@@ -23,18 +23,39 @@ const alias = (id: string, messageCount: number, pendingCount: number): MaskedEm
   rate: null,
 });
 
+// A fake relay holding the two aliases; `refuse` makes the next update fail.
+const relay = vi.hoisted(() => ({
+  states: {} as Record<string, string>,
+  refuse: false,
+  updates: 0,
+}));
+
 vi.mock("./api", async (original) => {
   const real = await original<typeof import("./api")>();
   return {
     ...real,
-    listAliases: async () => [alias("busy", 42, 3), alias("idle", 7, 0)],
+    listAliases: async () =>
+      [alias("busy", 42, 3), alias("idle", 7, 0)].map((a) => ({
+        ...a,
+        state: (relay.states[a.id] ?? a.state) as MaskedEmail["state"],
+      })),
+    updateAlias: async (_account: string, id: string, patch: { state: string }) => {
+      relay.updates += 1;
+      if (relay.refuse) throw new Error("refused");
+      relay.states[id] = patch.state;
+    },
   };
 });
 
 // Shown while the account key is locked; it reads the key from the relay, which isn't here.
 vi.mock("./Account", () => ({ Unlock: () => null }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  relay.states = {};
+  relay.refuse = false;
+  relay.updates = 0;
+});
 
 const me = { name: "user", admin: false, hasAccountKey: true, accountId: "a1" } as Me;
 
@@ -57,5 +78,40 @@ describe("the Messages column", () => {
     const since = `since online at ${new Date(SINCE).toLocaleString()}`;
     expect(screen.getByRole("columnheader", { name: "Messages" }).title).toContain(since);
     expect(screen.getByText((t) => t.includes(since))).toBeTruthy();
+  });
+});
+
+/** The State cell of the row whose address is `id@example.test`. */
+function state(id: string) {
+  const row = screen.getByText(`${id}@example.test`).closest("tr");
+  return row?.querySelectorAll("td")[1]?.textContent ?? "";
+}
+
+/** Picks `to` in the row's "Change state" select. */
+function change(id: string, to: string) {
+  const row = screen.getByText(`${id}@example.test`).closest("tr");
+  const select = row?.querySelector("select") as HTMLSelectElement;
+  select.value = to;
+  fireEvent.change(select);
+}
+
+describe("changing an alias's state", () => {
+  it("keeps the server's new state", async () => {
+    render(() => <Aliases me={me} />);
+    await screen.findByText("busy@example.test");
+    change("busy", "paused");
+    await waitFor(() => expect(relay.updates).toBe(1));
+    // Past the action: the optimistic guess has reverted, so what shows is the refreshed list.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(state("busy")).toBe("paused");
+  });
+
+  it("reverts and says why when the server refuses", async () => {
+    relay.refuse = true;
+    render(() => <Aliases me={me} />);
+    await screen.findByText("busy@example.test");
+    change("busy", "paused");
+    await screen.findByText("refused");
+    expect(state("busy")).toBe("enabled");
   });
 });
