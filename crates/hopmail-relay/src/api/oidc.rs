@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use hopmail_core::config::OidcConfig;
+use hopmail_core::config::{OidcConfig, TemplatePart, parse_target_template};
 use hopmail_core::hash::token_digest;
 use hopmail_core::telemetry::kind;
 use kynos::middleware::cookies::SetCookieHeaders;
@@ -346,6 +346,57 @@ fn claim_str(c: &Claims, k: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A string claim, except `email` while `email_verified` is false.
+fn trusted_claim(c: &Claims, k: &str) -> Option<String> {
+    let verified = c
+        .rest
+        .get("email_verified")
+        .and_then(serde_json::Value::as_bool)
+        != Some(false);
+    claim_str(c, k).filter(|_| verified || k != "email")
+}
+
+/// A new user's delivery target: `target_template` filled from string claims when it's set,
+/// else `target_claim`'s value. `None` (the user falls back to `default_target`) when a claim
+/// the template names is missing, or the result isn't one plain address; that is logged with
+/// the claim names only, never their values.
+fn target_of(c: &Claims, cfg: &OidcConfig) -> Option<String> {
+    let Some(t) = cfg.target_template.as_deref() else {
+        return trusted_claim(c, &cfg.target_claim);
+    };
+    // Validated at startup, so this only fails on a config built without `validate`.
+    let parts = parse_target_template(t).ok()?;
+    let mut out = String::new();
+    for p in parts {
+        match p {
+            TemplatePart::Text(s) => out.push_str(s),
+            TemplatePart::Claim(k) => {
+                let Some(v) = trusted_claim(c, k) else {
+                    tracing::warn!(
+                        kind = kind::OIDC,
+                        claim = k,
+                        "target_template names a claim the ID token lacks; a new user gets no target"
+                    );
+                    return None;
+                };
+                out.push_str(&v);
+            }
+        }
+    }
+    // A claim value holding its own `@` or spaces would make an address the template's author
+    // didn't mean, such as `alice@corp.test@mail.test`.
+    if out.matches('@').count() != 1
+        || out.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+    {
+        tracing::warn!(
+            kind = kind::OIDC,
+            "target_template didn't give one plain address; a new user gets no target"
+        );
+        return None;
+    }
+    Some(out)
+}
+
 /// Where the provider sends the browser back.
 #[kynos::get("/auth/callback", operation_id = "callback")]
 pub(super) async fn callback(
@@ -425,13 +476,7 @@ pub(super) async fn callback(
         .or_else(|| claim_str(&claims, "preferred_username"))
         .or_else(|| claim_str(&claims, "email"))
         .unwrap_or_else(|| claims.sub.clone());
-    let verified = claims
-        .rest
-        .get("email_verified")
-        .and_then(serde_json::Value::as_bool)
-        != Some(false);
-    let target = claim_str(&claims, &o.cfg.target_claim)
-        .filter(|_| verified || o.cfg.target_claim != "email");
+    let target = target_of(&claims, &o.cfg);
     // Sealed to the drain like every target; one that isn't an address is dropped.
     let sealed_target = target.and_then(|t| ctx.parts.aliases.seal_target(&t).ok());
     let user = User {
@@ -631,6 +676,78 @@ mod tests {
                 (oidc.clone(), "a number".to_owned()),
                 (oidc, "an array without strings".to_owned()),
             ]
+        );
+    }
+
+    fn cfg(target_claim: Option<&str>, template: Option<&str>) -> OidcConfig {
+        let mut v = serde_json::json!({
+            "issuer": "https://id.test",
+            "client_id": "hop",
+            "client_secret_file": "/s",
+            "target_template": template,
+        });
+        if let Some(c) = target_claim {
+            v["target_claim"] = c.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn token(rest: &str) -> Claims {
+        serde_json::from_str(&format!(
+            r#"{{"iss":"https://id.test","aud":"hop","exp":1,"sub":"s"{rest}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn target_from_a_claim() {
+        let c = token(r#","email":"me@x.test","upn":"me@corp.test""#);
+        assert_eq!(
+            target_of(&c, &cfg(None, None)).as_deref(),
+            Some("me@x.test")
+        );
+        assert_eq!(
+            target_of(&c, &cfg(Some("upn"), None)).as_deref(),
+            Some("me@corp.test")
+        );
+        let unverified = token(r#","email":"me@x.test","email_verified":false"#);
+        assert_eq!(target_of(&unverified, &cfg(None, None)), None);
+    }
+
+    #[test]
+    fn target_from_a_template() {
+        let t = cfg(Some("email"), Some("{preferred_username}.{sub2}@mail.test"));
+        let c = token(r#","email":"me@x.test","preferred_username":"me","sub2":"7""#);
+        assert_eq!(target_of(&c, &t).as_deref(), Some("me.7@mail.test"));
+        // The template replaces `target_claim` entirely: a missing claim means no target.
+        assert_eq!(target_of(&token(r#","email":"me@x.test""#), &t), None);
+        // Empty and non-string claims count as missing.
+        assert_eq!(
+            target_of(&token(r#","preferred_username":"","sub2":"7""#), &t),
+            None
+        );
+        assert_eq!(
+            target_of(&token(r#","preferred_username":3,"sub2":"7""#), &t),
+            None
+        );
+    }
+
+    #[test]
+    fn a_template_refuses_values_that_change_the_address() {
+        let t = cfg(None, Some("{preferred_username}@mail.test"));
+        for bad in ["me@corp.test", "me you", "me\\n"] {
+            let c = token(&format!(r#","preferred_username":"{bad}""#));
+            assert_eq!(target_of(&c, &t), None, "{bad}");
+        }
+        // `{email}` alone is one address, but only while it's verified.
+        let e = cfg(None, Some("{email}"));
+        assert_eq!(
+            target_of(&token(r#","email":"me@x.test""#), &e).as_deref(),
+            Some("me@x.test")
+        );
+        assert_eq!(
+            target_of(&token(r#","email":"me@x.test","email_verified":false"#), &e),
+            None
         );
     }
 

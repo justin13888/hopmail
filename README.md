@@ -330,6 +330,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `mta_sts.mx`, `mta_sts.max_age` | `[hostname]`, `7d` | |
 | `oidc.admin_group`, `oidc.user_group` | none | Admins; if set, the only users allowed to sign in |
 | `oidc.target_claim` | `email` | A new user's delivery target (only if `email_verified` isn't false) |
+| `oidc.target_template` | none | Replaces `target_claim`: a new user's target built from string claims, e.g. `{preferred_username}@mail.example.com`. A missing claim, or a result that isn't one address, leaves them on `default_target`. Use claims users can't choose themselves |
 | `oidc.session_ttl` | `12h` | |
 
 **`[relay.link]`**
