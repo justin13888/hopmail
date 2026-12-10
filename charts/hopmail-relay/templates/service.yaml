@@ -9,6 +9,9 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.smtpService.type }}
+  {{- with .Values.smtpService.clusterIP }}
+  clusterIP: {{ . }}
+  {{- end }}
   {{- if ne .Values.smtpService.type "ClusterIP" }}
   externalTrafficPolicy: {{ .Values.smtpService.externalTrafficPolicy }}
   {{- end }}
@@ -18,7 +21,7 @@ spec:
   selector: {{- include "hopmail.selector" . | nindent 4 }}
   ports:
     - name: smtp
-      port: 25
+      port: {{ .Values.smtpService.port }}
       targetPort: smtp
 ---
 {{- end }}
@@ -33,6 +36,9 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.linkService.type }}
+  {{- with .Values.linkService.clusterIP }}
+  clusterIP: {{ . }}
+  {{- end }}
   {{- with .Values.linkService.loadBalancerClass }}
   loadBalancerClass: {{ . }}
   {{- end }}
