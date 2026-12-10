@@ -38,6 +38,13 @@ pub enum Request {
         /// `default_target` unless an alias has its own.
         target: Option<String>,
     },
+    /// Sets how many addresses a user may choose, deleted ones included.
+    UserSetLimit {
+        /// The user id (`local:…` or `oidc:…`).
+        id: String,
+        /// The new limit. Below what they hold, it only stops new choices.
+        limit: u32,
+    },
     /// Every user.
     UserList,
     /// Removes a user, revokes their tokens and deletes their aliases.
@@ -230,6 +237,17 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                     s.put_user(&u)?;
                     Ok(Some(u))
                 })
+                .await
+            {
+                Ok(Some(u)) => Response::Users(vec![u]),
+                Ok(None) => Response::Error(format!("no user `{id}`")),
+                Err(e) => err(&e),
+            }
+        }
+        Request::UserSetLimit { id, limit } => {
+            let key = id.clone();
+            match store
+                .run(move |s| s.set_chosen_alias_limit(&key, limit))
                 .await
             {
                 Ok(Some(u)) => Response::Users(vec![u]),
@@ -510,6 +528,34 @@ mod tests {
         };
         assert!(
             matches!(handle(missing, &al, &sp).await, Response::Error(e) if e.contains("no user"))
+        );
+    }
+
+    #[tokio::test]
+    async fn set_limit_changes_only_the_limit() {
+        let (_d, al, sp) = relay();
+        let add = Request::UserAdd {
+            name: "alice".into(),
+            target: None,
+            admin: Some(true),
+        };
+        let Response::Users(made) = handle(add, &al, &sp).await else {
+            panic!("not users")
+        };
+        assert_eq!(made[0].chosen_alias_limit, al.chosen_alias_limit());
+        let set = |id: &str| Request::UserSetLimit {
+            id: id.into(),
+            limit: 3,
+        };
+        let Response::Users(got) = handle(set("local:alice"), &al, &sp).await else {
+            panic!("not users")
+        };
+        assert_eq!(
+            (got[0].chosen_alias_limit, got[0].admin, got[0].created_at),
+            (3, true, made[0].created_at)
+        );
+        assert!(
+            matches!(handle(set("local:nobody"), &al, &sp).await, Response::Error(e) if e.contains("no user"))
         );
     }
 
