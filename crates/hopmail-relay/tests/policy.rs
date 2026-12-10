@@ -20,6 +20,8 @@ struct Queue {
     /// The key recipients are hashed with in logs.
     hash: hopmail_core::hash::HashKey,
     metrics: hopmail_relay::metrics::RelayMetrics,
+    /// `shop@example.org`'s alias id.
+    shop_id: String,
     _stop: watch::Sender<bool>,
     _dir: tempfile::TempDir,
 }
@@ -88,6 +90,7 @@ require = {{ spf_domain = "fwd.example" }}
         created_at: 0,
     };
     parts.aliases.ensure_user(user).await.unwrap();
+    let mut shop_id = String::new();
     for (email, class) in [
         ("shop@example.org", None),
         ("duck@example.org", Some("duck")),
@@ -99,7 +102,10 @@ require = {{ spf_domain = "fwd.example" }}
             state: Some(AliasState::Enabled),
             ..NewAlias::default()
         };
-        parts.aliases.create("local:me", req).await.unwrap();
+        let a = parts.aliases.create("local:me", req).await.unwrap();
+        if class.is_none() {
+            shop_id = a.id;
+        }
     }
     let spool = parts.spool.clone();
     let metrics = parts.metrics.clone();
@@ -119,6 +125,7 @@ require = {{ spf_domain = "fwd.example" }}
         spool,
         hash,
         metrics,
+        shop_id,
         _stop: stop_tx,
         _dir: dir,
     }
@@ -193,6 +200,11 @@ async fn accepts_and_spools() {
     let r = c.send("a@shop.test", "shop@example.org", MSG).await;
     assert!(r.starts_with("250 2.0.0"), "{r}");
     assert_eq!(q.spool.usage().messages, 1);
+    assert_eq!(
+        q.spool.pending(&q.shop_id),
+        1,
+        "pending until the drain acks"
+    );
 
     // Each step is at info under the message's id: end of DATA, why it wasn't handed over (no
     // drain is connected), and the spooling.

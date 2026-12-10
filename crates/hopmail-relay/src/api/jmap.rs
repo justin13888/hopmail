@@ -9,7 +9,9 @@
 //!   all four.
 //! - State `paused` (refused with 450) exists besides the four standard ones.
 //! - Extra properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email`
-//!   on create (a chosen address instead of a generated one). `target` is admin-only and
+//!   on create (a chosen address instead of a generated one). `pendingCount` (read-only) is how
+//!   many accepted messages the drain hasn't acked yet; it's kept in memory only, so it counts
+//!   from `pendingSince`, when the relay started. `target` is admin-only and
 //!   write-only (it's sealed to the drain); `get` says only `hasTarget`. `chosen` (read-only)
 //!   says the address was chosen, so it counts toward the owner's limit.
 //! - Each user may choose only so many addresses, deleted ones included; past that, `create`
@@ -32,6 +34,7 @@ use super::principal::Principal;
 use super::{Ctx, account_id};
 use crate::aliases::{AliasError, AliasPatch, NewAlias, Note};
 use crate::model::{Alias, AliasState, Scope, parse_rfc3339, rfc3339};
+use crate::spool::Spool;
 
 /// `urn:ietf:params:jmap:core`.
 pub const CORE: &str = "urn:ietf:params:jmap:core";
@@ -165,8 +168,9 @@ fn method_error(kind: &str, description: impl Into<String>) -> (String, Value) {
     )
 }
 
-/// The MaskedEmail object.
-fn masked(a: &Alias, admin: bool) -> Value {
+/// The MaskedEmail object. `pendingCount` is kept in memory only, so it counts from
+/// `pendingSince`, when the relay started.
+fn masked(a: &Alias, admin: bool, spool: &Spool) -> Value {
     let mut v = json!({
         "id": a.id,
         // The directory doesn't hold addresses: known on creation, sealed to the owner after.
@@ -182,6 +186,8 @@ fn masked(a: &Alias, admin: bool) -> Value {
         "lastMessageAt": a.last_message_at.map(rfc3339),
         "class": a.class,
         "messageCount": a.message_count,
+        "pendingCount": spool.pending(&a.id),
+        "pendingSince": rfc3339(spool.pending_since()),
         "expiresAt": a.expires_at.map(rfc3339),
         "maxMessages": a.max_messages,
         "rate": a.rate,
@@ -439,7 +445,9 @@ async fn get(
     let (state, mine) = ctx.mine(&who.user).await?;
     let (list, not_found): (Vec<Value>, Vec<String>) = match ids {
         None => (
-            mine.iter().map(|a| masked(a, who.admin)).collect(),
+            mine.iter()
+                .map(|a| masked(a, who.admin, &ctx.parts.spool))
+                .collect(),
             Vec::new(),
         ),
         Some(ids) => {
@@ -447,7 +455,7 @@ async fn get(
             let mut missing = Vec::new();
             for id in ids {
                 match mine.iter().find(|a| a.id == id) {
-                    Some(a) => list.push(masked(a, who.admin)),
+                    Some(a) => list.push(masked(a, who.admin, &ctx.parts.spool)),
                     None => missing.push(id),
                 }
             }
@@ -519,7 +527,7 @@ async fn set(
         match ctx.parts.aliases.create(&who.user, req).await {
             Ok(a) => {
                 crate::metrics::inc(&ctx.parts.metrics.aliases_created, &[("via", "jmap")]);
-                created.insert(cid, masked(&a, who.admin));
+                created.insert(cid, masked(&a, who.admin, &ctx.parts.spool));
             }
             Err(e) => {
                 not_created.insert(cid, alias_set_error(&e));
