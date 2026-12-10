@@ -24,7 +24,7 @@ struct Queue {
 }
 
 /// `limits` is a `[relay.limits]` section, or empty; the banner delay is off unless it sets one.
-async fn start(limits: &str, verify: Offline) -> Queue {
+async fn start(limits: &str, verify: impl hopmail_relay::auth::Verify) -> Queue {
     let limits = if limits.contains("banner_delay") {
         limits.to_owned()
     } else if limits.contains("[relay.limits]") {
@@ -393,6 +393,30 @@ async fn handoff_needs_the_class_sender() {
     let refused = logs.refused();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0]["dkim_pass"], "other.example");
+}
+
+/// A forwarder qualifies on its MAIL FROM domain's SPF even when its HELO name's SPF fails.
+#[cfg(feature = "fuzzing")]
+#[tokio::test]
+async fn handoff_spf_matches_mail_from_not_helo() {
+    let dns = hopmail_relay::auth::Dns::fixed(
+        "mx.example.org",
+        &[
+            ("client.test", "v=spf1 -all"),
+            ("fwd.example", "v=spf1 ip4:127.0.0.1 -all"),
+        ],
+    );
+    let q = start("", dns).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("bounce@fwd.example", "fwd@example.org", MSG).await;
+    assert!(r.starts_with("250"), "SPF passes for fwd.example: {r}");
+    assert_eq!(q.spool.usage().messages, 1);
+    // The HELO name's own result doesn't stand in for MAIL FROM's.
+    let r = c.send("bounce@client.test", "fwd@example.org", MSG).await;
+    assert!(
+        r.starts_with("550 5.7.1"),
+        "client.test isn't fwd.example: {r}"
+    );
 }
 
 #[tokio::test]
