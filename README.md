@@ -121,6 +121,8 @@ A forwarding service sends everything to one destination you give it. Make that 
 
 Which forwarded alias a message arrived on is only as reliable as the headers the forwarder adds. DuckDuckGo doesn't document them; *to be measured* from real forwarded mail.
 
+A forwarder's reply feature (DuckDuckGo's "Duck Address replies") needs the destination's domain to send mail, as the destination address. hopmail's domains send nothing, so replies through the forwarder aren't available with hopmail alone; receiving is unaffected.
+
 ## Policy
 
 Each check runs at the earliest stage that has its information.
@@ -255,6 +257,7 @@ Besides the MX record for the relay's `hostname`, with `A`/`AAAA` records for th
 - **MTA-STS** tells senders to require TLS with a valid certificate. Set `api.mta_sts`, serve the API as `https://mta-sts.<domain>` for each domain (a certificate for that name), and publish `_mta-sts.<domain> TXT "v=STSv1; id=…"` with the id the relay logs at startup; it changes when the policy does. Start with `mode = "testing"`.
 - **TLS-RPT**: `_smtp._tls.<domain> TXT "v=TLSRPTv1; rua=mailto:…"` asks senders for daily reports of TLS failures. Point it at an alias.
 - **DANE**, for senders that validate DNSSEC, needs a signed zone: publish `_25._tcp.<hostname> TLSA 3 1 1 <hash>`, the SHA-256 of the certificate's public key (`openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | sha256sum`). Renew with the same key (certbot `--reuse-key`; cert-manager `privateKey.rotationPolicy: Never`, since newer versions default to `Always`), or publish the next key's record a few TTLs before switching. A record that doesn't match makes those senders defer, never fall back to plaintext; the relay checks hourly and warns (kind `tls`). A sender whose own resolver fails DNSSEC defers only its own mail.
+- **No sending**: hopmail never sends, so a domain that only receives through it says so, and receivers refuse mail forged from it. Publish `<domain> TXT "v=spf1 -all"`, `_dmarc.<domain> TXT "v=DMARC1; p=reject"` (add `rua=mailto:…` pointing at an alias on the same domain for aggregate reports), and either no DKIM key or the null key `*._domainkey.<domain> TXT "v=DKIM1; p="`. Skip these for a domain that also sends from elsewhere.
 
 ### The mail server
 
