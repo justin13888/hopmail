@@ -199,7 +199,7 @@ fn alias_set_error(e: &AliasError) -> Value {
         }
         AliasError::NotFound => set_error("notFound", e),
         AliasError::Exists(_) => set_error("alreadyExists", e),
-        AliasError::Deleted => set_error("forbidden", e),
+        AliasError::Deleted | AliasError::Refused(_) => set_error("forbidden", e),
         AliasError::Domain(_)
         | AliasError::Invalid(_)
         | AliasError::Class(_)

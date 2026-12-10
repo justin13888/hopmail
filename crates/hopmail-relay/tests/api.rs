@@ -510,9 +510,13 @@ async fn an_address_shown_once_is_kept_once_typed_back() {
     keep("01NOSUCHALIAS", &email)
         .await
         .assert_status(StatusCode::NOT_FOUND);
-    keep(&id, "nobody@example.org")
-        .await
-        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    let r = keep(&id, "nobody@example.org").await;
+    r.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        r.json::<Value>()["detail"],
+        "that isn't this alias's address",
+        "the web UI shows the detail as written"
+    );
     keep(&id, &email)
         .await
         .assert_status(StatusCode::NO_CONTENT);

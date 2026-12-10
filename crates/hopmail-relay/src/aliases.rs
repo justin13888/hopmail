@@ -172,6 +172,10 @@ pub enum AliasError {
     /// A deleted alias can't come back: the address may have been given out and abandoned.
     #[error("a deleted alias can't be restored")]
     Deleted,
+    /// A request the alias can't take as it stands, e.g. keeping an address that's already kept.
+    /// The message is shown to the user as written.
+    #[error("{0}")]
+    Refused(String),
     /// Sealing the note failed.
     #[error("sealing the note: {0}")]
     Seal(String),
@@ -480,7 +484,7 @@ impl Aliases {
     /// the same about an address that belongs to another alias as about one that doesn't exist.
     async fn seal_address(&self, alias: &Alias, address: &str) -> Result<String, AliasError> {
         if alias.sealed_email.is_some() {
-            return Err(AliasError::Invalid(
+            return Err(AliasError::Refused(
                 "this alias's address is already kept".into(),
             ));
         }
@@ -495,12 +499,12 @@ impl Aliases {
             })
             .await?;
         let Some(account) = account else {
-            return Err(AliasError::Invalid(
+            return Err(AliasError::Refused(
                 "set up an account key before keeping an address".into(),
             ));
         };
         if found.as_deref() != Some(alias.id.as_str()) {
-            return Err(AliasError::Invalid(
+            return Err(AliasError::Refused(
                 "that isn't this alias's address".into(),
             ));
         }
@@ -739,9 +743,13 @@ mod tests {
                 .await
             }
         };
-        let invalid = |r: Result<Alias, AliasError>| matches!(r, Err(AliasError::Invalid(_)));
+        // Each refusal renders as written, since the web UI shows it as the error's detail.
+        let refused = |r: Result<Alias, AliasError>, msg: &str| matches!(&r, Err(e @ AliasError::Refused(_)) if e.to_string() == msg);
         assert!(
-            invalid(keep(Some("local:me"), a.email.clone()).await),
+            refused(
+                keep(Some("local:me"), a.email.clone()).await,
+                "set up an account key before keeping an address"
+            ),
             "no key yet"
         );
         al.store()
@@ -751,9 +759,14 @@ mod tests {
             keep(Some("local:other"), a.email.clone()).await,
             Err(AliasError::NotFound)
         ));
-        assert!(invalid(keep(Some("local:me"), other.email.clone()).await));
-        assert!(invalid(
-            keep(Some("local:me"), "nobody@example.org".into()).await
+        let not_its = "that isn't this alias's address";
+        assert!(refused(
+            keep(Some("local:me"), other.email.clone()).await,
+            not_its
+        ));
+        assert!(refused(
+            keep(Some("local:me"), "nobody@example.org".into()).await,
+            not_its
         ));
         let kept = keep(Some("local:me"), format!(" {} ", a.email.to_uppercase()))
             .await
@@ -771,7 +784,10 @@ mod tests {
             .unwrap();
         assert_eq!(opened, a.email);
         assert!(
-            invalid(keep(Some("local:me"), a.email.clone()).await),
+            refused(
+                keep(Some("local:me"), a.email.clone()).await,
+                "this alias's address is already kept"
+            ),
             "kept once, never replaced"
         );
     }
