@@ -346,41 +346,66 @@ fn claim_str(c: &Claims, k: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Why an ID token gave a new user no delivery target.
+#[derive(Debug, PartialEq, Eq)]
+enum NoTarget<'a> {
+    /// The token lacks this claim, or it isn't a non-empty string.
+    Missing(&'a str),
+    /// The claim is `email`, and `email_verified` is false.
+    Unverified,
+    /// `target_template` didn't give one plain address.
+    NotAnAddress,
+}
+
+impl NoTarget<'_> {
+    /// Logs why, with the claim name only, never a value.
+    fn log(&self) {
+        match self {
+            Self::Missing(claim) => tracing::warn!(
+                kind = kind::OIDC,
+                claim = *claim,
+                "the ID token lacks a claim the target needs; the new user gets no target"
+            ),
+            Self::Unverified => tracing::warn!(
+                kind = kind::OIDC,
+                "the ID token's email is unverified; the new user gets no target"
+            ),
+            Self::NotAnAddress => tracing::warn!(
+                kind = kind::OIDC,
+                "target_template didn't give one plain address; the new user gets no target"
+            ),
+        }
+    }
+}
+
 /// A string claim, except `email` while `email_verified` is false.
-fn trusted_claim(c: &Claims, k: &str) -> Option<String> {
+fn trusted_claim<'a>(c: &Claims, k: &'a str) -> Result<String, NoTarget<'a>> {
+    let v = claim_str(c, k).ok_or(NoTarget::Missing(k))?;
     let verified = c
         .rest
         .get("email_verified")
         .and_then(serde_json::Value::as_bool)
         != Some(false);
-    claim_str(c, k).filter(|_| verified || k != "email")
+    if verified || k != "email" {
+        Ok(v)
+    } else {
+        Err(NoTarget::Unverified)
+    }
 }
 
 /// A new user's delivery target: `target_template` filled from string claims when it's set,
-/// else `target_claim`'s value. `None` (the user falls back to `default_target`) when a claim
-/// the template names is missing, or the result isn't one plain address; that is logged with
-/// the claim names only, never their values.
-fn target_of(c: &Claims, cfg: &OidcConfig) -> Option<String> {
+/// else `target_claim`'s value. Without one the user falls back to `default_target`.
+fn target_of<'a>(c: &Claims, cfg: &'a OidcConfig) -> Result<String, NoTarget<'a>> {
     let Some(t) = cfg.target_template.as_deref() else {
         return trusted_claim(c, &cfg.target_claim);
     };
     // Validated at startup, so this only fails on a config built without `validate`.
-    let parts = parse_target_template(t).ok()?;
+    let parts = parse_target_template(t).map_err(|_| NoTarget::NotAnAddress)?;
     let mut out = String::new();
     for p in parts {
         match p {
             TemplatePart::Text(s) => out.push_str(s),
-            TemplatePart::Claim(k) => {
-                let Some(v) = trusted_claim(c, k) else {
-                    tracing::warn!(
-                        kind = kind::OIDC,
-                        claim = k,
-                        "target_template names a claim the ID token lacks; a new user gets no target"
-                    );
-                    return None;
-                };
-                out.push_str(&v);
-            }
+            TemplatePart::Claim(k) => out.push_str(&trusted_claim(c, k)?),
         }
     }
     // A claim value holding its own `@` or spaces would make an address the template's author
@@ -388,13 +413,9 @@ fn target_of(c: &Claims, cfg: &OidcConfig) -> Option<String> {
     if out.matches('@').count() != 1
         || out.contains(|ch: char| ch.is_whitespace() || ch.is_control())
     {
-        tracing::warn!(
-            kind = kind::OIDC,
-            "target_template didn't give one plain address; a new user gets no target"
-        );
-        return None;
+        return Err(NoTarget::NotAnAddress);
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Where the provider sends the browser back.
@@ -476,11 +497,28 @@ pub(super) async fn callback(
         .or_else(|| claim_str(&claims, "preferred_username"))
         .or_else(|| claim_str(&claims, "email"))
         .unwrap_or_else(|| claims.sub.clone());
-    let target = target_of(&claims, &o.cfg);
+    let id = format!("oidc:{}", claims.sub);
+    let lookup = id.clone();
+    let known = ctx
+        .parts
+        .aliases
+        .store()
+        .run(move |s| s.user(&lookup))
+        .await
+        .map_err(|e| unavailable(&e))?
+        .is_some();
+    // Only a new user takes a target from the token; `ensure_user` keeps a stored user's own.
     // Sealed to the drain like every target; one that isn't an address is dropped.
-    let sealed_target = target.and_then(|t| ctx.parts.aliases.seal_target(&t).ok());
+    let sealed_target = if known {
+        None
+    } else {
+        target_of(&claims, &o.cfg)
+            .inspect_err(NoTarget::log)
+            .ok()
+            .and_then(|t| ctx.parts.aliases.seal_target(&t).ok())
+    };
     let user = User {
-        id: format!("oidc:{}", claims.sub),
+        id,
         name,
         sealed_target,
         account_public: None,
@@ -702,33 +740,40 @@ mod tests {
     #[test]
     fn target_from_a_claim() {
         let c = token(r#","email":"me@x.test","upn":"me@corp.test""#);
+        assert_eq!(target_of(&c, &cfg(None, None)), Ok("me@x.test".into()));
         assert_eq!(
-            target_of(&c, &cfg(None, None)).as_deref(),
-            Some("me@x.test")
-        );
-        assert_eq!(
-            target_of(&c, &cfg(Some("upn"), None)).as_deref(),
-            Some("me@corp.test")
+            target_of(&c, &cfg(Some("upn"), None)),
+            Ok("me@corp.test".into())
         );
         let unverified = token(r#","email":"me@x.test","email_verified":false"#);
-        assert_eq!(target_of(&unverified, &cfg(None, None)), None);
+        assert_eq!(
+            target_of(&unverified, &cfg(None, None)),
+            Err(NoTarget::Unverified)
+        );
+        assert_eq!(
+            target_of(&token(""), &cfg(None, None)),
+            Err(NoTarget::Missing("email"))
+        );
     }
 
     #[test]
     fn target_from_a_template() {
         let t = cfg(Some("email"), Some("{preferred_username}.{sub2}@mail.test"));
         let c = token(r#","email":"me@x.test","preferred_username":"me","sub2":"7""#);
-        assert_eq!(target_of(&c, &t).as_deref(), Some("me.7@mail.test"));
+        assert_eq!(target_of(&c, &t), Ok("me.7@mail.test".into()));
         // The template replaces `target_claim` entirely: a missing claim means no target.
-        assert_eq!(target_of(&token(r#","email":"me@x.test""#), &t), None);
+        assert_eq!(
+            target_of(&token(r#","email":"me@x.test""#), &t),
+            Err(NoTarget::Missing("preferred_username"))
+        );
         // Empty and non-string claims count as missing.
         assert_eq!(
             target_of(&token(r#","preferred_username":"","sub2":"7""#), &t),
-            None
+            Err(NoTarget::Missing("preferred_username"))
         );
         assert_eq!(
-            target_of(&token(r#","preferred_username":3,"sub2":"7""#), &t),
-            None
+            target_of(&token(r#","preferred_username":"me","sub2":3"#), &t),
+            Err(NoTarget::Missing("sub2"))
         );
     }
 
@@ -737,17 +782,17 @@ mod tests {
         let t = cfg(None, Some("{preferred_username}@mail.test"));
         for bad in ["me@corp.test", "me you", "me\\n"] {
             let c = token(&format!(r#","preferred_username":"{bad}""#));
-            assert_eq!(target_of(&c, &t), None, "{bad}");
+            assert_eq!(target_of(&c, &t), Err(NoTarget::NotAnAddress), "{bad}");
         }
         // `{email}` alone is one address, but only while it's verified.
         let e = cfg(None, Some("{email}"));
         assert_eq!(
-            target_of(&token(r#","email":"me@x.test""#), &e).as_deref(),
-            Some("me@x.test")
+            target_of(&token(r#","email":"me@x.test""#), &e),
+            Ok("me@x.test".into())
         );
         assert_eq!(
             target_of(&token(r#","email":"me@x.test","email_verified":false"#), &e),
-            None
+            Err(NoTarget::Unverified)
         );
     }
 
