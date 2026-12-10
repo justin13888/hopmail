@@ -298,15 +298,7 @@ fn groups(c: &Claims, claim: &str) -> Vec<String> {
     let Some(v) = c.rest.get(claim) else {
         return Vec::new();
     };
-    read_groups(v).unwrap_or_else(|| {
-        let shape = match v {
-            serde_json::Value::Null => "null",
-            serde_json::Value::Bool(_) => "a boolean",
-            serde_json::Value::Number(_) => "a number",
-            serde_json::Value::String(_) => "a string",
-            serde_json::Value::Array(_) => "an array without strings",
-            serde_json::Value::Object(_) => "an object",
-        };
+    read_groups(v).unwrap_or_else(|shape| {
         tracing::warn!(
             kind = kind::OIDC,
             claim,
@@ -318,27 +310,32 @@ fn groups(c: &Claims, claim: &str) -> Vec<String> {
 }
 
 /// Reads group names from a claim: an array's strings, a string split on spaces and commas, or
-/// an object's keys (as in Zitadel's `{"admin": {"<org id>": "<org domain>"}}`). `None` when a
-/// non-empty value yields no groups; an empty one is a member of none.
-fn read_groups(v: &serde_json::Value) -> Option<Vec<String>> {
-    let (got, empty): (Vec<String>, bool) = match v {
-        serde_json::Value::Array(a) => (
-            a.iter()
+/// an object's keys (as in Zitadel's `{"admin": {"<org id>": "<org domain>"}}`). An empty value
+/// is a member of none. A value that can't name a group (null, a boolean, a number, a non-empty
+/// array without strings) is an error naming its shape, never its contents.
+fn read_groups(v: &serde_json::Value) -> Result<Vec<String>, &'static str> {
+    match v {
+        serde_json::Value::Array(a) => {
+            let got: Vec<String> = a
+                .iter()
                 .filter_map(|g| g.as_str().map(str::to_owned))
-                .collect(),
-            a.is_empty(),
-        ),
-        serde_json::Value::String(s) => (
-            s.split([' ', ','])
-                .filter(|g| !g.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            s.trim_matches([' ', ',']).is_empty(),
-        ),
-        serde_json::Value::Object(o) => (o.keys().cloned().collect(), o.is_empty()),
-        _ => (Vec::new(), false),
-    };
-    (empty || !got.is_empty()).then_some(got)
+                .collect();
+            if got.is_empty() && !a.is_empty() {
+                Err("an array without strings")
+            } else {
+                Ok(got)
+            }
+        }
+        serde_json::Value::String(s) => Ok(s
+            .split([' ', ','])
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        serde_json::Value::Object(o) => Ok(o.keys().cloned().collect()),
+        serde_json::Value::Null => Err("null"),
+        serde_json::Value::Bool(_) => Err("a boolean"),
+        serde_json::Value::Number(_) => Err("a number"),
+    }
 }
 
 fn claim_str(c: &Claims, k: &str) -> Option<String> {
@@ -558,11 +555,83 @@ mod tests {
         assert_eq!(keys, ["admin", "user"]);
         // Empty values are a member of no group, not an unreadable claim.
         for empty in ["[]", r#""""#, r#"" , ""#, "{}"] {
-            assert_eq!(read(empty), Some(Vec::new()), "{empty}");
+            assert_eq!(read(empty), Ok(Vec::new()), "{empty}");
         }
-        for unreadable in ["null", "true", "3", "[1, {}]"] {
-            assert_eq!(read(unreadable), None, "{unreadable}");
+        for (unreadable, shape) in [
+            ("null", "null"),
+            ("true", "a boolean"),
+            ("3", "a number"),
+            ("[1, {}]", "an array without strings"),
+        ] {
+            assert_eq!(read(unreadable), Err(shape), "{unreadable}");
         }
+    }
+
+    /// Collects each warning's `kind` and `shape` fields.
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+            *m.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            #[derive(Default)]
+            struct Fields(String, String);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                    match f.name() {
+                        "kind" => self.0 = v.to_owned(),
+                        "shape" => self.1 = v.to_owned(),
+                        _ => {}
+                    }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            let mut f = Fields::default();
+            e.record(&mut f);
+            self.0.lock().unwrap().push((f.0, f.1));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn unreadable_groups_claim_warns() {
+        let claims = |groups: &str| -> Claims {
+            serde_json::from_str(&format!(
+                r#"{{"iss":"https://id.test","aud":"hop","exp":1,"sub":"s","groups":{groups}}}"#
+            ))
+            .unwrap()
+        };
+        let w = Warnings::default();
+        tracing::subscriber::with_default(w.clone(), || {
+            for unreadable in ["null", "true", "3", "[1, {}]"] {
+                assert_eq!(
+                    groups(&claims(unreadable), "groups"),
+                    Vec::<String>::new(),
+                    "{unreadable}"
+                );
+            }
+            // Neither an absent claim nor an empty one is worth a warning.
+            assert_eq!(groups(&claims("[]"), "absent"), Vec::<String>::new());
+            assert_eq!(groups(&claims("{}"), "groups"), Vec::<String>::new());
+        });
+        let oidc = kind::OIDC.to_string();
+        assert_eq!(
+            *w.0.lock().unwrap(),
+            [
+                (oidc.clone(), "null".to_owned()),
+                (oidc.clone(), "a boolean".to_owned()),
+                (oidc.clone(), "a number".to_owned()),
+                (oidc, "an array without strings".to_owned()),
+            ]
+        );
     }
 
     #[test]
