@@ -2,7 +2,7 @@
 # The web UI's build, and its CI check.
 #
 #   scripts/web.sh build   regenerate the API types and rebuild crates/hopmail-relay/web-dist
-#   scripts/web.sh check   lint, type-check, rebuild, and fail if anything committed is stale
+#   scripts/web.sh check   lint, type-check, test, rebuild, and fail if anything committed is stale
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,6 +16,7 @@ case "$mode" in
   check)
     pnpm -C web run lint
     pnpm -C web run typecheck
+    pnpm -C web run test
     pnpm -C web run build
     # Both are generated and committed: the types from openapi/, the bundle from web/.
     if ! git diff --exit-code --stat -- web/src/api.gen.ts crates/hopmail-relay/web-dist; then
