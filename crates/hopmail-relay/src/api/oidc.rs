@@ -292,19 +292,53 @@ fn claims_of(id_token: &str) -> Option<Claims> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The groups `claim` names, or none if it's absent. A present claim whose shape yields no
+/// groups is logged, since nobody would then match `admin_group` or `user_group`.
 fn groups(c: &Claims, claim: &str) -> Vec<String> {
-    match c.rest.get(claim) {
-        Some(serde_json::Value::Array(a)) => a
-            .iter()
-            .filter_map(|g| g.as_str().map(str::to_owned))
-            .collect(),
-        Some(serde_json::Value::String(s)) => s
-            .split([' ', ','])
-            .filter(|g| !g.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    }
+    let Some(v) = c.rest.get(claim) else {
+        return Vec::new();
+    };
+    read_groups(v).unwrap_or_else(|| {
+        let shape = match v {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "a boolean",
+            serde_json::Value::Number(_) => "a number",
+            serde_json::Value::String(_) => "a string",
+            serde_json::Value::Array(_) => "an array without strings",
+            serde_json::Value::Object(_) => "an object",
+        };
+        tracing::warn!(
+            kind = kind::OIDC,
+            claim,
+            shape,
+            "groups claim has a shape that yields no groups"
+        );
+        Vec::new()
+    })
+}
+
+/// Reads group names from a claim: an array's strings, a string split on spaces and commas, or
+/// an object's keys (as in Zitadel's `{"admin": {"<org id>": "<org domain>"}}`). `None` when a
+/// non-empty value yields no groups; an empty one is a member of none.
+fn read_groups(v: &serde_json::Value) -> Option<Vec<String>> {
+    let (got, empty): (Vec<String>, bool) = match v {
+        serde_json::Value::Array(a) => (
+            a.iter()
+                .filter_map(|g| g.as_str().map(str::to_owned))
+                .collect(),
+            a.is_empty(),
+        ),
+        serde_json::Value::String(s) => (
+            s.split([' ', ','])
+                .filter(|g| !g.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            s.trim_matches([' ', ',']).is_empty(),
+        ),
+        serde_json::Value::Object(o) => (o.keys().cloned().collect(), o.is_empty()),
+        _ => (Vec::new(), false),
+    };
+    (empty || !got.is_empty()).then_some(got)
 }
 
 fn claim_str(c: &Claims, k: &str) -> Option<String> {
@@ -512,5 +546,32 @@ mod tests {
         assert_eq!(groups(&c, "groups"), ["a", "admins"]);
         assert_eq!(claim_str(&c, "email").as_deref(), Some("me@x.test"));
         assert!(claims_of("garbage").is_none());
+    }
+
+    #[test]
+    fn group_claim_shapes() {
+        let read = |j: &str| read_groups(&serde_json::from_str(j).unwrap());
+        assert_eq!(read(r#"["a", 1, "b"]"#).unwrap(), ["a", "b"]);
+        assert_eq!(read(r#""a b,c""#).unwrap(), ["a", "b", "c"]);
+        let mut keys = read(r#"{"admin": {"1": "x.test"}, "user": {}}"#).unwrap();
+        keys.sort();
+        assert_eq!(keys, ["admin", "user"]);
+        // Empty values are a member of no group, not an unreadable claim.
+        for empty in ["[]", r#""""#, r#"" , ""#, "{}"] {
+            assert_eq!(read(empty), Some(Vec::new()), "{empty}");
+        }
+        for unreadable in ["null", "true", "3", "[1, {}]"] {
+            assert_eq!(read(unreadable), None, "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn object_claim_matches_admin_group() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"iss":"https://id.test","aud":"hop","exp":1,"sub":"s","urn:zitadel:iam:org:project:roles":{"admin":{"123":"x.test"}}}"#,
+        );
+        let c = claims_of(&format!("h.{payload}.sig")).unwrap();
+        assert_eq!(groups(&c, "urn:zitadel:iam:org:project:roles"), ["admin"]);
+        assert_eq!(groups(&c, "groups"), Vec::<String>::new());
     }
 }
