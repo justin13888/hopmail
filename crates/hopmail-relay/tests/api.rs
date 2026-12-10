@@ -598,3 +598,68 @@ async fn the_account_key_is_set_once_and_then_only_rewrapped() {
     assert!(!page.to_string().contains("paused"), "sealed");
     a.client.assert_conformance();
 }
+
+#[tokio::test]
+async fn an_address_shown_once_is_kept_once_typed_back() {
+    let a = api(false).await;
+    let r = a
+        .client
+        .post("/api/v1/aliases")
+        .bearer(&a.create)
+        .json(&json!({}))
+        .send()
+        .await;
+    r.assert_status(StatusCode::CREATED);
+    let email = r.json::<Value>()["data"]["email"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let list = || {
+        a.jmap(
+            &a.manage,
+            json!([["MaskedEmail/get", {"accountId": a.account, "ids": null}, "0"]]),
+        )
+    };
+    let got = list().await;
+    assert!(got[0][1]["list"][0]["sealedEmail"].is_null(), "no key yet");
+    let id = got[0][1]["list"][0]["id"].as_str().unwrap().to_owned();
+    let keep = |id: &str, address: &str| {
+        a.client
+            .put(&format!("/api/ui/aliases/{id}/address"))
+            .cookie(SESSION_COOKIE, &a.cookie)
+            .json(&json!({ "address": address }))
+            .send()
+    };
+    keep(&id, &email)
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+    let kp = hopmail_core::seal::generate();
+    a.client
+        .put("/api/ui/account-key")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .json(&json!({"public": kp.recipient, "passphrase": "w", "recovery": "r"}))
+        .send()
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    keep("01NOSUCHALIAS", &email)
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    let r = keep(&id, "nobody@example.org").await;
+    r.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        r.json::<Value>()["detail"],
+        "that isn't this alias's address",
+        "the web UI shows the detail as written"
+    );
+    keep(&id, &email)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    let got = list().await;
+    let sealed = got[0][1]["list"][0]["sealedEmail"].as_str().unwrap();
+    assert!(!sealed.contains(&email));
+    keep(&id, &email)
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    a.client.assert_conformance();
+}

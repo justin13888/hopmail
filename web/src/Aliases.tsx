@@ -3,6 +3,7 @@ import { Unlock } from "./Account";
 import {
   type AliasState,
   createAlias,
+  keepAddress,
   listAliases,
   type MaskedEmail,
   type Me,
@@ -33,6 +34,8 @@ export function Aliases(props: { me: Me }) {
   const [query, setQuery] = createSignal("");
   const [error, setError] = createSignal("");
   const [copied, setCopied] = createSignal("");
+  // A new address the relay doesn't keep (no account key yet): on screen until dismissed.
+  const [once, setOnce] = createSignal("");
   // Addresses the relay holds only sealed to the account key, opened here once unlocked.
   const [opened] = createResource(
     () => ({ list: aliases(), id: identity() }),
@@ -87,6 +90,19 @@ export function Aliases(props: { me: Me }) {
     setTimeout(() => setCopied(""), 1500);
   };
 
+  const created = (a: MaskedEmail) => {
+    if (a.email && !a.sealedEmail) setOnce(a.email);
+    act(async () => a.email && copy(a.email));
+  };
+
+  const keep = (a: MaskedEmail) => {
+    const typed = prompt(
+      "Type this alias's address to keep it, sealed to your account key. " +
+        "Find it in mail it received, in the X-Hopmail-Original-To header.",
+    );
+    if (typed?.trim()) act(() => keepAddress(a.id, typed.trim()));
+  };
+
   return (
     <section>
       <div class="heading">
@@ -94,9 +110,32 @@ export function Aliases(props: { me: Me }) {
         <CreateAlias
           me={props.me}
           chosen={(aliases() ?? []).filter((a) => a.chosen).length}
-          onCreate={(a) => act(async () => a.email && copy(a.email))}
+          onCreate={created}
         />
       </div>
+      <Show when={once()}>
+        {(email) => (
+          <div class="card notice">
+            <p>
+              <strong>Shown once:</strong> without an account key this address isn't kept, so it
+              won't appear here again. Copy it now; once you{" "}
+              <a href="#account">set up your account key</a> you can keep it by typing it back.
+            </p>
+            <code class="secret">{email()}</code>
+            <div class="row">
+              <button type="button" class="primary" onClick={() => copy(email())}>
+                Copy
+              </button>
+              <Show when={copied() === email()}>
+                <span class="toast">copied</span>
+              </Show>
+              <button type="button" class="ghost" onClick={() => setOnce("")}>
+                Done
+              </button>
+            </div>
+          </div>
+        )}
+      </Show>
       <Switch>
         <Match when={!props.me.hasAccountKey}>
           <p class="card notice small">
@@ -153,16 +192,29 @@ export function Aliases(props: { me: Me }) {
                       <Show
                         when={address(a)}
                         fallback={
-                          <span
-                            class="muted"
-                            title={
-                              a.sealedEmail
-                                ? "Sealed to your account key: unlock to see it"
-                                : "Made before your account key, so not kept"
-                            }
-                          >
-                            {a.sealedEmail ? "sealed address" : "address not kept"}
-                          </span>
+                          <>
+                            <span
+                              class="muted"
+                              title={
+                                a.sealedEmail
+                                  ? "Sealed to your account key: unlock to see it"
+                                  : "Made before your account key, so not kept"
+                              }
+                            >
+                              {a.sealedEmail ? "sealed address" : "address not kept"}
+                            </span>
+                            <Show when={!a.sealedEmail && props.me.hasAccountKey}>
+                              {" "}
+                              <button
+                                type="button"
+                                class="ghost"
+                                title="Type its address to keep it, sealed to your account key"
+                                onClick={() => keep(a)}
+                              >
+                                Keep…
+                              </button>
+                            </Show>
+                          </>
                         }
                       >
                         {(email) => (

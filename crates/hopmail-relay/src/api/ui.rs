@@ -155,6 +155,20 @@ pub struct TokenPath {
     pub id: String,
 }
 
+/// An alias path.
+#[derive(Debug, Schema, PathParams, Deserialize)]
+pub struct AliasPath {
+    /// Alias id.
+    pub id: String,
+}
+
+/// An alias's own address, typed by its owner so it can be kept.
+#[derive(Debug, Schema, Deserialize)]
+pub struct KeepAddress {
+    /// The full address, e.g. `quiet-otter-lamp-42@example.org`.
+    pub address: String,
+}
+
 /// Queue usage.
 #[derive(Debug, Schema, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -442,6 +456,31 @@ pub(super) async fn revoke_token(
         Ok(NoContent)
     } else {
         Err(UiError::NotFound)
+    }
+}
+
+/// Keeps the address of one of the user's aliases that was made before their account key, and so
+/// was shown once only: the address typed must be the alias's own, and is sealed to the account
+/// key. The relay learns nothing it doesn't see when mail arrives for that address.
+#[kynos::put("/api/ui/aliases/{id}/address", operation_id = "keepAliasAddress")]
+pub(super) async fn keep_alias_address(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+    Path(p): Path<AliasPath>,
+    Json(req): Json<KeepAddress>,
+) -> Result<NoContent, UiError> {
+    use crate::aliases::{AliasError, AliasPatch};
+    let user = who.into_inner().user;
+    let patch = AliasPatch {
+        address: Some(req.address),
+        by: "web session".into(),
+        ..AliasPatch::default()
+    };
+    match ctx.parts.aliases.update(Some(&user), &p.id, patch).await {
+        Ok(_) => Ok(NoContent),
+        Err(AliasError::NotFound) => Err(UiError::NotFound),
+        Err(e @ (AliasError::Store(_) | AliasError::Seal(_))) => Err(storage(&e)),
+        Err(e) => Err(UiError::Invalid(e.to_string())),
     }
 }
 

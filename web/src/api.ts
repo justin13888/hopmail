@@ -12,17 +12,20 @@ export type UserInfo = components["schemas"]["UserInfo"];
 /** Raised when the session is gone, so the shell can show the sign-in screen. */
 export class SignedOut extends Error {}
 
-/** Unwraps an openapi-fetch result, turning a 401 into `SignedOut`. */
+/**
+ * Unwraps an openapi-fetch result, turning a 401 into `SignedOut`. A `204` has no data, and is a
+ * success all the same.
+ */
 export async function call<T>(
   p: Promise<{ data?: T; error?: unknown; response: Response }>,
 ): Promise<T> {
   const { data, error, response } = await p;
   if (response.status === 401) throw new SignedOut();
-  if (error !== undefined || data === undefined) {
+  if (!response.ok || error !== undefined) {
     const detail = (error as { title?: string; detail?: string } | undefined) ?? {};
     throw new Error(detail.detail ?? detail.title ?? `HTTP ${response.status}`);
   }
-  return data;
+  return data as T;
 }
 
 /**
@@ -83,6 +86,16 @@ export async function createAlias(
   const made = r.created?.new;
   if (!made) throw new Error(r.notCreated?.new?.description ?? "not created");
   return made;
+}
+
+/**
+ * Keeps the address of an alias made before the account key, by typing it back: the relay checks
+ * it's this alias's and seals it to the account key.
+ */
+export async function keepAddress(id: string, address: string): Promise<void> {
+  await call(
+    api.PUT("/api/ui/aliases/{id}/address", { params: { path: { id } }, body: { address } }),
+  );
 }
 
 export async function updateAlias(
