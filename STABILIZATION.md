@@ -29,7 +29,7 @@ Other people may run it, with release notes saying what changed in config, `data
 Exit criteria, for 1.0 ("stable"):
 
 - [ ] Six months in production, the last three with no bug that lost or exposed mail.
-- [ ] Fuzzing of the SMTP session, the PROXY header parser, the seal frame and the link frames (`mise run fuzz -- <target>`), run continuously, with every finding fixed.
+- [ ] Fuzzing of the SMTP session, the PROXY header parser, the seal frame, the link frames and the message-authentication checks (header section, DKIM, ARC, DMARC) (`mise run fuzz -- <target>`), run continuously, with every finding fixed.
 - [ ] An outside review of sealing, pinning and the drain link.
 - [ ] Every cargo-vet exemption reviewed: audited, or the publisher trusted with a reason in DEPENDENCIES.md.
 - [ ] An upgrade from every `0.1.x` to the release candidate tested with a non-empty spool.
