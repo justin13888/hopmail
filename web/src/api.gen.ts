@@ -124,6 +124,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/aliases/{id}/address": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Keeps the address of one of the user's aliases that was made before their account key, and so was shown once only: the address typed must be the alias's own, and is sealed to the account key. The relay learns nothing it doesn't see when mail arrives for that address. */
+        put: operations["keepAliasAddress"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/tokens": {
         parameters: {
             query?: never;
@@ -405,6 +422,11 @@ export interface components {
             };
             /** @description Oldest first. */
             entries: components["schemas"]["HistoryEntry"][];
+        };
+        /** @description An alias's own address, typed by its owner so it can be kept. */
+        KeepAddress: {
+            /** @description The full address, e.g. `quiet-otter-lamp-42@example.org`. */
+            address: string;
         };
         /** @description An API token, without its secret. */
         TokenInfo: {
@@ -1518,6 +1540,186 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"] & {
                         /** @constant */
                         type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Service Unavailable; Storage unavailable */
+            503: {
+                headers: {
+                    /** @description How long to wait before retrying, in seconds or as an HTTP-date */
+                    "Retry-After"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+        };
+    };
+    keepAliasAddress: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description `same-origin`, `same-site`, `cross-site` or `none`. */
+                "Sec-Fetch-Site"?: string;
+                /** @description The page's origin, on cross-origin and unsafe requests. */
+                Origin?: string;
+            };
+            path: {
+                /** @description Alias id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KeepAddress"];
+            };
+        };
+        responses: {
+            /** @description the request succeeded and there is no content to send */
+            204: {
+                headers: {
+                    /** @description No cache may store this response, per RFC 9111 section 5.2.2.5 */
+                    "Cache-Control": {
+                        "text/plain": "no-store";
+                    };
+                    /** @description A request this response causes carries no `Referer` */
+                    "Referrer-Policy": {
+                        "text/plain": "no-referrer";
+                    };
+                    /** @description The response is not to be read as any type but its `Content-Type` */
+                    "X-Content-Type-Options": {
+                        "text/plain": "nosniff";
+                    };
+                    /** @description The response is not to be rendered in a frame */
+                    "X-Frame-Options": {
+                        "text/plain": "DENY";
+                    };
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                        errors?: {
+                            /** Format: json-pointer */
+                            pointer: string;
+                            detail: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    /**
+                     * @description The challenge the client must answer, per RFC 9110 section 11.6.1.
+                     * @example ApiKey
+                     */
+                    "WWW-Authenticate": string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Request Timeout */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Payload Too Large; the request body exceeds the configured limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                    };
+                };
+            };
+            /** @description Unprocessable Entity; Invalid request */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @constant */
+                        type?: "about:blank";
+                        errors?: {
+                            /** Format: json-pointer */
+                            pointer: string;
+                            detail: string;
+                        }[];
                     };
                 };
             };
