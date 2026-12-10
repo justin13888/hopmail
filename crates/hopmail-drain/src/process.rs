@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::fmt::Write as _;
 
 use base64::Engine as _;
+use hopmail_core::hash::HashKey;
 use hopmail_core::seal::{Meta, Opener, SealError};
 use hopmail_core::telemetry::kind;
 use tracing::{error, info, warn};
@@ -36,6 +37,7 @@ pub struct Processor {
     junk_header: String,
     add_headers: Vec<(String, String)>,
     metrics: DrainMetrics,
+    hash: HashKey,
 }
 
 impl std::fmt::Debug for Processor {
@@ -64,13 +66,15 @@ fn rfc5322_date(rfc3339: &str) -> String {
 }
 
 impl Processor {
-    /// Builds a processor.
+    /// Builds a processor. `hash` keys the recipient hashes in its logs: the drain's own
+    /// `data_dir/hash.key`, not the relay's, so the two sides' logs can't be joined on it.
     pub fn new(
         opener: Arc<Opener>,
         downstream: Downstream,
         junk_header: String,
         add_headers: Vec<(String, String)>,
         metrics: DrainMetrics,
+        hash: HashKey,
     ) -> Self {
         Self {
             opener,
@@ -78,6 +82,7 @@ impl Processor {
             junk_header,
             add_headers,
             metrics,
+            hash,
         }
     }
 
@@ -214,8 +219,16 @@ impl Processor {
                 .downstream
                 .deliver(&meta.mail_from, &target, &headers, &opened.message)
                 .await;
+            let rcpt = self.hash.address(&r.original);
             match &outcome {
                 Outcome::Delivered(reply) => {
+                    // Code only: a server's 250 text may repeat the address (Dovecot's does).
+                    info!(
+                        rcpt,
+                        code = reply.code,
+                        enhanced = %reply.enhanced,
+                        "downstream accepted"
+                    );
                     hopmail_core::crash::point("drain.delivered");
                     inc(&self.metrics.deliveries, &[("result", "delivered")]);
                     let (c, id2) = (custody.clone(), id.to_owned());
@@ -233,7 +246,7 @@ impl Processor {
                 }
                 Outcome::TempFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "tempfail")]);
-                    warn!(kind = kind::DELIVERY, reply = %reply, "downstream deferred; will retry");
+                    warn!(kind = kind::DELIVERY, rcpt, reply = %reply, "downstream deferred; will retry");
                     if !matches!(worst, Some(Handled::Refused(_))) {
                         worst = Some(Handled::Retry(reply.clone()));
                     }
@@ -241,7 +254,7 @@ impl Processor {
                 Outcome::PermFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "permfail")]);
                     self.metrics.error(kind::DELIVERY);
-                    error!(kind = kind::DELIVERY, reply = %reply, "downstream refused; the message stays in custody (hopmail never bounces)");
+                    error!(kind = kind::DELIVERY, rcpt, reply = %reply, "downstream refused; the message stays in custody (hopmail never bounces)");
                     worst = Some(Handled::Refused(reply.clone()));
                 }
             }
@@ -271,5 +284,112 @@ impl Processor {
     /// Shared handle.
     pub fn shared(self) -> Arc<Self> {
         Arc::new(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+    use super::*;
+    use crate::test_log::{Events, field};
+    use hopmail_core::seal::{Recipients, SealedRecipient, generate, seal_all};
+    use hopmail_core::secret::ExposeSecret as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    /// A one-connection SMTP server that takes the message and answers its end with `last`.
+    async fn downstream(last: &'static str) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            w.write_all(b"220 mail.internal\r\n").await.unwrap();
+            let (mut line, mut in_data) = (String::new(), false);
+            while r.read_line(&mut line).await.unwrap() > 0 {
+                let answer = match (in_data, line.trim_end()) {
+                    (true, ".") => {
+                        in_data = false;
+                        last
+                    }
+                    (true, _) => "",
+                    (false, "DATA") => {
+                        in_data = true;
+                        "354 go ahead\r\n"
+                    }
+                    (false, "QUIT") => "221 bye\r\n",
+                    (false, _) => "250 ok\r\n",
+                };
+                w.write_all(answer.as_bytes()).await.unwrap();
+                line.clear();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn each_recipients_reply_is_logged_with_its_address_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (drain, recovery) = (generate(), generate());
+        let key = dir.path().join("drain.key");
+        std::fs::write(&key, drain.identity.expose_secret()).unwrap();
+        let opener = Arc::new(Opener::load(&[&key], &[2]).unwrap());
+        let to = Recipients::load(&[drain.recipient, recovery.recipient]).unwrap();
+        let meta = Meta {
+            id: hopmail_core::id::MessageId::new(),
+            received_at: String::new(),
+            received_by: String::new(),
+            client_ip: String::new(),
+            helo: String::new(),
+            tls: None,
+            mail_from: "a@shop.test".into(),
+            recipients: vec![SealedRecipient {
+                original: "shop@example.org".into(),
+                target: "me@mail.internal".into(),
+                sealed_target: None,
+                state: "enabled".into(),
+                note: None,
+            }],
+            authentication_results: String::new(),
+            handoff: None,
+        };
+        let sealed = seal_all(&to, b"Subject: t\r\n\r\nhello\r\n", &meta).unwrap();
+        let addr = downstream("250 2.0.0 <me@mail.internal> Saved\r\n").await;
+        let deliver = hopmail_core::config::Deliver {
+            lmtp: None,
+            smtp: Some(addr),
+            starttls: hopmail_core::config::StartTls::Off,
+            ca: None,
+            timeout: hopmail_core::units::Span(std::time::Duration::from_secs(5)),
+            helo: "drain.test".into(),
+            add_headers: std::collections::BTreeMap::new(),
+        };
+        let metrics = DrainMetrics::new(&mut prometheus_client::registry::Registry::default());
+        let hash = HashKey::generate();
+        let proc = Processor::new(
+            opener,
+            Downstream::new(&deliver).unwrap(),
+            String::new(),
+            Vec::new(),
+            metrics,
+            hash.clone(),
+        );
+        let custody = Custody::open(dir.path()).unwrap();
+
+        let events = Events::default();
+        let _guard = tracing::subscriber::set_default(events.clone());
+        let handled = proc.handle(&custody, &meta.id.to_string(), &sealed).await;
+        assert!(matches!(handled, Handled::Delivered(_)), "{handled:?}");
+
+        let line = events.find("downstream accepted").unwrap();
+        let address = hash.address("shop@example.org");
+        assert_eq!(field(&line, "rcpt"), Some(address.as_str()));
+        assert_eq!(field(&line, "code"), Some("250"));
+        assert_eq!(field(&line, "enhanced"), Some("2.0.0"));
+        let text = format!("{line:?}");
+        assert!(
+            !text.contains("example.org") && !text.contains("mail.internal"),
+            "no plaintext address: {text}"
+        );
     }
 }

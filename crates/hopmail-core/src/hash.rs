@@ -35,6 +35,22 @@ impl HashKey {
         Ok(key)
     }
 
+    /// Reads the key file at `path`, creating it with a fresh key (mode 0600) when it's missing.
+    /// For a key that only keys log hashes, which a new instance can start afresh.
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path).map(crate::secret::Zeroizing::new) {
+            Ok(s) => Self::from_hex(&s).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = Self::generate();
+                crate::cli::write_private(path, key.to_hex().as_bytes())
+                    .map_err(|e| format!("writing {}: {e}", path.display()))?;
+                tracing::info!(path = %path.display(), "created the address hash key");
+                Ok(key)
+            }
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
     /// The hex form, for writing the key file.
     pub fn to_hex(&self) -> crate::secret::Zeroizing<String> {
         crate::secret::Zeroizing::new(hex::encode(self.0))
@@ -96,6 +112,17 @@ mod tests {
         let k = HashKey::generate();
         assert_eq!(HashKey::from_hex(&k.to_hex()).unwrap().0, k.0);
         assert!(HashKey::from_hex("abcd").is_err());
+    }
+
+    #[test]
+    fn key_file_is_created_once_then_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hash.key");
+        let first = HashKey::load_or_create(&path).unwrap();
+        let again = HashKey::load_or_create(&path).unwrap();
+        assert_eq!(first.0, again.0);
+        std::fs::write(&path, "not hex").unwrap();
+        assert!(HashKey::load_or_create(&path).is_err());
     }
 
     #[test]

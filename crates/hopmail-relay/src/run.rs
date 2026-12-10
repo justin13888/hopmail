@@ -23,18 +23,7 @@ use crate::store::Store;
 
 /// Reads `data_dir/hash.key`, creating it (mode 0600) on first start.
 pub fn load_hash_key(data_dir: &Path) -> Result<HashKey, String> {
-    let path = data_dir.join("hash.key");
-    match std::fs::read_to_string(&path).map(hopmail_core::secret::Zeroizing::new) {
-        Ok(s) => HashKey::from_hex(&s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = HashKey::generate();
-            hopmail_core::cli::write_private(&path, key.to_hex().as_bytes())
-                .map_err(|e| format!("writing {}: {e}", path.display()))?;
-            info!(path = %path.display(), "created the address hash key");
-            Ok(key)
-        }
-        Err(e) => Err(format!("reading {}: {e}", path.display())),
-    }
+    HashKey::load_or_create(&data_dir.join("hash.key"))
 }
 
 /// Reads `relay.directory_key_file`. Never created here: a missing mount must not quietly start

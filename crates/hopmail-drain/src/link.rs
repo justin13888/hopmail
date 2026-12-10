@@ -278,24 +278,7 @@ async fn handle(
             return;
         }
         metrics.touch();
-        match custody.receive(&offer.id, offer.seq, &sealed).await {
-            Ok(()) => {
-                hopmail_core::crash::point("drain.custody");
-                debug!(msg = %offer.id, size = offer.size, "in custody");
-                Verdict {
-                    outcome: Outcome::Durable,
-                    detail: String::new(),
-                }
-            }
-            Err(e) => {
-                metrics.error(kind::SPOOL_IO);
-                tracing::error!(kind = kind::SPOOL_IO, msg = %offer.id, error = %e, "couldn't take custody");
-                Verdict {
-                    outcome: Outcome::Deferred,
-                    detail: e.to_string(),
-                }
-            }
-        }
+        take_custody(&custody, &offer, &sealed, &metrics).await
     };
     let sent = async {
         link::write_frame(&mut send, &verdict).await?;
@@ -303,6 +286,34 @@ async fn handle(
     };
     if let Err(e) = sent.await {
         warn!(kind = kind::HANDOFF, msg = %offer.id, error = %e, "couldn't answer the relay; it'll offer the message again");
+    }
+}
+
+/// Writes an offered message into custody and says what to answer the relay. Logs taking it at
+/// info, with its id as `msg`.
+async fn take_custody(
+    custody: &Custody,
+    offer: &Offer,
+    sealed: &[u8],
+    metrics: &DrainMetrics,
+) -> Verdict {
+    match custody.receive(&offer.id, offer.seq, sealed).await {
+        Ok(()) => {
+            hopmail_core::crash::point("drain.custody");
+            info!(msg = %offer.id, size = offer.size, "in custody");
+            Verdict {
+                outcome: Outcome::Durable,
+                detail: String::new(),
+            }
+        }
+        Err(e) => {
+            metrics.error(kind::SPOOL_IO);
+            tracing::error!(kind = kind::SPOOL_IO, msg = %offer.id, error = %e, "couldn't take custody");
+            Verdict {
+                outcome: Outcome::Deferred,
+                detail: e.to_string(),
+            }
+        }
     }
 }
 
@@ -386,6 +397,28 @@ mod tests {
             authentication_results: String::new(),
             handoff: None,
         }
+    }
+
+    #[tokio::test]
+    async fn taking_custody_is_logged_at_info_with_the_message_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let custody = Custody::open(dir.path()).unwrap();
+        let metrics = DrainMetrics::new(&mut prometheus_client::registry::Registry::default());
+        let id = hopmail_core::id::MessageId::new().to_string();
+        let offer = Offer {
+            id: id.clone(),
+            size: 6,
+            seq: None,
+        };
+
+        let events = crate::test_log::Events::default();
+        let _guard = tracing::subscriber::set_default(events.clone());
+        let verdict = take_custody(&custody, &offer, b"sealed", &metrics).await;
+        assert_eq!(verdict.outcome, Outcome::Durable, "{}", verdict.detail);
+
+        let line = events.find("in custody").unwrap();
+        assert_eq!(crate::test_log::field(&line, "msg"), Some(id.as_str()));
+        assert_eq!(crate::test_log::field(&line, "size"), Some("6"));
     }
 
     #[test]
