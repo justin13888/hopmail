@@ -34,8 +34,6 @@ export function Aliases(props: { me: Me }) {
   const [query, setQuery] = createSignal("");
   const [error, setError] = createSignal("");
   const [copied, setCopied] = createSignal("");
-  // A new address the relay doesn't keep (no account key yet): on screen until dismissed.
-  const [once, setOnce] = createSignal("");
   // Addresses the relay holds only sealed to the account key, opened here once unlocked.
   const [opened] = createResource(
     () => ({ list: aliases(), id: identity() }),
@@ -91,7 +89,6 @@ export function Aliases(props: { me: Me }) {
   };
 
   const created = (a: MaskedEmail) => {
-    if (a.email && !a.sealedEmail) setOnce(a.email);
     act(async () => a.email && copy(a.email));
   };
 
@@ -109,34 +106,11 @@ export function Aliases(props: { me: Me }) {
         <h2>Aliases</h2>
         <CreateAlias me={props.me} onCreate={created} />
       </div>
-      <Show when={once()}>
-        {(email) => (
-          <div class="card notice">
-            <p>
-              <strong>Shown once:</strong> without an account key this address isn't kept, so it
-              won't appear here again. Copy it now; once you{" "}
-              <a href="#account">set up your account key</a> you can keep it by typing it back.
-            </p>
-            <code class="secret">{email()}</code>
-            <div class="row">
-              <button type="button" class="primary" onClick={() => copy(email())}>
-                Copy
-              </button>
-              <Show when={copied() === email()}>
-                <span class="toast">copied</span>
-              </Show>
-              <button type="button" class="ghost" onClick={() => setOnce("")}>
-                Done
-              </button>
-            </div>
-          </div>
-        )}
-      </Show>
       <Switch>
         <Match when={!props.me.hasAccountKey}>
           <p class="card notice small">
-            Addresses aren't kept unless they're sealed to your key:{" "}
-            <a href="#account">set up your account key</a> so you can see them later.
+            <a href="#account">Set up your account key</a> before creating an alias: addresses are
+            kept only sealed to it, so you can see them later.
           </p>
         </Match>
         <Match when={!identity()}>
@@ -300,7 +274,13 @@ function CreateAlias(props: { me: Me; onCreate: (a: MaskedEmail) => void }) {
     <Show
       when={open()}
       fallback={
-        <button type="button" class="primary" onClick={() => setOpen(true)}>
+        <button
+          type="button"
+          class="primary"
+          disabled={!props.me.hasAccountKey}
+          title={props.me.hasAccountKey ? undefined : "Set up your account key first"}
+          onClick={() => setOpen(true)}
+        >
           New alias
         </button>
       }
