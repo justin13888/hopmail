@@ -325,7 +325,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `web_ui` | `false` | Serve the UI at `/`; needs `oidc` |
 | `oidc.issuer`, `oidc.client_id`, `oidc.client_secret_file` | required | `https` unless loopback |
 | `oidc.scopes` | `[]` | Beyond `openid email profile` |
-| `oidc.groups_claim` | `groups` | |
+| `oidc.groups_claim` | `groups` | An array of names, a string of them split on spaces or commas, or an object whose keys are the names |
 | `mta_sts.mode` | off | `testing`, `enforce` or `none`; serves `/.well-known/mta-sts.txt` |
 | `mta_sts.mx`, `mta_sts.max_age` | `[hostname]`, `7d` | |
 | `oidc.admin_group`, `oidc.user_group` | none | Admins; if set, the only users allowed to sign in |
