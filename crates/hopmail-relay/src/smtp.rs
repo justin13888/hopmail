@@ -236,6 +236,10 @@ struct Session {
     ip: IpAddr,
     helo: Option<String>,
     tls_version: Option<String>,
+    /// The `tls` and `group` labels of `hopmail_relay_sessions_total`, set at STARTTLS.
+    tls_labels: Option<(String, String)>,
+    /// Whether `hopmail_relay_sessions_total` has counted this session yet.
+    counted: bool,
     tx: Option<Tx>,
     body: Option<Body>,
     draft: Option<Draft>,
@@ -298,6 +302,23 @@ fn log_refusal(
     );
 }
 
+/// The `tls` and `group` labels for a TLS session: the version as `1.2` or `1.3` (rustls's name
+/// for any other), and the key-exchange group as rustls names it. `unknown` where rustls has
+/// none, e.g. the group of a resumed TLS 1.2 session.
+fn tls_labels(
+    version: Option<rustls::ProtocolVersion>,
+    group: Option<rustls::NamedGroup>,
+) -> (String, String) {
+    let version = match version {
+        Some(rustls::ProtocolVersion::TLSv1_2) => "1.2".to_owned(),
+        Some(rustls::ProtocolVersion::TLSv1_3) => "1.3".to_owned(),
+        Some(v) => format!("{v:?}"),
+        None => "unknown".to_owned(),
+    };
+    let group = group.map_or_else(|| "unknown".to_owned(), |g| format!("{g:?}"));
+    (version, group)
+}
+
 fn reply(out: &mut Vec<u8>, code: u16, enhanced: &str, text: &str) {
     out.extend_from_slice(format!("{code} {enhanced} {text}\r\n").as_bytes());
 }
@@ -309,6 +330,8 @@ impl Session {
             ip,
             helo: None,
             tls_version: None,
+            tls_labels: None,
+            counted: false,
             tx: None,
             body: None,
             draft: None,
@@ -429,6 +452,11 @@ impl Session {
                             .negotiated_key_exchange_group()
                             .map_or_default(|g| format!("{:?}", g.name()));
                         debug!(%version, %suite, %group, "STARTTLS done");
+                        self.tls_labels = Some(tls_labels(
+                            conn.protocol_version(),
+                            conn.negotiated_key_exchange_group()
+                                .map(rustls::crypto::SupportedKxGroup::name),
+                        ));
                         self.tls_version =
                             Some(format!("{version} {suite} {group}").trim().to_owned());
                         stream = Box::new(tls);
@@ -796,6 +824,17 @@ impl Session {
             class: None,
             needs_dkim: None,
         });
+        if !self.counted {
+            self.counted = true;
+            let (tls, group) = self
+                .tls_labels
+                .as_ref()
+                .map_or(("none", "none"), |(t, g)| (t.as_str(), g.as_str()));
+            inc(
+                &self.ctx.metrics.sessions,
+                &[("tls", tls), ("group", group)],
+            );
+        }
         reply(&mut self.out, 250, "2.1.0", "Sender OK");
     }
 
@@ -1408,6 +1447,28 @@ mod tests {
         assert_eq!(second["spf"], "pass");
         assert_eq!(second["spf_domain"], "fwd.example");
         assert_eq!(second["dkim_pass"], "a.example,b.example");
+    }
+
+    #[test]
+    fn tls_labels_use_short_versions_and_rustls_group_names() {
+        use rustls::{NamedGroup, ProtocolVersion};
+        let l = tls_labels;
+        assert_eq!(
+            l(
+                Some(ProtocolVersion::TLSv1_3),
+                Some(NamedGroup::X25519MLKEM768)
+            ),
+            ("1.3".into(), "X25519MLKEM768".into())
+        );
+        assert_eq!(
+            l(Some(ProtocolVersion::TLSv1_2), Some(NamedGroup::secp256r1)),
+            ("1.2".into(), "secp256r1".into())
+        );
+        assert_eq!(
+            l(Some(ProtocolVersion::TLSv1_2), None),
+            ("1.2".into(), "unknown".into())
+        );
+        assert_eq!(l(None, None), ("unknown".into(), "unknown".into()));
     }
 
     #[test]

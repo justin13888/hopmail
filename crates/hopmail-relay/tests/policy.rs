@@ -9,7 +9,7 @@ use hopmail_relay::aliases::NewAlias;
 use hopmail_relay::auth::{Offline, Spf};
 use hopmail_relay::model::{AliasState, User};
 use hopmail_relay::spool::Spool;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
@@ -19,6 +19,7 @@ struct Queue {
     spool: Spool,
     /// The key recipients are hashed with in logs.
     hash: hopmail_core::hash::HashKey,
+    metrics: hopmail_relay::metrics::RelayMetrics,
     /// `shop@example.org`'s alias id.
     shop_id: String,
     _stop: watch::Sender<bool>,
@@ -107,6 +108,7 @@ require = {{ spf_domain = "fwd.example" }}
         }
     }
     let spool = parts.spool.clone();
+    let metrics = parts.metrics.clone();
     let (stop_tx, stop) = watch::channel(false);
     let deps = hopmail_relay::run::Deps {
         verify: Arc::new(verify),
@@ -122,6 +124,7 @@ require = {{ spf_domain = "fwd.example" }}
         port,
         spool,
         hash,
+        metrics,
         shop_id,
         _stop: stop_tx,
         _dir: dir,
@@ -218,6 +221,110 @@ async fn accepts_and_spools() {
     assert_eq!(spill[0]["span"]["msg"], id);
     let spooled = logs.with_message("spooled");
     assert_eq!(spooled[0]["span"]["msg"], id);
+}
+
+#[tokio::test]
+async fn sessions_are_counted_once_at_their_first_accepted_mail() {
+    let q = start("", Offline::default()).await;
+    let plaintext = || {
+        let labels = vec![("tls", "none".to_owned()), ("group", "none".to_owned())];
+        q.metrics.sessions.get(&labels).map_or(0, |c| c.get())
+    };
+
+    // A session that never gets as far as an accepted MAIL isn't counted.
+    let mut c = Client::connect(&q).await;
+    assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("503"));
+    assert!(c.cmd("QUIT").await.starts_with("221"));
+    assert_eq!(plaintext(), 0);
+
+    // One that sends two messages counts once.
+    let mut c = Client::connect(&q).await;
+    assert!(
+        c.send("a@shop.test", "shop@example.org", MSG)
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        c.send("a@shop.test", "shop@example.org", MSG)
+            .await
+            .starts_with("250")
+    );
+    assert_eq!(plaintext(), 1);
+}
+
+/// One line of a reply, then the rest of it if it's multiline.
+async fn read_reply<R: AsyncBufRead + Unpin>(r: &mut R) -> String {
+    let mut all = String::new();
+    loop {
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        all.push_str(&line);
+        if line.len() < 4 || line.as_bytes()[3] == b' ' {
+            return all;
+        }
+    }
+}
+
+async fn command<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S, line: &str) -> String {
+    s.write_all(format!("{line}\r\n").as_bytes()).await.unwrap();
+    read_reply(s).await
+}
+
+#[tokio::test]
+async fn a_starttls_session_is_counted_under_its_version_and_group() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let cert = fixtures.join("smtp-cert.pem");
+    let tls = format!(
+        "[relay.tls]\ncert = \"{}\"\nkey = \"{}\"\nrequire = true\n[relay.limits]",
+        cert.display(),
+        fixtures.join("smtp-key.pem").display(),
+    );
+    let q = start(&tls, Offline::default()).await;
+
+    let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", q.port)).await.unwrap());
+    assert!(read_reply(&mut s).await.starts_with("220"));
+    assert!(
+        command(&mut s, "EHLO client.test")
+            .await
+            .contains("STARTTLS")
+    );
+    assert!(command(&mut s, "STARTTLS").await.starts_with("220"));
+    assert_eq!(s.buffer(), b"");
+
+    let mut roots = rustls::RootCertStore::empty();
+    for c in hopmail_core::tls::load_certs(&cert).unwrap() {
+        roots.add(c).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(hopmail_core::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("mx.example.org").unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, s.into_inner())
+        .await
+        .unwrap();
+    let (_, conn) = tls.get_ref();
+    assert_eq!(
+        conn.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    let group = format!("{:?}", conn.negotiated_key_exchange_group().unwrap().name());
+    let mut s = BufReader::new(tls);
+    assert!(command(&mut s, "EHLO client.test").await.starts_with("250"));
+    assert!(
+        command(&mut s, "MAIL FROM:<a@shop.test>")
+            .await
+            .starts_with("250")
+    );
+
+    let count = |tls: &str, group: &str| {
+        let labels = vec![("tls", tls.to_owned()), ("group", group.to_owned())];
+        q.metrics.sessions.get(&labels).map_or(0, |c| c.get())
+    };
+    assert_eq!(count("1.3", &group), 1);
+    assert_eq!(count("none", "none"), 0);
 }
 
 #[tokio::test]
