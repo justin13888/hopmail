@@ -49,7 +49,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 prometheus-client = "0.26"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-rand = "0.9"
+rand = "0.10"
 redb = "5"
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
