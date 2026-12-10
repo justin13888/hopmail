@@ -245,6 +245,8 @@ helm install drain oci://ghcr.io/justin13888/charts/hopmail-drain --version 0.1.
 
 The relay runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service (port 25 to the chart's `smtp` port) with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; leave `proxy_protocol` unset then), and the link on its own UDP LoadBalancer Service, which may get a different address. Mount the SMTP certificate's Secret through `volumes` too; certificates reload when the files change. The charts have no Ingress: route `public_url`'s host and each `mta-sts.<domain>` over HTTPS to the relay's ClusterIP Service, port `api`. Run the management commands with `kubectl exec mx-relay-0 -- hopmail-relay user add …` (the pod is `<release>-relay-0`). The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). Each chart's `values.yaml` ([relay](charts/hopmail-relay/values.yaml), [drain](charts/hopmail-drain/values.yaml)) documents every value.
 
+Without a LoadBalancer, a TCP proxy on a node can take port 25 and forward to the relay with PROXY v2: set `smtpService.type: ClusterIP` with a fixed `smtpService.clusterIP` for it to forward to, set `relay.proxy_protocol.trusted` to the proxy's source address as the pod sees it, and limit `networkPolicy.ingress.smtp` to that address. `hostPorts` binds a port on the node itself, with `hostIP` to keep the link on one interface, such as a private network that reaches the drain's site.
+
 ### DNS
 
 Besides the MX record for the relay's `hostname`, with `A`/`AAAA` records for that name at the SMTP Service's address (and a name for the link Service's address, for the drain's `link.relay`, if it differs):
