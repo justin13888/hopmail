@@ -39,6 +39,15 @@ function passphrases(form: HTMLFormElement): string {
  */
 const [recovery, setRecovery] = createSignal("");
 
+/**
+ * "Lock now": forgets the identity and any recovery key still on screen, which opens the account
+ * key as well as the passphrase does. A lost one can be replaced from "Change passphrase".
+ */
+function lockAll() {
+  setRecovery("");
+  lock();
+}
+
 /** Shown once: the recovery key, until the user says it's saved. */
 function RecoveryKey(props: { value: string; onDone: () => void }) {
   return (
@@ -214,7 +223,7 @@ function Change() {
         <button type="submit" class="primary" disabled={busy()}>
           {busy() ? "Saving…" : "Save"}
         </button>
-        <button type="button" class="ghost" onClick={lock}>
+        <button type="button" class="ghost" onClick={lockAll}>
           Lock now
         </button>
       </div>
