@@ -53,5 +53,6 @@ Versions: `0.1.0-alpha.N` while [STABILIZATION.md](STABILIZATION.md) stage 1 run
 Releases are off: release-plz runs only when the repository variable `HOPMAIL_RELEASES` is `true`. To turn them on:
 
 1. **crates.io**: publish each crate once by hand, in order `hopmail-core`, `hopmail-relay`, `hopmail-drain`. Then add a trusted publisher on crates.io for each (this repository, workflow `release-plz.yml`, environment `crates-io`), and create that environment here. No registry token is stored.
-2. Set `HOPMAIL_RELEASES` to `true`.
-3. **Packages**: after the first release, set the `hopmail-relay` and `hopmail-drain` images and the `charts/hopmail-relay` and `charts/hopmail-drain` packages on GHCR to public and link them to this repository.
+2. **GitHub App**: release-plz opens the release pull request and pushes the tag with an App's token, because events made with `GITHUB_TOKEN` start no workflows. Create an App under your account's developer settings with the webhook off and two repository permissions, Contents and Pull requests, both read and write. Install it on this repository only. Put its client ID (`Iv23…`, on its General page) in the repository variable `HOPMAIL_APP_CLIENT_ID`, and a private key generated there in the secret `HOPMAIL_APP_PRIVATE_KEY`.
+3. Set `HOPMAIL_RELEASES` to `true`.
+4. **Packages**: after the first release, set the `hopmail-relay` and `hopmail-drain` images and the `charts/hopmail-relay` and `charts/hopmail-drain` packages on GHCR to public and link them to this repository.
