@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 # The oldest Rust every crate builds with. rust-toolchain.toml floats on stable; this is checked by
 # `mise run msrv` and only moves when a dependency or language feature needs it.
@@ -15,9 +15,9 @@ keywords = ["smtp", "email", "mx", "encryption", "relay"]
 categories = ["email", "network-programming"]
 
 [workspace.dependencies]
-hopmail-core = { path = "crates/hopmail-core", version = "=0.1.0-alpha.1" }
-hopmail-relay = { path = "crates/hopmail-relay", version = "=0.1.0-alpha.1" }
-hopmail-drain = { path = "crates/hopmail-drain", version = "=0.1.0-alpha.1" }
+hopmail-core = { path = "crates/hopmail-core", version = "=0.1.0-alpha.2" }
+hopmail-relay = { path = "crates/hopmail-relay", version = "=0.1.0-alpha.2" }
+hopmail-drain = { path = "crates/hopmail-drain", version = "=0.1.0-alpha.2" }
 
 age = { version = "=0.13.0", default-features = false, features = ["async"] }
 age-core = "0.13"
