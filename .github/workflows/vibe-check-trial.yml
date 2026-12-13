@@ -22,4 +22,8 @@ jobs:
       # Install rust-toolchain.toml's toolchain up front, so parallel checks do not race
       # rustup's first-time component install.
       - run: rustup toolchain install
+      # Provisioning the repository's tools makes mise add `unsupported_platforms` lines to
+      # mise.lock, which every repo.freshness check then reports as a stale generated file.
+      # Hide that one file from `git diff` for this trial only.
+      - run: git update-index --skip-worktree mise.lock
       - uses: getkono/vibe-check@decf322ee2615905e007f62b74ebf421f0c61968 # v0.2.0-rc.1
