@@ -1,0 +1,49 @@
+# vibe-check configuration, mirroring .github/workflows/ci.yml (light and full tiers).
+# Every key is documented by `vibe-check schema`.
+version = 1
+
+# web/gen only generates web/src/api.gen.ts (covered by the `web` freshness check below);
+# fuzz/ is its own workspace that the existing CI never builds.
+ignore-paths = ["web/gen", "fuzz"]
+
+[rust]
+fmt = true
+clippy = true
+test = "nextest"
+features = "all"
+docs = true
+deny = true
+advisories = true
+msrv = true
+semver = true
+powerset = false
+unused-deps = false
+
+[js]
+package-manager = "pnpm"
+check = "biome"
+typecheck = "tsc"
+test = "script"
+
+[[js.scope]]
+path = "web"
+
+[repo]
+commits = "conventional"
+actions = ["actionlint", "zizmor"]
+shell = ["shellcheck"]
+toml = "taplo"
+typos = true
+deps = "dependable"
+
+[[repo.freshness]]
+name = "openapi"
+command = ["scripts/openapi.sh"]
+
+[[repo.freshness]]
+name = "web"
+command = ["scripts/web.sh", "build"]
+
+[[repo.freshness]]
+name = "diagrams"
+command = ["scripts/diagrams.sh"]
