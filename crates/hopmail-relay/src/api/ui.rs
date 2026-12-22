@@ -265,7 +265,7 @@ pub(super) async fn me(
         id: user.id,
         name: user.name,
         admin: user.admin,
-        domains: ctx.parts.aliases.domains().to_vec(),
+        domains: ctx.parts.aliases.alias_domains().to_vec(),
         classes: ctx
             .parts
             .cfg

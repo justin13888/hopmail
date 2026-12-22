@@ -171,6 +171,13 @@ impl RelayConfig {
         if q.domains.is_empty() {
             return bad("relay.domains is empty; list the domains hopmail answers for".into());
         }
+        if let Some(d) = q
+            .alias_domains
+            .iter()
+            .find(|a| !q.domains.iter().any(|d| d.eq_ignore_ascii_case(a)))
+        {
+            return bad(format!("relay.alias_domains: `{d}` isn't in relay.domains"));
+        }
         if q.directory_key_file.starts_with(&q.data_dir) {
             return bad("relay.directory_key_file must be outside data_dir, so a copy of data_dir alone can't test addresses against the directory".into());
         }
@@ -332,6 +339,12 @@ pub struct RelayConfig {
     /// Domains hopmail answers for. Aliases live in these; the first is the default for
     /// generated ones. `postmaster@` each of them (and `hostname`) is always accepted.
     pub domains: Vec<String>,
+    /// Which of `domains` users may make aliases in, through every API and the web UI; the first
+    /// is the default for generated ones. All of `domains` if empty. An admin's
+    /// `hopmail-relay alias add` may still use any of `domains`, and aliases that exist on the
+    /// others keep delivering.
+    #[serde(default)]
+    pub alias_domains: Vec<String>,
     /// SMTP listen address.
     #[serde(default = "default_smtp_listen")]
     pub listen: SocketAddr,
@@ -993,6 +1006,21 @@ mod tests {
 
     const RELAY: &str = include_str!("../../../examples/relay.toml");
     const DRAIN: &str = include_str!("../../../examples/drain.toml");
+
+    #[test]
+    fn alias_domains_are_served_domains() {
+        let with = |v: &str| {
+            RELAY.replacen(
+                "\ndomains =",
+                &format!("\nalias_domains = {v}\ndomains ="),
+                1,
+            )
+        };
+        let first = RelayFile::parse(RELAY).unwrap().relay.domains[0].to_uppercase();
+        assert!(RelayFile::parse(&with(&format!("[\"{first}\"]"))).is_ok());
+        let e = RelayFile::parse(&with("[\"elsewhere.test\"]")).unwrap_err();
+        assert!(e.to_string().contains("alias_domains"), "{e}");
+    }
 
     #[test]
     fn example_configs_are_valid() {

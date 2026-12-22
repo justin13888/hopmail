@@ -16,7 +16,8 @@
 //!   says the address was chosen, so it counts toward the owner's limit.
 //! - Each user may choose only so many addresses, deleted ones included; past that, `create`
 //!   with `email` fails with `overQuota`. A taken address (deleted ones included) fails with
-//!   `alreadyExists`, and a domain that isn't served with `invalidProperties`.
+//!   `alreadyExists`, and a domain that isn't served, or isn't one of
+//!   `relay.alias_domains`, with `invalidProperties`.
 //! - `/set` `destroy` moves an alias to `deleted`; it's never removed, so the address is never
 //!   handed out again.
 //! - Result references (`#ids`) aren't supported.
@@ -213,6 +214,7 @@ fn alias_set_error(e: &AliasError) -> Value {
         AliasError::Limit(_) => set_error("overQuota", e),
         AliasError::Deleted | AliasError::Refused(_) => set_error("forbidden", e),
         AliasError::Domain(_)
+        | AliasError::NotForAliases(_)
         | AliasError::Invalid(_)
         | AliasError::Class(_)
         | AliasError::Rate(_) => set_error("invalidProperties", e),

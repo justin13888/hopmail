@@ -70,7 +70,7 @@ impl Note {
 pub struct NewAlias {
     /// A specific address, or `None` to generate one.
     pub email: Option<String>,
-    /// The domain to generate in; defaults to the first configured.
+    /// The domain to generate in; defaults to the first alias domain.
     pub domain: Option<String>,
     /// Initial state; defaults to `pending`.
     pub state: Option<AliasState>,
@@ -96,8 +96,9 @@ pub struct NewAlias {
     /// clients and the control socket leave it unset, since they keep the address they get.
     pub require_account_key: bool,
     /// Lets a chosen `email` past the owner's [`User::chosen_alias_limit`] (it still counts
-    /// toward it). Only the control socket sets it: the admin's own tool.
-    pub exempt_from_limit: bool,
+    /// toward it), and onto any served domain rather than the alias domains only. Only the
+    /// control socket sets it: the admin's own tool.
+    pub unrestricted: bool,
 }
 
 /// A change to an alias. `None` leaves a field as it is.
@@ -161,6 +162,9 @@ pub enum AliasError {
     /// The address's domain isn't one hopmail serves.
     #[error("domain `{0}` isn't served here")]
     Domain(String),
+    /// The domain is served, but users can't make aliases in it (`relay.alias_domains`).
+    #[error("aliases can't be made in `{0}`")]
+    NotForAliases(String),
     /// The address exists (in any state, including deleted).
     #[error("`{0}` is taken: an address is never given out twice, even once it's deleted")]
     Exists(String),
@@ -202,6 +206,8 @@ pub struct Aliases {
     store: Store,
     history: crate::history::History,
     domains: Arc<Vec<String>>,
+    /// Where users may make aliases: `relay.alias_domains`, else every served domain.
+    alias_domains: Arc<Vec<String>>,
     classes: Arc<Vec<String>>,
     seal: Recipients,
     chosen_alias_limit: u32,
@@ -211,14 +217,17 @@ impl Aliases {
     /// `domains` are the served domains (first is the default); `classes` the configured
     /// handoff class names; `seal` the keys notes are sealed to.
     pub fn new(store: Store, domains: Vec<String>, classes: Vec<String>, seal: Recipients) -> Self {
-        let domains = domains
-            .into_iter()
-            .map(|d| d.to_ascii_lowercase())
-            .collect();
+        let domains: Arc<Vec<String>> = Arc::new(
+            domains
+                .into_iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect(),
+        );
         Self {
             history: crate::history::History::new(store.clone()),
             store,
-            domains: Arc::new(domains),
+            alias_domains: Arc::clone(&domains),
+            domains,
             classes: Arc::new(classes),
             seal,
             chosen_alias_limit: hopmail_core::config::DEFAULT_CHOSEN_ALIAS_LIMIT,
@@ -237,6 +246,21 @@ impl Aliases {
     pub fn with_chosen_alias_limit(mut self, limit: u32) -> Self {
         self.chosen_alias_limit = limit;
         self
+    }
+
+    /// Lets users make aliases only in these served domains (`relay.alias_domains`); empty
+    /// leaves every served domain open.
+    #[must_use]
+    pub fn with_alias_domains(mut self, domains: &[String]) -> Self {
+        if !domains.is_empty() {
+            self.alias_domains = Arc::new(domains.iter().map(|d| d.to_ascii_lowercase()).collect());
+        }
+        self
+    }
+
+    /// The domains users may make aliases in; the first is the default.
+    pub fn alias_domains(&self) -> &[String] {
+        &self.alias_domains
     }
 
     /// The chosen-address limit a new user gets.
@@ -259,12 +283,16 @@ impl Aliases {
         &self.history
     }
 
-    fn check_domain(&self, domain: &str) -> Result<String, AliasError> {
+    /// The domain in lowercase, if an alias may be made there: any served domain when
+    /// `unrestricted`, else an alias domain.
+    fn check_domain(&self, domain: &str, unrestricted: bool) -> Result<String, AliasError> {
         let d = domain.to_ascii_lowercase();
-        if self.domains.contains(&d) {
-            Ok(d)
-        } else {
+        if !self.domains.contains(&d) {
             Err(AliasError::Domain(domain.to_owned()))
+        } else if !unrestricted && !self.alias_domains.contains(&d) {
+            Err(AliasError::NotForAliases(d))
+        } else {
+            Ok(d)
         }
     }
 
@@ -349,13 +377,13 @@ impl Aliases {
                 format!(
                     "{}@{}",
                     local.to_ascii_lowercase(),
-                    self.check_domain(domain)?
+                    self.check_domain(domain, req.unrestricted)?
                 )
             } else {
                 let domain = match &req.domain {
-                    Some(d) => self.check_domain(d)?,
+                    Some(d) => self.check_domain(d, req.unrestricted)?,
                     None => self
-                        .domains
+                        .alias_domains
                         .first()
                         .cloned()
                         .ok_or_else(|| AliasError::Domain(String::new()))?,
@@ -391,7 +419,7 @@ impl Aliases {
                 modseq: 0,
                 created_seq: 0,
             };
-            let limited = !req.exempt_from_limit;
+            let limited = !req.unrestricted;
             let (inserted, alias) = self
                 .store
                 .run(move |s| Ok((s.insert_alias_within(&mut alias, limited)?, alias)))
@@ -775,7 +803,7 @@ mod tests {
             .create(
                 "me",
                 NewAlias {
-                    exempt_from_limit: true,
+                    unrestricted: true,
                     ..chosen("four@example.org")
                 },
             )
@@ -793,6 +821,44 @@ mod tests {
             al.create("me", chosen("six@example.org")).await,
             Err(AliasError::Limit(4))
         ));
+    }
+
+    #[tokio::test]
+    async fn users_make_aliases_only_in_the_alias_domains() {
+        let (_d, al) = setup();
+        let served = vec!["example.org".into(), "a.example.org".into()];
+        let al = Aliases::new(al.store().clone(), served, vec![], al.seal.clone())
+            .with_alias_domains(&["A.example.org".into()]);
+        al.ensure_user(user("me", 10)).await.unwrap();
+        let generated = al.create("me", NewAlias::default()).await.unwrap();
+        assert!(generated.email.ends_with("@a.example.org"));
+        al.create("me", chosen("x@a.example.org")).await.unwrap();
+        let by_domain = NewAlias {
+            domain: Some("example.org".into()),
+            ..NewAlias::default()
+        };
+        for req in [chosen("x@example.org"), by_domain] {
+            assert!(matches!(
+                al.create("me", req).await,
+                Err(AliasError::NotForAliases(_))
+            ));
+        }
+        // The admin's control socket may, and such an alias delivers like any other.
+        let fixed = NewAlias {
+            unrestricted: true,
+            target: Some("me@mail".into()),
+            ..chosen("reports@example.org")
+        };
+        al.create("me", fixed).await.unwrap();
+        let r = resolve(
+            al.store(),
+            "reports@example.org",
+            al.domains(),
+            "mx",
+            None,
+            0,
+        );
+        assert!(matches!(r.unwrap(), Resolution::Accept { .. }));
     }
 
     #[tokio::test]

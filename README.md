@@ -92,7 +92,7 @@ Bitwarden's username generator talks to six alias services, each with its own AP
 - **Native API: JMAP MaskedEmail.** `GET /.well-known/jmap` and `POST /jmap/api/` with `MaskedEmail/get`, `/set`, `/changes` and `/query`, plus `Core/echo`. Extension properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email` to choose an address. The note fields are write-only: they're sealed, so `get` returns them empty. Result references aren't supported.
 - **Bitwarden: the addy.io endpoint**, `POST /api/v1/aliases`, which creates a `pending` alias with `forDomain` parsed from the description. Chosen over SimpleLogin's because it uses standard `Bearer` auth, takes the domain, and keeps the site out of the URL and so out of access logs. Turn it off with `api.bitwarden_addy = false`.
 
-In Bitwarden: Generator → Username → Forwarded email alias → **Addy.io**, with your `public_url` as the server URL, a `create` token, and one of your domains. One tap at sign-up creates the alias.
+In Bitwarden: Generator → Username → Forwarded email alias → **Addy.io**, with your `public_url` as the server URL, a `create` token, and one of your alias domains. One tap at sign-up creates the alias.
 
 Limits of this route:
 
@@ -286,6 +286,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | --- | --- | --- |
 | `hostname` | required | Greeting, EHLO and `Received:` name; should match the MX record and certificate |
 | `domains` | required | Domains answered for; the first is the default for generated aliases |
+| `alias_domains` | all of `domains` | Which of `domains` users may make aliases in, the first by default, through every API and the web UI. `alias add` may still use any of `domains`, and aliases already on the others keep delivering |
 | `listen` | `[::]:25` | SMTP |
 | `proxy_protocol.trusted` | off | CIDRs that must send a PROXY v1/v2 header |
 | `tls.cert`, `tls.key` | off | STARTTLS certificate (PEM), reloaded on change |
