@@ -797,6 +797,15 @@ impl Session {
         if declared > cfg.limits.max_message_size.bytes() {
             return self.refuse("mail", 552, "5.3.4", "Message too big", "declared_size");
         }
+        if !plain_sender(&from.address) {
+            return self.refuse(
+                "mail",
+                553,
+                "5.1.7",
+                "Sender address not supported",
+                "sender_syntax",
+            );
+        }
         let sender_domain = from.address.rsplit_once('@').map_or_else(
             || self.helo.clone().unwrap_or_default(),
             |(_, d)| d.to_owned(),
@@ -1431,6 +1440,20 @@ pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
         }
     };
     tokio::join!(feed, drain, serve);
+}
+
+/// Whether a sender is written without quotes (RFC 5321's atoms and dots, or non-ASCII) at a domain
+/// or an address literal.
+///
+/// Refusing any other is deliberate, though RFC 5321 allows a quoted local part: not every server
+/// supports one, and only here does the sender's own server still hear of it.
+fn plain_sender(address: &str) -> bool {
+    let (local, domain) = address.rsplit_once('@').unwrap_or((address, ""));
+    let only = |s: &str, more: &str| {
+        s.chars()
+            .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    only(local, "!#$%&'*+-/=?^_`{|}~.") && only(domain, "-._:[]")
 }
 
 #[cfg(test)]

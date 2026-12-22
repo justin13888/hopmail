@@ -341,6 +341,21 @@ async fn unknown_recipient_is_refused() {
 }
 
 #[tokio::test]
+async fn sender_syntax_is_checked() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    for from in ["\"a b\"@shop.test", "\"a;b\"@shop.test", "a@\"b c\".test"] {
+        let r = c.cmd(&format!("MAIL FROM:<{from}>")).await;
+        assert!(r.starts_with("553 5.1.7"), "{from}: {r}");
+    }
+    for from in ["", "a+b=c@shop.test", "a.b@shop.test", "o'neil@shop.test"] {
+        let r = c.cmd(&format!("MAIL FROM:<{from}>")).await;
+        assert!(r.starts_with("250"), "{from}: {r}");
+        assert!(c.cmd("RSET").await.starts_with("250"));
+    }
+}
+
+#[tokio::test]
 async fn too_many_unknown_recipients_closes_with_a_refusal_line() {
     let logs = Logs::capture();
     let q = start(
