@@ -161,7 +161,13 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           for chart in hopmail-relay hopmail-drain; do
             helm package "charts/$chart" --version "$version" --app-version "$version" -d artifacts
-            helm push "artifacts/$chart-$version.tgz" "oci://ghcr.io/$OWNER/charts"
+            # GHCR may not find a manifest right after it was pushed, and helm tags it at once. The same package
+            # pushed again has the same digest, which is there by then.
+            for try in 1 2 3 4 5 6; do
+              helm push "artifacts/$chart-$version.tgz" "oci://ghcr.io/$OWNER/charts" && break
+              [ "$try" -lt 6 ] || exit 1
+              sleep $((try * 5))
+            done
           done
       - name: GitHub release
         env:
