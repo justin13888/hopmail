@@ -250,8 +250,23 @@ impl DrainConfig {
         if d.deliver.lmtp.is_some() == d.deliver.smtp.is_some() {
             return bad("drain.deliver needs exactly one of `lmtp` or `smtp`".into());
         }
+        if let Some(f) = &d.deliver.fallback
+            && !is_address(f)
+        {
+            return bad("drain.deliver.fallback isn't one address".into());
+        }
         Ok(())
     }
+}
+
+/// Whether `s` is one plain address: something, `@`, something, and nothing that could end the
+/// SMTP command it goes into.
+fn is_address(s: &str) -> bool {
+    s.rsplit_once('@')
+        .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
 }
 
 /// Why a config file was refused.
@@ -976,6 +991,10 @@ pub struct Deliver {
     /// Name in LHLO/EHLO.
     #[serde(default = "default_helo")]
     pub helo: String,
+    /// A mailbox for mail downstream refuses for good (`5xx`), so it stays readable: delivered
+    /// there instead, with the refusal's codes in `X-Hopmail-Fallback`, and warned about. Unset,
+    /// or if this mailbox refuses too, the message stays in custody.
+    pub fallback: Option<String>,
     /// Extra headers to add to every message, `Name: value`.
     #[serde(default)]
     pub add_headers: BTreeMap<String, String>,
@@ -1006,6 +1025,25 @@ mod tests {
 
     const RELAY: &str = include_str!("../../../examples/relay.toml");
     const DRAIN: &str = include_str!("../../../examples/drain.toml");
+
+    #[test]
+    fn the_fallback_is_one_address() {
+        let with = |v: &str| {
+            DrainFile::parse(&DRAIN.replacen(
+                "deliver = { ",
+                &format!("deliver = {{ fallback = \"{v}\", "),
+                1,
+            ))
+        };
+        let ok = with("fallback@mail.test").unwrap();
+        assert_eq!(
+            ok.drain.deliver.fallback.as_deref(),
+            Some("fallback@mail.test")
+        );
+        for v in ["fallback", "@mail.test", "a@b c@d", "a@b>"] {
+            assert!(with(v).is_err(), "{v}");
+        }
+    }
 
     #[test]
     fn alias_domains_are_served_domains() {

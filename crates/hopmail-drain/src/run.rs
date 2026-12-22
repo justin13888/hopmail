@@ -80,6 +80,7 @@ pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, S
         downstream,
         cfg.junk_header.clone(),
         headers,
+        cfg.deliver.fallback.clone(),
         metrics.clone(),
         hash,
     )

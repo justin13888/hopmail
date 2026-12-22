@@ -36,4 +36,10 @@ spec:
           labels: {severity: warning}
           annotations:
             summary: "The mail server permanently refused a delivery; the message stays in custody"
+        - alert: HopmailDeliveredToFallback
+          expr: sum(increase(hopmail_drain_deliveries_total{ {{- $sel -}}, result="fallback"}[30m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "Mail the mail server refused was delivered to the fallback mailbox"
+            description: "An alias points at a mailbox that isn't there, or its account is disabled. The drain's logs (kind=fallback) give the refusal's code; the message carries X-Hopmail-Fallback."
 {{- end }}

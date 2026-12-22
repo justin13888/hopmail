@@ -55,7 +55,7 @@ The drain dials out, so the private site needs no open port.
 - **Always on disk somewhere.** The relay deletes a message only when the drain answers `durable`: it's fsynced in the drain's custody, still sealed. The drain deletes it only after the mail server accepted it for every recipient. A broken link, or no answer within `link.timeout`, and the relay offers it again; the drain recognises a repeat.
 - **At-least-once.** Each recipient the mail server accepts is recorded before the next is tried, so a crash re-delivers at most to the recipient in hand. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
 - **Byte for byte.** The drain prepends its headers (`Received`, `Authentication-Results`, `X-Hopmail-*`) and changes nothing else, so DKIM and S/MIME signatures still verify downstream. If the mail server lacks `8BITMIME` or `SMTPUTF8` and a message needs it, the drain defers and alerts rather than send it altered.
-- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise.
+- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise. With [`drain.deliver.fallback`](#configuration) set, it goes to that mailbox instead.
 
 ## The link
 
@@ -383,6 +383,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `lmtp` or `smtp` | required | `host:port` |
 | `starttls`, `ca` | `off`, system roots | `require` to insist on STARTTLS, verified against `ca` |
 | `timeout`, `helo` | `2m`, `hopmail-drain` | |
+| `fallback` | none | Mailbox for mail the mail server refuses for good (`5xx`), so it stays readable. It arrives with `X-Hopmail-Fallback: refused; code=…`, the reply's codes only. Without one, or if it refuses too, the message stays in custody |
 | `add_headers` | `{}` | Extra `Name = "value"` headers on every message |
 
 ## Command line
@@ -407,7 +408,7 @@ The user, alias, token and status commands talk to the running relay through `da
 
 ## Operations
 
-**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`, `memory`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. Each SMTP refusal is a `refused` line with its `stage`, `code` and `reason` (`log.refusals`); `suppressed` counts the ones left out while a source was over its budget. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
+**Logs** are JSON lines on stdout. Every warning and error has a stable `kind` field (`spool_io`, `state_db`, `seal`, `open`, `pinning`, `delivery`, `fallback`, `handoff`, `tls`, `dns`, `oidc`, `queue_age`, `queue_full`, `panic`, `sandbox`, `lost`, `memory`) and the session or message id. Addresses and subjects are never logged; recipients appear as keyed hashes. Each SMTP refusal is a `refused` line with its `stage`, `code` and `reason` (`log.refusals`); `suppressed` counts the ones left out while a source was over its budget. A panic is logged as an error of kind `panic`, with its location only, and the process exits; the orchestrator restarts it.
 
 **Metrics** are on `telemetry.listen` at `/metrics`. **Traces** (OTLP) cover each SMTP session and each delivery. **Health**: `/healthz` is the process; `/readyz` on the relay fails when the spool isn't writable (a full spool stays ready: senders get `452`, and the link that empties it stays up).
 
@@ -421,11 +422,13 @@ The user, alias, token and status commands talk to the running relay through `da
 | `hopmail_drain_link_up == 0` for 10m | The drain can't reach the relay | DNS, UDP blocked, or a link key that doesn't match the other side's pin (`kind="handoff"`) |
 | `hopmail_drain_custody_oldest_seconds > 3600` | Something in custody isn't getting delivered | `hopmail_drain_messages_total` by `result`, and the drain's logs |
 | `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays in custody | The drain logs downstream's reply |
+| `hopmail_drain_deliveries_total{result="fallback"}` rising | Refused mail went to the fallback mailbox: an alias points at a mailbox that isn't there | The drain's logs, `kind="fallback"` |
+| `hopmail_relay_default_target_total{reason="no_target"}` rising | An alias and its owner have no target, so its mail went to `default_target` | `user set-target`, or `oidc.target_template` |
 | `hopmail_drain_ledger_gaps_total{class="lost"}` | An accepted message is gone (also `kind="lost"` errors) | The log names its ledger number; check both disks |
 | `hopmail_drain_messages_total{result="unopenable"}` | A message the drain can't open, or sealed to an extra key (`kind="pinning"`) | Treat pinning as a possible relay compromise |
 | `rate(hopmail_relay_spills_total[15m]) > 0` with the link up | The drain is slow to take custody; senders wait up to `handoff_timeout` | `hopmail_relay_handoff_seconds`, and the drain's disk |
 
-The charts' `prometheusRule` installs the first six, and `hopmail_relay_link_up == 0` for 15m. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_sessions_total{tls,group}`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
+The charts' `prometheusRule` installs the first eight, and `hopmail_relay_link_up == 0` for 15m. Everything else (`hopmail_relay_smtp_*`, `hopmail_relay_sessions_total{tls,group}`, `hopmail_relay_auth_results_total`, `hopmail_relay_messages_accepted_total`, `hopmail_relay_handoff_total`, `hopmail_relay_aliases_created_total`) is for understanding, not alerting.
 
 **Backups**: the relay's spool and the drain's custody are ciphertext and safe to back up anywhere; the relay's `state.redb` holds aliases (keyed by `directory_key_file`, without their addresses), users and token hashes, and `hash.key` the key behind the hashed recipients in logs. Back up the directory key separately: it's what makes the aliases findable, and what a stolen backup lacks. The recovery key belongs offline. Everything the binaries create is owner-only (files 0600, directories 0700); they don't change the modes of what already exists, so `chmod -R go= DATA_DIR` a tree created by an earlier version, and restore backups the same way.
 

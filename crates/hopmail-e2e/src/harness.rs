@@ -35,7 +35,8 @@ pub fn link_key(path: &Path) -> PublicKey {
 }
 
 /// Accepts LMTP sessions, answers the final DATA with `reply`, and sends what it accepted
-/// (recipient, message) to `tx`.
+/// (recipient, message) to `tx`. Two mailboxes answer RCPT TO by name, whatever `reply` says:
+/// `gone@…` is refused for good, `busy@…` deferred.
 pub async fn lmtp_sink(
     listener: TcpListener,
     reply: Arc<Mutex<&'static str>>,
@@ -62,7 +63,14 @@ pub async fn lmtp_sink(
                         .unwrap();
                 } else if up.starts_with("RCPT TO:<") {
                     rcpt = line[9..line.find('>').unwrap()].to_owned();
-                    w.write_all(b"250 2.1.5 ok\r\n").await.unwrap();
+                    let answer = if rcpt.starts_with("gone@") {
+                        format!("550 5.1.1 <{rcpt}> no such user\r\n")
+                    } else if rcpt.starts_with("busy@") {
+                        "451 4.2.1 later\r\n".to_owned()
+                    } else {
+                        "250 2.1.5 ok\r\n".to_owned()
+                    };
+                    w.write_all(answer.as_bytes()).await.unwrap();
                 } else if up.starts_with("DATA") {
                     w.write_all(b"354 go\r\n").await.unwrap();
                     let mut msg = String::new();

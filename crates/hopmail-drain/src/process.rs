@@ -36,6 +36,8 @@ pub struct Processor {
     downstream: Downstream,
     junk_header: String,
     add_headers: Vec<(String, String)>,
+    /// `drain.deliver.fallback`.
+    fallback: Option<String>,
     metrics: DrainMetrics,
     hash: HashKey,
 }
@@ -106,6 +108,7 @@ impl Processor {
         downstream: Downstream,
         junk_header: String,
         add_headers: Vec<(String, String)>,
+        fallback: Option<String>,
         metrics: DrainMetrics,
         hash: HashKey,
     ) -> Self {
@@ -114,6 +117,7 @@ impl Processor {
             downstream,
             junk_header,
             add_headers,
+            fallback,
             metrics,
             hash,
         }
@@ -203,6 +207,60 @@ impl Processor {
         out
     }
 
+    /// After downstream refused `target` for good with `refusal`: delivers to the fallback
+    /// mailbox instead, if there is one. `Err` holds the outcome that stands: `refusal` itself
+    /// when there's no fallback or it refuses too, or the fallback's own deferral.
+    async fn fall_back(
+        &self,
+        meta: &Meta,
+        target: &str,
+        refusal: &Reply,
+        headers: &SecretVec,
+        message: &SecretVec,
+        rcpt: &str,
+    ) -> Result<Reply, Outcome> {
+        let stands = || Outcome::PermFail(refusal.clone());
+        let Some(fallback) = self
+            .fallback
+            .as_deref()
+            .filter(|f| !f.eq_ignore_ascii_case(target))
+        else {
+            return Err(stands());
+        };
+        // The codes only: the text often quotes the address.
+        let why = format!(
+            "X-Hopmail-Fallback: refused; code={} {}",
+            refusal.code,
+            one_line(&refusal.enhanced)
+        );
+        let mut h = SecretVec::with_capacity(headers.len() + why.len() + 2);
+        h.extend_from_slice(headers);
+        h.extend_from_slice(why.trim_end().as_bytes());
+        h.extend_from_slice(b"\r\n");
+        match self
+            .downstream
+            .deliver(&meta.mail_from, fallback, &h, message)
+            .await
+        {
+            Outcome::Delivered(reply) => {
+                warn!(
+                    kind = kind::FALLBACK,
+                    rcpt,
+                    refused_code = refusal.code,
+                    refused_enhanced = %refusal.enhanced,
+                    "downstream refused a recipient for good; delivered to the fallback mailbox"
+                );
+                Ok(reply)
+            }
+            deferred @ Outcome::TempFail(_) => Err(deferred),
+            Outcome::PermFail(reply) => {
+                let reply_text = redacted(&reply, &self.hash);
+                error!(kind = kind::DELIVERY, rcpt, reply = %reply_text, "the fallback mailbox refused too");
+                Err(stands())
+            }
+        }
+    }
+
     /// Opens and delivers the sealed message `id` from custody, recording each recipient that
     /// gets it.
     pub async fn handle(&self, custody: &Custody, id: &str, sealed: &[u8]) -> Handled {
@@ -253,6 +311,16 @@ impl Processor {
                 .deliver(&meta.mail_from, &target, &headers, &opened.message)
                 .await;
             let rcpt = self.hash.address(&r.original);
+            let (outcome, result) = match outcome {
+                Outcome::PermFail(refusal) => match self
+                    .fall_back(meta, &target, &refusal, &headers, &opened.message, &rcpt)
+                    .await
+                {
+                    Ok(reply) => (Outcome::Delivered(reply), "fallback"),
+                    Err(o) => (o, ""),
+                },
+                o => (o, "delivered"),
+            };
             match &outcome {
                 Outcome::Delivered(reply) => {
                     // Code only: a server's 250 text may repeat the address (Dovecot's does).
@@ -263,7 +331,7 @@ impl Processor {
                         "downstream accepted"
                     );
                     hopmail_core::crash::point("drain.delivered");
-                    inc(&self.metrics.deliveries, &[("result", "delivered")]);
+                    inc(&self.metrics.deliveries, &[("result", result)]);
                     let (c, id2) = (custody.clone(), id.to_owned());
                     let marked =
                         tokio::task::spawn_blocking(move || c.mark_delivered(&id2, &who)).await;
@@ -365,6 +433,16 @@ mod tests {
     /// Delivers one message for `shop@example.org` (target `me@mail.internal`) to a downstream
     /// that answers its end with `last`, recording what gets logged.
     async fn deliver_once(last: &'static str) -> (Handled, Events, HashKey) {
+        let r = deliver_with(last, None).await;
+        (r.0, r.1, r.2)
+    }
+
+    /// [`deliver_once`] with a fallback mailbox. Also returns whether custody recorded the
+    /// recipient, and the metrics.
+    async fn deliver_with(
+        last: &'static str,
+        fallback: Option<&str>,
+    ) -> (Handled, Events, HashKey, bool, String) {
         let dir = tempfile::tempdir().unwrap();
         let (drain, recovery) = (generate(), generate());
         let key = dir.path().join("drain.key");
@@ -398,15 +476,18 @@ mod tests {
             ca: None,
             timeout: hopmail_core::units::Span(std::time::Duration::from_secs(5)),
             helo: "drain.test".into(),
+            fallback: fallback.map(Into::into),
             add_headers: std::collections::BTreeMap::new(),
         };
-        let metrics = DrainMetrics::new(&mut prometheus_client::registry::Registry::default());
+        let mut registry = prometheus_client::registry::Registry::default();
+        let metrics = DrainMetrics::new(&mut registry);
         let hash = HashKey::generate();
         let proc = Processor::new(
             opener,
             Downstream::new(&deliver).unwrap(),
             String::new(),
             Vec::new(),
+            deliver.fallback.clone(),
             metrics,
             hash.clone(),
         );
@@ -414,8 +495,12 @@ mod tests {
 
         let events = Events::default();
         let _guard = tracing::subscriber::set_default(events.clone());
-        let handled = proc.handle(&custody, &meta.id.to_string(), &sealed).await;
-        (handled, events, hash)
+        let id = meta.id.to_string();
+        let handled = proc.handle(&custody, &id, &sealed).await;
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let done = !custody.delivered(&id).unwrap().is_empty();
+        (handled, events, hash, done, text)
     }
 
     fn assert_no_plaintext_address(line: &impl std::fmt::Debug) {
@@ -458,6 +543,19 @@ mod tests {
             )
         );
         assert_no_plaintext_address(&line);
+    }
+
+    #[tokio::test]
+    async fn a_fallback_that_refuses_too_leaves_the_message_in_custody() {
+        let (handled, _, _, done, metrics) = deliver_with(
+            "550 5.1.1 <me@mail.internal> unknown\r\n",
+            Some("ME@mail.internal"),
+        )
+        .await;
+        assert!(matches!(handled, Handled::Refused(_)), "{handled:?}");
+        assert!(!done, "nothing recorded as delivered");
+        assert!(metrics.contains("result=\"permfail\"} 1"), "{metrics}");
+        assert!(metrics.contains("result=\"fallback\"} 0"), "{metrics}");
     }
 
     #[tokio::test]

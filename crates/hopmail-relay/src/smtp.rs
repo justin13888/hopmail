@@ -1323,6 +1323,15 @@ impl Session {
         self.ctx.metrics.accepted.inc();
         #[allow(clippy::cast_precision_loss)]
         self.ctx.metrics.message_size.observe(size as f64);
+        for r in &tx.rcpts {
+            if matches!(r.target, Target::Plain(_)) {
+                let reason = if r.system { "system" } else { "no_target" };
+                inc(&self.ctx.metrics.default_target, &[("reason", reason)]);
+                if !r.system {
+                    warn!(kind = kind::FALLBACK, rcpt = %r.hash, "neither the alias nor its owner has a target; sent to default_target");
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for r in tx.rcpts.iter().filter(|r| !r.system) {
             if !seen.insert(r.alias_email.clone()) {

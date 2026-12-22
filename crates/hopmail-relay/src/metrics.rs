@@ -68,6 +68,9 @@ pub struct RelayMetrics {
     pub errors: Counters,
     /// `hopmail_relay_aliases_created_total{via}`.
     pub aliases_created: Counters,
+    /// Accepted recipients whose mail goes to `default_target`, by why: `system`
+    /// (`postmaster@`), or `no_target` (neither the alias nor its owner has one).
+    pub default_target: Counters,
 }
 
 impl RelayMetrics {
@@ -98,7 +101,14 @@ impl RelayMetrics {
             disk_free: Gauge::default(),
             errors: Counters::default(),
             aliases_created: Counters::default(),
+            default_target: Counters::default(),
         };
+        // Exported at 0 from the start: `increase()` misses a series' first appearance.
+        for reason in ["system", "no_target"] {
+            m.default_target
+                .get_or_create(&vec![("reason", reason.to_owned())])
+                .inc_by(0);
+        }
         r.register(
             "hopmail_relay_smtp_connections",
             "SMTP connections, by outcome",
@@ -200,6 +210,11 @@ impl RelayMetrics {
             m.disk_free.clone(),
         );
         r.register("hopmail_errors", "Logged errors, by kind", m.errors.clone());
+        r.register(
+            "hopmail_relay_default_target",
+            "Accepted recipients sent to default_target, by reason",
+            m.default_target.clone(),
+        );
         r.register(
             "hopmail_relay_aliases_created",
             "Aliases created, by interface",

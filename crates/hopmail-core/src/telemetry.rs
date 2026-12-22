@@ -42,6 +42,8 @@ pub mod kind {
     pub const PINNING: &str = "pinning";
     /// Downstream refused or failed a delivery.
     pub const DELIVERY: &str = "delivery";
+    /// Mail went to a fallback mailbox: an alias, a target or an account is misconfigured.
+    pub const FALLBACK: &str = "fallback";
     /// The link between relay and drain failed, or an offer didn't go through.
     pub const HANDOFF: &str = "handoff";
     /// A TLS certificate couldn't be loaded or reloaded.

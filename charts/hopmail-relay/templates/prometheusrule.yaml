@@ -37,4 +37,10 @@ spec:
           labels: {severity: critical}
           annotations:
             summary: "The hopmail relay's spool is full and refusing new mail with 452"
+        - alert: HopmailRelayNoTarget
+          expr: sum(increase(hopmail_relay_default_target_total{ {{- $sel -}}, reason="no_target"}[30m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "Mail to an alias went to default_target: neither the alias nor its owner has a target"
+            description: "Set one with `hopmail-relay user set-target`, or oidc.target_template. The relay's logs (kind=fallback) carry the hashed recipient."
 {{- end }}

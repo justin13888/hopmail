@@ -448,3 +448,67 @@ async fn the_message_arrives_byte_for_byte() {
     );
     w.stop.send(true).unwrap();
 }
+
+/// Points `shop@example.org` at `target`, in the store of a relay that isn't running yet.
+async fn retarget(w: &World, target: &str) {
+    let mut reg = prometheus_client::registry::Registry::default();
+    let parts = hopmail_relay::run::open(&w.relay(""), &mut reg).unwrap();
+    World::add_alias(&parts).await;
+    let id = parts.aliases.store().alias("shop@example.org").unwrap();
+    let patch = hopmail_relay::aliases::AliasPatch {
+        target: Some(Some(target.into())),
+        ..Default::default()
+    };
+    let id = id.unwrap().id;
+    parts.aliases.update(None, &id, patch).await.unwrap();
+}
+
+/// The value of a drain delivery counter.
+fn deliveries(m: &DrainMetrics, result: &str) -> u64 {
+    use prometheus_client::metrics::family::Family;
+    let f: &Family<_, prometheus_client::metrics::counter::Counter> = &m.deliveries;
+    f.get_or_create(&vec![("result", result.into())]).get()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_recipient_goes_to_the_fallback_mailbox() {
+    let mut w = World::new().await;
+    retarget(&w, "gone@mail.internal").await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    let (_, metrics) = w.start_drain(d);
+    let reply = send(w.smtp, "shop@example.org", "Subject: lost?\r\n\r\nbody").await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let (to, msg) = w.delivered().await;
+    assert_eq!(to, "fallback@mail.internal");
+    assert!(
+        msg.contains("X-Hopmail-Original-To: shop@example.org\r\n"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("X-Hopmail-Fallback: refused; code=550 5.1.1\r\n"),
+        "{msg}"
+    );
+    assert!(!msg.contains("gone@"), "the reply's text stays out: {msg}");
+    wait_until("custody is empty", || custody(&w) == 0).await;
+    assert_eq!(deliveries(&metrics, "fallback"), 1);
+    assert_eq!(deliveries(&metrics, "delivered"), 0);
+    assert!(w.delivered.try_recv().is_err(), "delivered once");
+    w.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deferred_recipient_never_goes_to_the_fallback() {
+    let mut w = World::new().await;
+    retarget(&w, "busy@mail.internal").await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    let (_, metrics) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Subject: wait\r\n\r\nbody").await;
+    wait_until("a deferral", || deliveries(&metrics, "tempfail") > 0).await;
+    assert!(w.delivered.try_recv().is_err());
+    assert_eq!(custody(&w), 1);
+    w.stop.send(true).unwrap();
+}
