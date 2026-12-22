@@ -5,6 +5,21 @@ All notable changes to hopmail are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and hopmail adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.3](https://github.com/justin13888/hopmail/compare/v0.1.0-alpha.2...v0.1.0-alpha.3) - 2026-12-22
+
+### Added
+
+- *(relay)* Choose which domains users may make aliases in
+- *(drain)* Deliver refused mail to a fallback mailbox
+- *(relay)* Deliver one alias to several inboxes
+- *(api)* Name a delegate who may manage another person's aliases
+
+### Fixed
+
+- *(drain)* Give the fallback mailbox one copy per message and alias
+- *(relay)* Sign out works from the web UI's own form
+- *(relay)* Bound what travels with a message, and check delegations and deletes as they're written
+
 ## [0.1.0-alpha.2](https://github.com/justin13888/hopmail/compare/v0.1.0-alpha.1...v0.1.0-alpha.2) - 2026-12-11
 
 ### Added
