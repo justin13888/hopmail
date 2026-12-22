@@ -24,7 +24,7 @@ pub fn steps(stored: Option<u64>, current: u64, what: &str) -> Result<Vec<u64>, 
     match stored {
         None => Ok(Vec::new()),
         Some(v) if v > current => Err(format!(
-            "{what} is schema version {v}, newer than this hopmail's {current}: run the newer version, or restore a backup it hasn't touched"
+            "{what} is schema version {v}, newer than this hopmail's {current}: run the newer version. An older copy may lack what arrived since"
         )),
         Some(v) => Ok((v + 1..=current).collect()),
     }
