@@ -194,6 +194,15 @@ enum Phase {
     BdatDiscard(BdatReceiver),
 }
 
+/// The most sealed targets and notes one message carries, in bytes. The drain takes 1 `MiB` beyond
+/// `max_message_size` ([`hopmail_core::memory::sealed_limit`]), and a message over that would
+/// never leave the spool. Far above any one recipient's: [`crate::aliases::MAX_TARGETS`] inboxes
+/// with the longest note take under 200 `KiB`.
+const MAX_ENVELOPE: usize = 512 << 10;
+/// The longest sealed note that travels with a message. New ones are always under it; one stored
+/// before notes had a limit is left out, with a warning, rather than holding up the mail.
+const MAX_SEALED_NOTE: usize = 24 << 10;
+
 struct Rcpt {
     original: String,
     targets: Vec<Target>,
@@ -204,6 +213,19 @@ struct Rcpt {
     note: Option<String>,
     system: bool,
     hash: String,
+}
+
+impl Rcpt {
+    /// What it adds to the sealed envelope, about.
+    fn envelope(&self) -> usize {
+        let note = self.note.as_ref().map_or(0, String::len);
+        self.targets
+            .iter()
+            .map(|t| match t {
+                Target::Plain(t) | Target::Sealed(t) => t.len() + note + 256,
+            })
+            .sum()
+    }
 }
 
 struct Tx {
@@ -982,22 +1004,43 @@ impl Session {
                 "rcpt_share",
             );
         }
-        let tx = self.tx.as_mut().expect("checked above");
-        tx.class = Some(class);
-        if needs_dkim.is_some() {
-            tx.needs_dkim = needs_dkim;
-        }
-        tx.rcpts.push(Rcpt {
+        let note = alias.sealed_note.clone().filter(|n| {
+            let fits = n.len() <= MAX_SEALED_NOTE;
+            if !fits {
+                warn!(kind = kind::SEAL, alias = %alias.id, bytes = n.len(), "this alias's note is too long to travel with its mail; set it again");
+            }
+            fits
+        });
+        let rcpt = Rcpt {
             original: address.to_owned(),
             targets,
             alias_email: alias.email.clone(),
             alias_id: alias.id.clone(),
             owner: alias.owner.clone(),
             state: alias.state,
-            note: alias.sealed_note.clone(),
+            note,
             system: alias.class == "system",
             hash,
-        });
+        };
+        let tx = self.tx.as_mut().expect("checked above");
+        let envelope: usize = tx.rcpts.iter().map(Rcpt::envelope).sum();
+        if !tx.rcpts.is_empty() && envelope + rcpt.envelope() > MAX_ENVELOPE {
+            return self.refuse(
+                "rcpt",
+                452,
+                "4.5.3",
+                "Too many recipients",
+                "too_many_rcpts",
+            );
+        }
+        tx.class = Some(class);
+        if needs_dkim.is_some() {
+            tx.needs_dkim = needs_dkim;
+        }
+        // Named twice, delivered once.
+        if !tx.rcpts.iter().any(|r| r.alias_email == rcpt.alias_email) {
+            tx.rcpts.push(rcpt);
+        }
         reply(&mut self.out, 250, "2.1.5", "Recipient OK");
     }
 

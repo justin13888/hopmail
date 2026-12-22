@@ -367,7 +367,7 @@ where
         .map_err(|e| e.to_string())?;
     let want = seal.keys();
     let (mut replaced, mut unopened) = (0, 0);
-    for chunk in fields.chunks(link::MAX_RESEAL_ITEMS) {
+    for chunk in link::reseal_batches(&fields) {
         let answer = ask(link::Reseal {
             items: chunk.to_vec(),
         })

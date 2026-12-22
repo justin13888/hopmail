@@ -170,8 +170,8 @@ export function Aliases(props: { me: Me }) {
       <Show when={other()}>
         {(o) => (
           <p class="card notice small">
-            You're managing {o().name}'s aliases. Each change is recorded in their history with your
-            name. You see the addresses made since you were given access.
+            You're managing {o().name}'s aliases. Each change is logged, and shows in their history
+            with your name. You see the addresses made since you were given access.
           </p>
         )}
       </Show>

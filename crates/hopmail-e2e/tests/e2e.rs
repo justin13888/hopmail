@@ -550,3 +550,98 @@ async fn each_inbox_of_an_alias_is_delivered_on_its_own() {
     assert_eq!(custody(&w), 1, "kept for the inboxes still owed");
     w.stop.send(true).unwrap();
 }
+
+/// A fallback mailbox that refuses or defers too: nothing is lost, and nothing is called done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fallback_that_refuses_or_defers_leaves_it_in_custody() {
+    for (fallback, counted) in [
+        ("gone@fallback.internal", "permfail"),
+        ("busy@fallback.internal", "tempfail"),
+    ] {
+        let mut w = World::new().await;
+        retarget(&w, &["gone@mail.internal", "a@mail.internal"]).await;
+        let _spool = w.start_relay(w.relay("")).await;
+        let mut d = w.drain("drain-link.key");
+        d.deliver.fallback = Some(fallback.into());
+        let (_, metrics) = w.start_drain(d);
+        send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+        assert_eq!(w.delivered().await.0, "a@mail.internal");
+        wait_until("the outcome", || deliveries(&metrics, counted) > 0).await;
+        assert_eq!(deliveries(&metrics, "fallback"), 0);
+        assert_eq!(custody(&w), 1, "{fallback}: still in custody");
+        assert!(w.delivered.try_recv().is_err(), "the other inbox once");
+        w.stop.send(true).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fallback_mailbox_gets_one_copy() {
+    for inboxes in [
+        [
+            "gone@a.internal",
+            "gone@b.internal",
+            "fallback@mail.internal",
+        ],
+        [
+            "fallback@mail.internal",
+            "gone@a.internal",
+            "gone@b.internal",
+        ],
+    ] {
+        let mut w = World::new().await;
+        retarget(&w, &inboxes).await;
+        let _spool = w.start_relay(w.relay("")).await;
+        let mut d = w.drain("drain-link.key");
+        d.deliver.fallback = Some("fallback@mail.internal".into());
+        let _ = w.start_drain(d);
+        send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+        assert_eq!(w.delivered().await.0, "fallback@mail.internal");
+        wait_until("custody is empty", || custody(&w) == 0).await;
+        assert!(w.delivered.try_recv().is_err(), "{inboxes:?}: one copy");
+        w.stop.send(true).unwrap();
+    }
+}
+
+/// However large an alias's stored note, and however often its address is repeated, a message the
+/// relay accepts is one the drain takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_note_never_strands_mail() {
+    let mut w = World::new().await;
+    let inboxes: Vec<String> = (0..8).map(|i| format!("i{i}@mail.internal")).collect();
+    retarget(&w, &inboxes.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let q = w.relay("");
+    {
+        // As stored before notes had a limit.
+        let mut reg = prometheus_client::registry::Registry::default();
+        let parts = hopmail_relay::run::open(&q, &mut reg).unwrap();
+        let set = |a: &mut hopmail_relay::model::Alias| {
+            a.sealed_note = Some("x".repeat(1_400_000));
+            true
+        };
+        parts
+            .aliases
+            .store()
+            .update_alias("shop@example.org", set)
+            .unwrap();
+    }
+    let spool = w.start_relay(q).await;
+    let _ = w.start_drain(w.drain("drain-link.key"));
+    let to = ["shop@example.org"; 25].join(">\r\nRCPT TO:<");
+    let reply = send(w.smtp, &to, "Subject: x\r\n\r\nbody").await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let mut got = Vec::new();
+    for _ in &inboxes {
+        got.push(w.delivered().await.0);
+    }
+    got.sort();
+    assert_eq!(
+        got, inboxes,
+        "each inbox once, however often the address was named"
+    );
+    wait_until("spool and custody are empty", || {
+        spool.usage().messages == 0 && custody(&w) == 0
+    })
+    .await;
+    assert!(w.delivered.try_recv().is_err());
+    w.stop.send(true).unwrap();
+}

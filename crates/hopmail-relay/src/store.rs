@@ -58,7 +58,7 @@ pub const SCHEMA_VERSION: u64 = 1 + MIGRATIONS.len() as u64;
 
 /// Migration `i` takes the database from version `i + 1` to `i + 2`. Append only.
 const MIGRATIONS: &[fn(&redb::WriteTransaction, Migrating) -> Result<()>] =
-    &[give_users_a_chosen_alias_limit];
+    &[give_users_a_chosen_alias_limit, keep_older_relays_out];
 
 /// What a migration may need from the config.
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +86,14 @@ fn give_users_a_chosen_alias_limit(tx: &redb::WriteTransaction, m: Migrating) ->
         }
         users.insert(id.as_str(), enc(&v)?.as_slice())?;
     }
+    Ok(())
+}
+
+/// 2 → 3: nothing to change. An older relay would open the database and rewrite an alias without
+/// the fields it doesn't know ([`Alias::extra_sealed_targets`], [`Alias::delegate_emails`]) on
+/// its next message, losing inboxes for good; the version makes it refuse instead.
+#[allow(clippy::unnecessary_wraps, reason = "a migration's signature")]
+fn keep_older_relays_out(_: &redb::WriteTransaction, _: Migrating) -> Result<()> {
     Ok(())
 }
 
@@ -161,6 +169,8 @@ pub enum Inserted {
     Taken,
     /// The owner already holds this many chosen aliases, their limit.
     OverLimit(u32),
+    /// The delegate it was made by isn't one of the owner's any more.
+    NotDelegate,
 }
 
 /// The open state database.
@@ -549,18 +559,27 @@ impl Store {
     /// Inserts a new alias. Returns false (and changes nothing) if the address exists, in any
     /// state.
     pub fn insert_alias(&self, alias: &mut Alias) -> Result<bool> {
-        Ok(self.insert_alias_within(alias, false)? == Inserted::Yes)
+        Ok(self.insert_alias_within(alias, false, None)? == Inserted::Yes)
     }
 
     /// Inserts a new alias, refusing (and changing nothing) if the address exists in any state,
     /// or, with `limited`, if the alias is [`Alias::chosen`] and its owner already has
     /// [`User::chosen_alias_limit`] chosen aliases, deleted ones included. The count and the
     /// insert are one transaction, so concurrent creations can't pass the limit together. An
-    /// owner with no user record has a limit of 0.
-    pub fn insert_alias_within(&self, alias: &mut Alias, limited: bool) -> Result<Inserted> {
+    /// owner with no user record has a limit of 0. With `delegate`, that user must be the owner's
+    /// delegate in that same transaction, so nothing is made after the delegation has ended.
+    pub fn insert_alias_within(
+        &self,
+        alias: &mut Alias,
+        limited: bool,
+        delegate: Option<&str>,
+    ) -> Result<Inserted> {
         alias.email = alias.email.to_ascii_lowercase();
         let key = self.key_of(&alias.email);
         let tx = self.db.begin_write()?;
+        if !may_act(&tx, &alias.owner, delegate)? {
+            return Ok(Inserted::NotDelegate);
+        }
         {
             let mut t = tx.open_table(ALIASES)?;
             if t.get(key.as_str())?.is_some() {
@@ -648,17 +667,19 @@ impl Store {
         email: &str,
         f: impl FnOnce(&mut Alias) -> bool,
     ) -> Result<Option<Alias>> {
-        let r = self.update_alias_key(&self.key_of(email), f)?;
+        let r = self.update_alias_key(&self.key_of(email), None, f)?;
         Ok(r.map(|mut a| {
             a.email = email.to_ascii_lowercase();
             a
         }))
     }
 
-    /// [`Store::update_alias`] by alias id.
+    /// [`Store::update_alias`] by alias id. With `delegate`, also `None` when that user isn't the
+    /// owner's delegate, checked in the same transaction as the change.
     pub fn update_alias_by_id(
         &self,
         id: &str,
+        delegate: Option<&str>,
         f: impl FnOnce(&mut Alias) -> bool,
     ) -> Result<Option<Alias>> {
         let key = {
@@ -666,7 +687,7 @@ impl Store {
             Self::alias_key(&tx, id)?
         };
         match key {
-            Some(k) => self.update_alias_key(&k, f),
+            Some(k) => self.update_alias_key(&k, delegate, f),
             None => Ok(None),
         }
     }
@@ -674,6 +695,7 @@ impl Store {
     fn update_alias_key(
         &self,
         key: &str,
+        delegate: Option<&str>,
         f: impl FnOnce(&mut Alias) -> bool,
     ) -> Result<Option<Alias>> {
         let tx = self.db.begin_write()?;
@@ -682,6 +704,9 @@ impl Store {
             let Some(mut a) = t.get(key)?.map(|v| dec::<Alias>(v.value())).transpose()? else {
                 return Ok(None);
             };
+            if !may_act(&tx, &a.owner, delegate)? {
+                return Ok(None);
+            }
             if !f(&mut a) {
                 return Ok(Some(a));
             }
@@ -794,6 +819,26 @@ impl Store {
         let tx = self.db.begin_write()?;
         tx.open_table(TOKENS)?
             .insert(digest, enc(token)?.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records that a token was used. Does nothing if it's been revoked since it was read, so a
+    /// revocation is never undone.
+    pub fn touch_token(&self, digest: &str, now: Millis) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(TOKENS)?;
+            let Some(mut token) = t
+                .get(digest)?
+                .map(|v| dec::<Token>(v.value()))
+                .transpose()?
+            else {
+                return Ok(());
+            };
+            token.last_used_at = Some(now);
+            t.insert(digest, enc(&token)?.as_slice())?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1232,6 +1277,15 @@ fn bump_seq(tx: &redb::WriteTransaction, owner: &str) -> Result<u64> {
     let seq = t.get(owner)?.map_or(shared, |v| v.value()) + 1;
     t.insert(owner, seq)?;
     Ok(seq)
+}
+
+/// Whether a change to `owner`'s aliases may go ahead: always for the owner (`delegate` is
+/// `None`), and for a delegate while the delegation stands.
+fn may_act(tx: &redb::WriteTransaction, owner: &str, delegate: Option<&str>) -> Result<bool> {
+    Ok(match delegate {
+        None => true,
+        Some(d) => tx.open_table(DELEGATES)?.get((owner, d))?.is_some(),
+    })
 }
 
 /// Removes a delegation and the delegate's copies of the owner's addresses. The owner sees no

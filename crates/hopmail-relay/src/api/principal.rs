@@ -86,15 +86,14 @@ impl<C: Sync> Authenticator<ApiToken, C> for Tokens {
         let found = self
             .store
             .run(move |s| {
-                let Some(mut t) = s.token(&digest)? else {
+                let Some(t) = s.token(&digest)? else {
                     return Ok(None);
                 };
                 let Some(user) = s.user(&t.owner)? else {
                     return Ok(None);
                 };
                 if t.last_used_at.is_none_or(|l| now - l > 60_000) {
-                    t.last_used_at = Some(now);
-                    s.put_token(&digest, &t)?;
+                    s.touch_token(&digest, now)?;
                 }
                 Ok(Some((t, user)))
             })

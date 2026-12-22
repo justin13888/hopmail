@@ -28,6 +28,13 @@ pub fn generate_address(domain: &str) -> String {
 /// How many inboxes one alias may deliver to.
 pub const MAX_TARGETS: usize = 8;
 
+/// The longest `forDomain` (a DNS name's limit) and the longest other note field, in bytes. The
+/// sealed note travels with every message to the alias, so it has to stay small.
+const MAX_SITE: usize = 255;
+const MAX_NOTE_FIELD: usize = 2048;
+/// The longest mailbox: 64 for the local part, `@`, and a DNS name.
+const MAX_ADDRESS: usize = 320;
+
 /// What an alias is for. Sealed to the drain's keys when stored; the queue never reads it back.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +70,15 @@ impl Note {
             return Err(AliasError::Invalid(format!(
                 "tag `{t}`: use 1 to 64 letters, digits, `.`, `_` or `-`"
             )));
+        }
+        for (name, v, max) in [
+            ("forDomain", &self.for_domain, MAX_SITE),
+            ("description", &self.description, MAX_NOTE_FIELD),
+            ("url", &self.url, MAX_NOTE_FIELD),
+        ] {
+            if v.as_ref().is_some_and(|v| v.len() > max) {
+                return Err(AliasError::Note(format!("`{name}` is over {max} bytes")));
+            }
         }
         Ok(())
     }
@@ -103,6 +119,9 @@ pub struct NewAlias {
     /// toward it), and onto any served domain rather than the alias domains only. Only the
     /// control socket sets it: the admin's own tool.
     pub unrestricted: bool,
+    /// Who is making it, when that's the owner's delegate rather than the owner: refused with
+    /// [`AliasError::NotFound`] if they aren't one any more.
+    pub delegate: Option<String>,
 }
 
 /// A change to an alias. `None` leaves a field as it is.
@@ -127,6 +146,8 @@ pub struct AliasPatch {
     pub address: Option<String>,
     /// The credential used, for the owner's history.
     pub by: String,
+    /// Who is making it, when that's the owner's delegate; as in [`NewAlias::delegate`].
+    pub delegate: Option<String>,
 }
 
 impl AliasPatch {
@@ -187,6 +208,9 @@ pub enum AliasError {
     /// No such alias for this owner.
     #[error("no such alias")]
     NotFound,
+    /// A note field is too long. The message is shown to the user as written.
+    #[error("{0}")]
+    Note(String),
     /// More inboxes than one alias may have.
     #[error("an alias can deliver to at most {MAX_TARGETS} inboxes")]
     TooManyTargets,
@@ -327,7 +351,12 @@ impl Aliases {
     pub fn seal_target(&self, target: &str) -> Result<String, AliasError> {
         let t = target.trim();
         match t.rsplit_once('@') {
-            Some((l, d)) if !l.is_empty() && !d.is_empty() && !t.contains(char::is_whitespace) => {
+            Some((l, d))
+                if !l.is_empty()
+                    && !d.is_empty()
+                    && t.len() <= MAX_ADDRESS
+                    && !t.contains(char::is_whitespace) =>
+            {
                 self.seal_for_drain(t.as_bytes())
             }
             _ => Err(AliasError::Invalid(target.to_owned())),
@@ -509,17 +538,23 @@ impl Aliases {
                 modseq: 0,
                 created_seq: 0,
             };
-            let limited = !req.unrestricted;
+            let (limited, delegate) = (!req.unrestricted, req.delegate.clone());
             let (inserted, alias) = self
                 .store
-                .run(move |s| Ok((s.insert_alias_within(&mut alias, limited)?, alias)))
+                .run(move |s| {
+                    let r = s.insert_alias_within(&mut alias, limited, delegate.as_deref())?;
+                    Ok((r, alias))
+                })
                 .await?;
+            if inserted == Inserted::NotDelegate {
+                return Err(AliasError::NotFound);
+            }
             if let Inserted::OverLimit(n) = inserted {
                 return Err(AliasError::Limit(n));
             }
             if inserted == Inserted::Yes {
                 let a = alias;
-                tracing::info!(alias = %a.id, created_by = %a.created_by, "alias created");
+                tracing::info!(alias = %a.id, created_by = %a.created_by, delegate = req.delegate, "alias created");
                 let n = req.note;
                 self.history
                     .record(
@@ -586,11 +621,20 @@ impl Aliases {
         };
         let id = existing.id.clone();
         let changes = patch.changes();
-        let by = patch.by.clone();
-        let updated = self
+        let (by, delegate) = (patch.by.clone(), patch.delegate.clone());
+        let as_delegate = delegate.clone();
+        let (updated, restoring) = self
             .store
             .run(move |s| {
-                s.update_alias_by_id(&id, |a| {
+                let mut restoring = false;
+                let updated = s.update_alias_by_id(&id, as_delegate.as_deref(), |a| {
+                    // Checked again here: it may have been deleted since it was read above.
+                    if a.state == AliasState::Deleted
+                        && patch.state.is_some_and(|st| st != AliasState::Deleted)
+                    {
+                        restoring = true;
+                        return false;
+                    }
                     if let Some(st) = patch.state {
                         a.state = st;
                     }
@@ -615,11 +659,15 @@ impl Aliases {
                         a.sealed_email = sealed_email;
                     }
                     true
-                })
+                })?;
+                Ok((updated, restoring))
             })
-            .await?
-            .ok_or(AliasError::NotFound)?;
-        tracing::info!(alias = %updated.id, state = updated.state.as_str(), "alias updated");
+            .await?;
+        let updated = updated.ok_or(AliasError::NotFound)?;
+        if restoring {
+            return Err(AliasError::Deleted);
+        }
+        tracing::info!(alias = %updated.id, state = updated.state.as_str(), delegate, "alias updated");
         if !changes.is_empty() {
             self.history
                 .record(
@@ -971,6 +1019,113 @@ mod tests {
         assert_eq!(look().len(), 2, "a refused change changes nothing");
         al.update(None, &a.id, set(vec![])).await.unwrap();
         assert_eq!(look(), vec![Target::Plain("d@m".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_note_and_a_target_have_a_longest_length() {
+        let (_d, al) = setup();
+        al.ensure_user(user("me", 10)).await.unwrap();
+        let with = |note: Note| NewAlias {
+            note,
+            ..NewAlias::default()
+        };
+        let long = |n: usize| Some("x".repeat(n));
+        for note in [
+            Note {
+                for_domain: long(MAX_SITE + 1),
+                ..Note::default()
+            },
+            Note {
+                description: long(MAX_NOTE_FIELD + 1),
+                ..Note::default()
+            },
+            Note {
+                url: long(MAX_NOTE_FIELD + 1),
+                ..Note::default()
+            },
+        ] {
+            assert!(matches!(
+                al.create("me", with(note)).await,
+                Err(AliasError::Note(_))
+            ));
+        }
+        let longest = Note {
+            for_domain: long(MAX_SITE),
+            description: long(MAX_NOTE_FIELD),
+            url: long(MAX_NOTE_FIELD),
+            tag: long(64),
+        };
+        let a = al.create("me", with(longest)).await.unwrap();
+        assert!(
+            a.sealed_note.unwrap().len() < 24 << 10,
+            "it travels with the mail"
+        );
+        assert!(
+            al.seal_target(&format!("{}@m", "x".repeat(MAX_ADDRESS)))
+                .is_err()
+        );
+    }
+
+    /// An acknowledged delete stands, whatever else was under way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_is_never_undone_by_a_change_under_way() {
+        let (_d, al) = setup();
+        al.ensure_user(user("me", 10)).await.unwrap();
+        let to = |state| AliasPatch {
+            state: Some(state),
+            ..AliasPatch::default()
+        };
+        for _ in 0..100 {
+            let id = al.create("me", NewAlias::default()).await.unwrap().id;
+            let (a, b) = (al.clone(), al.clone());
+            let (i, j) = (id.clone(), id.clone());
+            let enable =
+                tokio::spawn(
+                    async move { a.update(Some("me"), &i, to(AliasState::Enabled)).await },
+                );
+            let delete =
+                tokio::spawn(
+                    async move { b.update(Some("me"), &j, to(AliasState::Deleted)).await },
+                );
+            let _ = enable.await.unwrap();
+            delete.await.unwrap().unwrap();
+            let now = al.store().alias_by_id(&id).unwrap().unwrap();
+            assert_eq!(now.state, AliasState::Deleted);
+        }
+    }
+
+    /// The store checks the delegation with each change, so ending it stops a call under way.
+    #[tokio::test]
+    async fn an_ended_delegation_stops_the_next_change() {
+        let (_d, al) = setup();
+        for u in ["me", "bob"] {
+            al.ensure_user(user(u, 10)).await.unwrap();
+        }
+        let make = || NewAlias {
+            delegate: Some("bob".into()),
+            ..NewAlias::default()
+        };
+        let pause = || AliasPatch {
+            state: Some(AliasState::Paused),
+            delegate: Some("bob".into()),
+            ..AliasPatch::default()
+        };
+        assert!(al.add_delegate("me", "bob", "admin").await.unwrap());
+        let a = al.create("me", make()).await.unwrap();
+        al.update(Some("me"), &a.id, pause()).await.unwrap();
+        let b = al.create("me", NewAlias::default()).await.unwrap();
+        assert!(al.remove_delegate("me", "bob", "admin").await.unwrap());
+        assert!(matches!(
+            al.create("me", make()).await,
+            Err(AliasError::NotFound)
+        ));
+        assert!(matches!(
+            al.update(Some("me"), &b.id, pause()).await,
+            Err(AliasError::NotFound)
+        ));
+        let b = al.store().alias_by_id(&b.id).unwrap().unwrap();
+        assert_eq!(b.state, AliasState::Pending);
+        assert_eq!(al.store().aliases(Some("me")).unwrap().len(), 2);
     }
 
     #[tokio::test]

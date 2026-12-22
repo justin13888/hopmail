@@ -47,7 +47,7 @@ The UI is served with a same-origin Content Security Policy and `X-Frame-Options
 
 ### Who may touch an alias
 
-An alias belongs to one user, and every API call names whose aliases it's about. The account must be the caller's own, or, for a web session only, one an admin made them a delegate of. That is looked up again for every method call, so ending a delegation ends the access, and an account that isn't the caller's is refused with the same `accountNotFound` whether it exists or not. Being an admin gives no access to other people's aliases, but an admin can name themself a delegate: that is logged, shown to the owner, and recorded in the owner's history if they have an account key.
+An alias belongs to one user, and every API call names whose aliases it's about. The account must be the caller's own, or, for a web session only, one an admin made them a delegate of. That is looked up again for every method call, and once more in the transaction that makes each change, so ending a delegation also stops a call that is under way, and an account that isn't the caller's is refused with the same `accountNotFound` whether it exists or not. Every change a delegate makes is logged with their id and the alias's. Being an admin gives no access to other people's aliases, but an admin can name themself a delegate: that is logged, shown to the owner, and recorded in the owner's history if they have an account key.
 
 A delegate can't touch the owner's inboxes (even as an admin), tokens, account key or history. Each address made during the delegation is sealed to the delegate's account key too, as a separate copy that is deleted with the delegation; what the delegate read or wrote down before that can't be taken back.
 

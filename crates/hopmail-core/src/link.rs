@@ -554,6 +554,28 @@ pub const MAX_STATUS_FRAME: usize = 16 << 20;
 /// [`MAX_STATUS_FRAME`].
 pub const MAX_RESEAL_ITEMS: usize = 256;
 
+/// The most bytes of items in one [`Reseal`], unless a single item is larger. A quarter of
+/// [`MAX_STATUS_FRAME`]: the answer is longer than the request when a key is added.
+pub const MAX_RESEAL_BYTES: usize = MAX_STATUS_FRAME / 4;
+
+/// Splits `items` into [`Reseal`]-sized batches, in order.
+#[must_use]
+pub fn reseal_batches(items: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let (mut from, mut bytes) = (0, 0);
+    for (i, item) in items.iter().enumerate() {
+        if i > from && (i - from == MAX_RESEAL_ITEMS || bytes + item.len() > MAX_RESEAL_BYTES) {
+            out.push(&items[from..i]);
+            (from, bytes) = (i, 0);
+        }
+        bytes += item.len();
+    }
+    if from < items.len() {
+        out.push(&items[from..]);
+    }
+    out
+}
+
 /// Stored fields sealed for the drain (user and alias targets, alias notes), each base64 of a
 /// sealed hopmail frame, as the relay keeps them. The drain opens each and seals it again to its
 /// own `drain.seal_recipients`; the relay can't open them, and never chooses the keys.
@@ -789,5 +811,31 @@ mod tests {
         };
         assert!(st.is_open(s(1, 5)) && st.is_open(s(2, 2)));
         assert!(!st.is_open(s(1, 6)) && !st.is_open(s(3, 1)));
+    }
+
+    #[test]
+    fn reseal_batches_are_bounded_by_count_and_bytes() {
+        let small = vec!["x".to_owned(); MAX_RESEAL_ITEMS * 2 + 1];
+        let sizes = |v: &[String]| {
+            reseal_batches(v)
+                .iter()
+                .map(|b| b.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(&small), [MAX_RESEAL_ITEMS, MAX_RESEAL_ITEMS, 1]);
+        assert_eq!(sizes(&[]), [0; 0]);
+        // An item over the limit on its own still goes, alone.
+        let third = "x".repeat(MAX_RESEAL_BYTES / 3);
+        let huge = "x".repeat(MAX_RESEAL_BYTES + 1);
+        let mixed = [
+            third.clone(),
+            third.clone(),
+            third.clone(),
+            third,
+            huge,
+            "x".into(),
+        ];
+        assert_eq!(sizes(&mixed), [3, 1, 1, 1]);
+        assert_eq!(reseal_batches(&mixed).concat(), mixed);
     }
 }

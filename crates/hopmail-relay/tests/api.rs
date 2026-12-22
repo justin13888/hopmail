@@ -1148,3 +1148,36 @@ async fn a_delegate_manages_only_the_aliases_an_admin_named() {
     assert_eq!(r["type"], "accountNotFound");
     a.client.assert_conformance();
 }
+
+#[tokio::test]
+async fn using_a_token_never_undoes_its_revocation() {
+    let a = api(false).await;
+    let store = a.aliases.store();
+    let digest = token_digest(&a.manage);
+    let id = store.token(&digest).unwrap().unwrap().id;
+    store.touch_token(&digest, 5).unwrap();
+    assert_eq!(store.token(&digest).unwrap().unwrap().last_used_at, Some(5));
+    assert!(store.revoke_token(&id, None).unwrap());
+    store.touch_token(&digest, 6).unwrap();
+    assert!(store.token(&digest).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_note_too_long_to_travel_is_refused() {
+    let a = api(false).await;
+    let long = "x".repeat(3000);
+    let r = a
+        .jmap(
+            &a.manage,
+            json!([["MaskedEmail/set", {"create": {"x": {"description": long}}}, "0"]]),
+        )
+        .await;
+    assert_eq!(r[0][1]["notCreated"]["x"]["type"], "invalidProperties");
+    a.client
+        .post("/api/v1/aliases")
+        .bearer(&a.create)
+        .json(&json!({"description": long}))
+        .send()
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+}

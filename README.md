@@ -81,11 +81,11 @@ There is no catch-all and no subaddressing. An address exists only if it's in th
   - `paused` (hopmail only): refused with `450`, so senders keep the mail and retry.
 - **Limits:** optional expiry (`550` after), maximum messages (`550` once reached) and rate (`450` over it).
 - **Owner and target:** every alias belongs to a user. Mail goes to the alias's own target, else its owner's, else `default_target`. An admin can give an alias up to 8 inboxes, each getting every message: they're sealed apart and delivered, retried and recorded apart, so one that refuses never costs another its copy. Targets are sealed to `seal.recipients` (the drain's key and the recovery key) when set, like notes: the relay passes them on but can't read them back, and the API shows only whether there is one. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
-- **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. They're sealed to `seal.recipients` when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
+- **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. `forDomain` holds up to 255 bytes, `description` and `url` 2048 each, since the note travels with the mail. They're sealed to `seal.recipients` when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
 
 Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-relay user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the spool and all users in the web UI, but not other people's aliases.
 
-**Delegates:** a person sees and changes only their own aliases, and so does each of their API tokens. To help someone with theirs, an admin names a delegate, in the web UI or with `hopmail-relay user delegate add OWNER DELEGATE`. The delegate then switches to that person's aliases in the web UI, to create them and change their state, note and limits; not to their inboxes, tokens, account key or history, and never through an API token. Both people see the delegation in the web UI. Every change is logged and recorded in the owner's history with the delegate's name. The delegate sees the addresses made from then on, each sealed to their own account key as well. Removing the delegation takes effect on their next request and deletes those copies.
+**Delegates:** a person sees and changes only their own aliases, and so does each of their API tokens. To help someone with theirs, an admin names a delegate, in the web UI or with `hopmail-relay user delegate add OWNER DELEGATE`. The delegate then switches to that person's aliases in the web UI, to create them and change their state, note and limits; not to their inboxes, tokens, account key or history, and never through an API token. Both people see the delegation in the web UI. Every change is logged with the delegate's id, and recorded in the owner's history with their name once the owner has an account key. The delegate sees the addresses made from then on, each sealed to their own account key as well. Removing the delegation stops their next change, even one in a request already running, and deletes those copies.
 
 ### Alias APIs
 
@@ -385,7 +385,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `lmtp` or `smtp` | required | `host:port` |
 | `starttls`, `ca` | `off`, system roots | `require` to insist on STARTTLS, verified against `ca` |
 | `timeout`, `helo` | `2m`, `hopmail-drain` | |
-| `fallback` | none | Mailbox for mail the mail server refuses for good (`5xx`), so it stays readable. It arrives with `X-Hopmail-Fallback: refused; code=…`, the reply's codes only. Without one, or if it refuses too, the message stays in custody |
+| `fallback` | none | Mailbox for mail the mail server refuses for good (`5xx`), so it stays readable. It arrives with `X-Hopmail-Fallback: refused; code=…`, the reply's codes only. Without one, or if it refuses too, the message stays in custody. Any `5xx` counts, a full mailbox or a content filter included, so whoever reads this mailbox may see other people's mail |
 | `add_headers` | `{}` | Extra `Name = "value"` headers on every message |
 
 ## Command line

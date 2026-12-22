@@ -195,6 +195,13 @@ struct Acting {
     delegated: bool,
 }
 
+impl Acting {
+    /// The delegate acting, for the store to check with each change.
+    fn delegate(&self) -> Option<String> {
+        self.delegated.then(|| self.who.user.clone())
+    }
+}
+
 /// Finds the account a call names. `None` when it isn't the caller's to use: the same whether it
 /// exists or not.
 async fn acting(
@@ -287,6 +294,7 @@ fn alias_set_error(e: &AliasError) -> Value {
         | AliasError::Invalid(_)
         | AliasError::Class(_)
         | AliasError::TooManyTargets
+        | AliasError::Note(_)
         | AliasError::Rate(_) => set_error("invalidProperties", e),
     }
 }
@@ -597,7 +605,10 @@ async fn set(ctx: &Ctx, by: &Acting, args: &Map<String, Value>) -> Result<Method
             continue;
         };
         let req = match new_alias(&obj, who) {
-            Ok(r) => r,
+            Ok(r) => NewAlias {
+                delegate: by.delegate(),
+                ..r
+            },
             Err(e) => {
                 not_created.insert(cid, set_error("invalidProperties", e));
                 continue;
@@ -621,7 +632,10 @@ async fn set(ctx: &Ctx, by: &Acting, args: &Map<String, Value>) -> Result<Method
             .ok_or_else(|| "not an object".to_owned())
             .and_then(|o| patch_of(o, who))
         {
-            Ok(p) => p,
+            Ok(p) => AliasPatch {
+                delegate: by.delegate(),
+                ..p
+            },
             Err(e) => {
                 not_updated.insert(id, set_error("invalidProperties", e));
                 continue;
@@ -642,6 +656,7 @@ async fn set(ctx: &Ctx, by: &Acting, args: &Map<String, Value>) -> Result<Method
         let patch = AliasPatch {
             state: Some(AliasState::Deleted),
             by: who.credential.clone(),
+            delegate: by.delegate(),
             ..AliasPatch::default()
         };
         match ctx.parts.aliases.update(Some(&by.owner), &id, patch).await {
@@ -650,16 +665,6 @@ async fn set(ctx: &Ctx, by: &Acting, args: &Map<String, Value>) -> Result<Method
                 not_destroyed.insert(id, alias_set_error(&e));
             }
         }
-    }
-    if by.delegated {
-        tracing::info!(
-            delegate = %who.user,
-            owner = %by.owner,
-            created = created.len(),
-            updated = updated.len(),
-            deleted = destroyed.len(),
-            "a delegate changed another user's aliases"
-        );
     }
     let new_state = ctx
         .state(&by.owner)
