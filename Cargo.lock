@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "hopmail-core"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "age",
  "age-core",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "hopmail-drain"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "base64",
  "bytes",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "hopmail-e2e"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "age",
  "base64",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "hopmail-relay"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "age",
  "base64",
