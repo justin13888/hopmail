@@ -178,7 +178,7 @@ relay_key = "{relay}"
             email: Some("shop@example.org".into()),
             state: Some(AliasState::Enabled),
             // Its own target, so it travels sealed to the drain (not `default_target`).
-            target: Some("shop-box@mail.internal".into()),
+            targets: vec!["shop-box@mail.internal".into()],
             note: Note {
                 for_domain: Some("shop.example".into()),
                 tag: Some("shopping".into()),
@@ -449,14 +449,14 @@ async fn the_message_arrives_byte_for_byte() {
     w.stop.send(true).unwrap();
 }
 
-/// Points `shop@example.org` at `target`, in the store of a relay that isn't running yet.
-async fn retarget(w: &World, target: &str) {
+/// Points `shop@example.org` at `targets`, in the store of a relay that isn't running yet.
+async fn retarget(w: &World, targets: &[&str]) {
     let mut reg = prometheus_client::registry::Registry::default();
     let parts = hopmail_relay::run::open(&w.relay(""), &mut reg).unwrap();
     World::add_alias(&parts).await;
     let id = parts.aliases.store().alias("shop@example.org").unwrap();
     let patch = hopmail_relay::aliases::AliasPatch {
-        target: Some(Some(target.into())),
+        targets: Some(targets.iter().map(|t| (*t).to_owned()).collect()),
         ..Default::default()
     };
     let id = id.unwrap().id;
@@ -473,7 +473,7 @@ fn deliveries(m: &DrainMetrics, result: &str) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_recipient_goes_to_the_fallback_mailbox() {
     let mut w = World::new().await;
-    retarget(&w, "gone@mail.internal").await;
+    retarget(&w, &["gone@mail.internal"]).await;
     let _spool = w.start_relay(w.relay("")).await;
     let mut d = w.drain("drain-link.key");
     d.deliver.fallback = Some("fallback@mail.internal".into());
@@ -501,7 +501,7 @@ async fn a_refused_recipient_goes_to_the_fallback_mailbox() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deferred_recipient_never_goes_to_the_fallback() {
     let mut w = World::new().await;
-    retarget(&w, "busy@mail.internal").await;
+    retarget(&w, &["busy@mail.internal"]).await;
     let _spool = w.start_relay(w.relay("")).await;
     let mut d = w.drain("drain-link.key");
     d.deliver.fallback = Some("fallback@mail.internal".into());
@@ -510,5 +510,43 @@ async fn a_deferred_recipient_never_goes_to_the_fallback() {
     wait_until("a deferral", || deliveries(&metrics, "tempfail") > 0).await;
     assert!(w.delivered.try_recv().is_err());
     assert_eq!(custody(&w), 1);
+    w.stop.send(true).unwrap();
+}
+
+/// One alias, four inboxes: each accepted copy is delivered once and recorded, whatever the
+/// others answer, and only the ones still owed are tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_inbox_of_an_alias_is_delivered_on_its_own() {
+    let mut w = World::new().await;
+    let inboxes = [
+        "gone@mail.internal",
+        "a@mail.internal",
+        "busy@mail.internal",
+        "b@mail.internal",
+    ];
+    retarget(&w, &inboxes).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let (_, metrics) = w.start_drain(w.drain("drain-link.key"));
+    let reply = send(w.smtp, "shop@example.org", "Subject: all\r\n\r\nbody").await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let got = [w.delivered().await, w.delivered().await];
+    assert_eq!(
+        got.each_ref().map(|(to, _)| to.as_str()),
+        ["a@mail.internal", "b@mail.internal"]
+    );
+    for (_, msg) in &got {
+        assert!(
+            msg.contains("X-Hopmail-Original-To: shop@example.org\r\n"),
+            "{msg}"
+        );
+        for other in inboxes {
+            assert!(!msg.contains(other), "one inbox names another: {msg}");
+        }
+    }
+    // The deferred one brings the message round again; the two that have it don't get it twice.
+    wait_until("a second attempt", || deliveries(&metrics, "tempfail") >= 2).await;
+    assert_eq!(deliveries(&metrics, "delivered"), 2);
+    assert!(w.delivered.try_recv().is_err(), "each delivered once");
+    assert_eq!(custody(&w), 1, "kept for the inboxes still owed");
     w.stop.send(true).unwrap();
 }

@@ -11,8 +11,9 @@
 //! - Extra properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email`
 //!   on create (a chosen address instead of a generated one). `pendingCount` (read-only) is how
 //!   many accepted messages the drain hasn't acked yet; it's kept in memory only, so it counts
-//!   from `pendingSince`, when the relay started. `target` is admin-only and
-//!   write-only (it's sealed to the drain); `get` says only `hasTarget`. `chosen` (read-only)
+//!   from `pendingSince`, when the relay started. `target` (one inbox, or a list
+//!   that each get every message) is admin-only and write-only (it's sealed to the drain); `get`
+//!   says only `hasTarget` and `targetCount`. `chosen` (read-only)
 //!   says the address was chosen, so it counts toward the owner's limit.
 //! - Each user may choose only so many addresses, deleted ones included; past that, `create`
 //!   with `email` fails with `overQuota`. A taken address (deleted ones included) fails with
@@ -196,6 +197,7 @@ fn masked(a: &Alias, admin: bool, spool: &Spool) -> Value {
     if admin {
         // Sealed to the drain, so only whether there is one.
         v["hasTarget"] = json!(a.sealed_target.is_some());
+        v["targetCount"] = json!(a.sealed_targets().count());
     }
     v
 }
@@ -217,6 +219,7 @@ fn alias_set_error(e: &AliasError) -> Value {
         | AliasError::NotForAliases(_)
         | AliasError::Invalid(_)
         | AliasError::Class(_)
+        | AliasError::TooManyTargets
         | AliasError::Rate(_) => set_error("invalidProperties", e),
     }
 }
@@ -267,6 +270,20 @@ fn opt_string(v: &Value, k: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// `target`: one inbox, a list of them, or null for none.
+fn targets_of(v: &Value) -> Result<Vec<String>, String> {
+    let bad = || "`target` must be an address, a list of addresses, or null".to_owned();
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => Ok(vec![s.clone()]),
+        Value::Array(a) => a
+            .iter()
+            .map(|t| t.as_str().map(str::to_owned).ok_or_else(bad))
+            .collect(),
+        _ => Err(bad()),
+    }
+}
+
 /// Builds a create request from JMAP arguments.
 fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, String> {
     let mut req = NewAlias {
@@ -297,7 +314,7 @@ fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, Str
                     .ok_or("`maxMessages` must be a number")?;
             }
             "rate" => req.rate = opt_string(v, k)?,
-            "target" if who.admin => req.target = opt_string(v, k)?,
+            "target" if who.admin => req.targets = targets_of(v)?,
             "createdBy" => {
                 // Tolerated for clients that send it; the server sets it.
             }
@@ -329,7 +346,7 @@ fn patch_of(args: &Map<String, Value>, who: &Principal) -> Result<AliasPatch, St
                 );
             }
             "rate" => p.rate = Some(opt_string(v, k)?),
-            "target" if who.admin => p.target = Some(opt_string(v, k)?),
+            "target" if who.admin => p.targets = Some(targets_of(v)?),
             other => return Err(format!("`{other}` can't be changed")),
         }
     }

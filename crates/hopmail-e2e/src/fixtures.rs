@@ -181,7 +181,10 @@ pub async fn generate(out: &Path, seed: u64) -> Result<Expect, String> {
                     },
                     created_by: "cli".into(),
                     by: "control socket".into(),
-                    target: (i % 2 == 0).then(|| "box@mail.internal".into()),
+                    targets: (i % 2 == 0)
+                        .then(|| "box@mail.internal".into())
+                        .into_iter()
+                        .collect(),
                     ..NewAlias::default()
                 },
             )

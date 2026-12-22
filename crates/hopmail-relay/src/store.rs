@@ -869,6 +869,7 @@ impl Store {
         for r in tx.open_table(ALIASES)?.iter()? {
             let a: Alias = dec(r?.1.value())?;
             out.extend(a.sealed_target);
+            out.extend(a.extra_sealed_targets);
             out.extend(a.sealed_note);
         }
         Ok(out.into_iter().collect())
@@ -882,15 +883,16 @@ impl Store {
         &self,
         resealed: &std::collections::HashMap<String, String>,
     ) -> Result<usize> {
-        let swap = |f: &mut Option<String>| -> bool {
-            match f.as_ref().and_then(|v| resealed.get(v)) {
+        let swap_one = |f: &mut String| -> bool {
+            match resealed.get(f) {
                 Some(new) => {
-                    *f = Some(new.clone());
+                    f.clone_from(new);
                     true
                 }
                 None => false,
             }
         };
+        let swap = |f: &mut Option<String>| f.as_mut().is_some_and(swap_one);
         let tx = self.db.begin_write()?;
         let mut replaced = 0;
         {
@@ -916,8 +918,15 @@ impl Store {
                 let mut a: Alias = dec(v.value())?;
                 let target = swap(&mut a.sealed_target);
                 let note = swap(&mut a.sealed_note);
-                if target || note {
-                    replaced += usize::from(target) + usize::from(note);
+                let extra = a
+                    .extra_sealed_targets
+                    .iter_mut()
+                    .map(swap_one)
+                    .filter(|swapped| *swapped)
+                    .count();
+                let fields = usize::from(target) + usize::from(note) + extra;
+                if fields > 0 {
+                    replaced += fields;
                     changed.push((k.value().to_owned(), enc(&a)?));
                 }
             }
@@ -1204,6 +1213,7 @@ mod tests {
             message_count: 0,
             rate: None,
             sealed_target: None,
+            extra_sealed_targets: Vec::new(),
             sealed_note: None,
             modseq: 0,
             created_seq: 0,

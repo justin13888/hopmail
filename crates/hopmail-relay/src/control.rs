@@ -81,8 +81,16 @@ pub enum Request {
         class: Option<String>,
         /// Initial state (default `enabled` from the CLI).
         state: Option<AliasState>,
-        /// Target override.
-        target: Option<String>,
+        /// Its own inboxes, instead of the owner's target.
+        #[serde(default)]
+        targets: Vec<String>,
+    },
+    /// Replaces an alias's own inboxes.
+    AliasSetTargets {
+        /// Alias id or address.
+        alias: String,
+        /// The inboxes; none returns it to the owner's target.
+        targets: Vec<String>,
     },
     /// Aliases, optionally one user's.
     AliasList {
@@ -185,6 +193,34 @@ fn upsert_local_user(
     u.sealed_target = sealed_target.or(u.sealed_target);
     u.admin = admin.unwrap_or(u.admin);
     u
+}
+
+/// Applies `patch` to an alias named by id or address.
+async fn patch_alias(aliases: &Aliases, alias: &str, patch: AliasPatch) -> Response {
+    let key = alias.to_owned();
+    let found = aliases
+        .store()
+        .run(move |s| {
+            Ok(if key.contains('@') {
+                s.alias(&key)?
+            } else {
+                s.alias_by_id(&key)?
+            })
+        })
+        .await;
+    let id = match found {
+        Ok(Some(a)) => a.id,
+        Ok(None) => return Response::Error(format!("no alias `{alias}`")),
+        Err(e) => return Response::Error(e.to_string()),
+    };
+    let patch = AliasPatch {
+        by: "control socket".into(),
+        ..patch
+    };
+    aliases.update(None, &id, patch).await.map_or_else(
+        |e| Response::Error(e.to_string()),
+        |a| Response::Aliases(vec![a]),
+    )
 }
 
 async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
@@ -290,7 +326,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
             email,
             class,
             state,
-            target,
+            targets,
         } => {
             let u = user.clone();
             match store.run(move |s| s.user(&u)).await {
@@ -302,7 +338,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 email,
                 class,
                 state: Some(state.unwrap_or(AliasState::Enabled)),
-                target,
+                targets,
                 created_by: "cli".into(),
                 by: "control socket".into(),
                 unrestricted: true,
@@ -318,33 +354,18 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
             .await
             .map_or_else(|e| err(&e), Response::Aliases),
         Request::AliasSet { alias, state } => {
-            let key = alias.clone();
-            let found = store
-                .run(move |s| {
-                    Ok(if key.contains('@') {
-                        s.alias(&key)?
-                    } else {
-                        s.alias_by_id(&key)?
-                    })
-                })
-                .await;
-            let a = match found {
-                Ok(Some(a)) => a,
-                Ok(None) => return Response::Error(format!("no alias `{alias}`")),
-                Err(e) => return err(&e),
+            let patch = AliasPatch {
+                state: Some(state),
+                ..AliasPatch::default()
             };
-            aliases
-                .update(
-                    None,
-                    &a.id,
-                    AliasPatch {
-                        state: Some(state),
-                        by: "control socket".into(),
-                        ..AliasPatch::default()
-                    },
-                )
-                .await
-                .map_or_else(|e| err(&e), |a| Response::Aliases(vec![a]))
+            patch_alias(aliases, &alias, patch).await
+        }
+        Request::AliasSetTargets { alias, targets } => {
+            let patch = AliasPatch {
+                targets: Some(targets),
+                ..AliasPatch::default()
+            };
+            patch_alias(aliases, &alias, patch).await
         }
         Request::Status => match spool.usage_with_oldest().await {
             Ok(u) => Response::Status {

@@ -58,7 +58,7 @@ fn child() {
             let alias = NewAlias {
                 email: Some("shop@example.org".into()),
                 state: Some(AliasState::Enabled),
-                target: Some("shop-box@mail.internal".into()),
+                targets: vec!["shop-box@mail.internal".into()],
                 ..NewAlias::default()
             };
             // After a restart it's already there.

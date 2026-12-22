@@ -196,7 +196,7 @@ enum Phase {
 
 struct Rcpt {
     original: String,
-    target: Target,
+    targets: Vec<Target>,
     alias_email: String,
     alias_id: String,
     owner: String,
@@ -848,7 +848,9 @@ impl Session {
         let Some(tx) = &self.tx else {
             return self.refuse("rcpt", 503, "5.5.1", "Need MAIL first", "no_mail");
         };
-        if tx.rcpts.len() >= self.ctx.cfg.limits.max_recipients {
+        // Counted in copies: an alias with several inboxes is that many deliveries.
+        let copies: usize = tx.rcpts.iter().map(|r| r.targets.len()).sum();
+        if copies >= self.ctx.cfg.limits.max_recipients {
             return self.refuse(
                 "rcpt",
                 452,
@@ -872,8 +874,8 @@ impl Session {
                 )
             })
             .await;
-        let (alias, target) = match res {
-            Ok(Resolution::Accept { alias, target }) => (alias, target),
+        let (alias, targets) = match res {
+            Ok(Resolution::Accept { alias, targets }) => (alias, targets),
             Ok(Resolution::TryLater(why)) => {
                 return self.refuse("rcpt", 450, "4.2.1", "Mailbox temporarily unavailable", why);
             }
@@ -987,7 +989,7 @@ impl Session {
         }
         tx.rcpts.push(Rcpt {
             original: address.to_owned(),
-            target,
+            targets,
             alias_email: alias.email.clone(),
             alias_id: alias.id.clone(),
             owner: alias.owner.clone(),
@@ -1231,13 +1233,15 @@ impl Session {
             recipients: tx
                 .rcpts
                 .iter()
-                .map(|r| SealedRecipient {
+                // One recipient per inbox, so the drain delivers and records each on its own.
+                .flat_map(|r| r.targets.iter().map(move |t| (r, t)))
+                .map(|(r, target)| SealedRecipient {
                     original: r.original.clone(),
-                    target: match &r.target {
+                    target: match target {
                         Target::Plain(t) => t.clone(),
                         Target::Sealed(_) => String::new(),
                     },
-                    sealed_target: match &r.target {
+                    sealed_target: match target {
                         Target::Sealed(s) => Some(s.clone()),
                         Target::Plain(_) => None,
                     },
@@ -1324,7 +1328,7 @@ impl Session {
         #[allow(clippy::cast_precision_loss)]
         self.ctx.metrics.message_size.observe(size as f64);
         for r in &tx.rcpts {
-            if matches!(r.target, Target::Plain(_)) {
+            if r.targets.iter().any(|t| matches!(t, Target::Plain(_))) {
                 let reason = if r.system { "system" } else { "no_target" };
                 inc(&self.ctx.metrics.default_target, &[("reason", reason)]);
                 if !r.system {

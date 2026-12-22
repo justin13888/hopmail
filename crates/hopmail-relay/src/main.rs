@@ -180,6 +180,21 @@ enum AliasCmd {
         #[arg(value_enum)]
         state: StateArg,
     },
+    /// Set or clear an alias's own inboxes. Every message goes to each of them.
+    #[command(
+        group = clap::ArgGroup::new("what").required(true),
+        override_usage = "hopmail-relay alias set-target <ALIAS> <INBOX>...\n       hopmail-relay alias set-target <ALIAS> --clear"
+    )]
+    SetTarget {
+        /// Alias address or id.
+        alias: String,
+        /// The inboxes, instead of the owner's target.
+        #[arg(group = "what", value_name = "INBOX")]
+        targets: Vec<String>,
+        /// Go back to the owner's target.
+        #[arg(long, group = "what")]
+        clear: bool,
+    },
 }
 
 #[derive(Args)]
@@ -192,9 +207,10 @@ struct AliasAdd {
     /// `direct` (default) or a handoff class name.
     #[arg(long)]
     class: Option<String>,
-    /// Target override.
-    #[arg(long)]
-    target: Option<String>,
+    /// Deliver here instead of to the owner's target. Repeat it for several inboxes, each of
+    /// which gets every message.
+    #[arg(long = "target")]
+    targets: Vec<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -294,9 +310,12 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
                     email: a.email,
                     class: a.class,
                     state: None,
-                    target: a.target,
+                    targets: a.targets,
                 },
                 AliasCmd::List { user } => Request::AliasList { user },
+                AliasCmd::SetTarget { alias, targets, .. } => {
+                    Request::AliasSetTargets { alias, targets }
+                }
                 AliasCmd::Set { alias, state } => Request::AliasSet {
                     alias,
                     state: match state {

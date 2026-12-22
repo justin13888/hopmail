@@ -80,7 +80,7 @@ There is no catch-all and no subaddressing. An address exists only if it's in th
   - `deleted`: refused with `550`;
   - `paused` (hopmail only): refused with `450`, so senders keep the mail and retry.
 - **Limits:** optional expiry (`550` after), maximum messages (`550` once reached) and rate (`450` over it).
-- **Owner and target:** every alias belongs to a user. Mail goes to the alias's target, else its owner's, else `default_target`. Targets are sealed to `seal.recipients` (the drain's key and the recovery key) when set, like notes: the relay passes them on but can't read them back, and the API shows only whether there is one. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
+- **Owner and target:** every alias belongs to a user. Mail goes to the alias's own target, else its owner's, else `default_target`. An admin can give an alias up to 8 inboxes, each getting every message: they're sealed apart and delivered, retried and recorded apart, so one that refuses never costs another its copy. Targets are sealed to `seal.recipients` (the drain's key and the recovery key) when set, like notes: the relay passes them on but can't read them back, and the API shows only whether there is one. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
 - **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. They're sealed to `seal.recipients` when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
 
 Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-relay user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the spool and all users in the web UI.
@@ -89,7 +89,7 @@ Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-rela
 
 Bitwarden's username generator talks to six alias services, each with its own API ([SDK](https://github.com/bitwarden/sdk-internal/tree/main/crates/bitwarden-generators/src/username_forwarders)). Only one has a published data model, Fastmail's [JMAP](https://jmap.io/) [MaskedEmail](https://www.fastmail.com/dev/): an explicit lifecycle, a structured `forDomain`, and batch create, update and query. Only two, addy.io and SimpleLogin, can be pointed at another server in every Bitwarden client. hopmail therefore serves two:
 
-- **Native API: JMAP MaskedEmail.** `GET /.well-known/jmap` and `POST /jmap/api/` with `MaskedEmail/get`, `/set`, `/changes` and `/query`, plus `Core/echo`. Extension properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email` to choose an address. The note fields are write-only: they're sealed, so `get` returns them empty. Result references aren't supported.
+- **Native API: JMAP MaskedEmail.** `GET /.well-known/jmap` and `POST /jmap/api/` with `MaskedEmail/get`, `/set`, `/changes` and `/query`, plus `Core/echo`. Extension properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, `email` to choose an address, and for admins `target`, one inbox or a list. The note fields are write-only: they're sealed, so `get` returns them empty. Result references aren't supported.
 - **Bitwarden: the addy.io endpoint**, `POST /api/v1/aliases`, which creates a `pending` alias with `forDomain` parsed from the description. Chosen over SimpleLogin's because it uses standard `Bearer` auth, takes the domain, and keeps the site out of the URL and so out of access logs. Turn it off with `api.bitwarden_addy = false`.
 
 In Bitwarden: Generator → Username → Forwarded email alias → **Addy.io**, with your `public_url` as the server URL, a `create` token, and one of your alias domains. One tap at sign-up creates the alias.
@@ -310,7 +310,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `max_bytes` | `4GiB` | `max_concurrency` | `32` |
 | `max_messages` | `50000` | `per_source.connections` | `4` |
 | `high_water`, `low_water` | `0.9`, `0.8` | `per_source.rate` | `20/min` |
-| `share.per_recipient` | `0.25` | `max_recipients` | `50` |
+| `share.per_recipient` | `0.25` | `max_recipients` (an alias counts once per inbox) | `50` |
 | `share.per_sender_domain` | `0.25` | `max_unknown_recipients` | `10` per hour |
 | `idle_timeout` | `5m` | `inflight_memory` | `64MiB` |
 | `min_free` | `256MiB` | `banner_delay` | `2s` |
@@ -399,6 +399,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `hopmail-relay user set-target ID TARGET\|--clear` | Set or clear any user's own target by id, `oidc:` users included; sign-in never overwrites it |
 | `hopmail-relay user set-limit ID N` | How many addresses a user may choose, deleted ones included (new users get `chosen_alias_limit`) |
 | `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state, by id or address. `list` shows ids, not addresses: the relay keeps those sealed to their owner |
+| `hopmail-relay alias set-target ALIAS INBOX…\|--clear` | Give an alias its own inboxes instead of its owner's target, each getting every message (`alias add --target`, repeatable, does it at creation) |
 | `hopmail-relay token create\|list\|revoke` | API tokens |
 | `hopmail-relay status` | Spool fill and oldest message |
 | `hopmail-relay openapi` | Print the public API's OpenAPI document |

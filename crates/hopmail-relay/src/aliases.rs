@@ -25,6 +25,9 @@ pub fn generate_address(domain: &str) -> String {
     format!("{a}-{b}-{c}-{n}@{domain}")
 }
 
+/// How many inboxes one alias may deliver to.
+pub const MAX_TARGETS: usize = 8;
+
 /// What an alias is for. Sealed to the drain's keys when stored; the queue never reads it back.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,8 +92,9 @@ pub struct NewAlias {
     pub max_messages: Option<u64>,
     /// Optional limits.
     pub rate: Option<String>,
-    /// Optional target override.
-    pub target: Option<String>,
+    /// Its own inboxes, in place of the owner's target: none, or up to [`MAX_TARGETS`], each of
+    /// which gets every message.
+    pub targets: Vec<String>,
     /// Refuse unless the owner has an account key, so the address is sealed to it and can be
     /// shown again. Set for the web UI, which has nowhere else to keep the address; token
     /// clients and the control socket leave it unset, since they keep the address they get.
@@ -114,8 +118,8 @@ pub struct AliasPatch {
     pub max_messages: Option<Option<u64>>,
     /// `Some(None)` clears.
     pub rate: Option<Option<String>>,
-    /// `Some(None)` clears.
-    pub target: Option<Option<String>>,
+    /// Replaces the alias's own inboxes; `Some` of none clears them.
+    pub targets: Option<Vec<String>>,
     /// The alias's own address, typed by its owner, for an alias made before the owner had an
     /// account key. It must be the address the directory holds for this alias; it's then sealed
     /// to the owner's account key, like an address given at creation. Refused once the alias has
@@ -146,8 +150,12 @@ impl AliasPatch {
         if let Some(v) = &self.rate {
             out.push(format!("rate: {}", opt(v.clone())));
         }
-        if self.target.is_some() {
-            out.push("target changed".into());
+        if let Some(t) = &self.targets {
+            out.push(match t.len() {
+                0 => "target cleared".into(),
+                1 => "target changed".into(),
+                n => format!("target changed to {n} inboxes"),
+            });
         }
         if self.address.is_some() {
             out.push("address kept".into());
@@ -179,6 +187,9 @@ pub enum AliasError {
     /// No such alias for this owner.
     #[error("no such alias")]
     NotFound,
+    /// More inboxes than one alias may have.
+    #[error("an alias can deliver to at most {MAX_TARGETS} inboxes")]
+    TooManyTargets,
     /// Unknown class.
     #[error("unknown class `{0}`")]
     Class(String),
@@ -316,6 +327,21 @@ impl Aliases {
         }
     }
 
+    /// Seals each of an alias's inboxes on its own, dropping repeats.
+    fn seal_targets(&self, targets: &[String]) -> Result<Vec<String>, AliasError> {
+        let mut seen: Vec<String> = Vec::new();
+        for t in targets {
+            let t = t.trim().to_owned();
+            if !seen.iter().any(|s| s.eq_ignore_ascii_case(&t)) {
+                seen.push(t);
+            }
+        }
+        if seen.len() > MAX_TARGETS {
+            return Err(AliasError::TooManyTargets);
+        }
+        seen.iter().map(|t| self.seal_target(t)).collect()
+    }
+
     /// Seals `data` in a hopmail frame like a message (with empty metadata), so the drain opens
     /// it with the same code and keys.
     fn seal_for_drain(&self, data: &[u8]) -> Result<String, AliasError> {
@@ -347,11 +373,9 @@ impl Aliases {
                 .map_err(AliasError::Rate)?;
         }
         let sealed_note = self.seal_note(&req.note)?;
-        let sealed_target = req
-            .target
-            .as_deref()
-            .map(|t| self.seal_target(t))
-            .transpose()?;
+        let mut sealed_targets = self.seal_targets(&req.targets)?.into_iter();
+        let sealed_target = sealed_targets.next();
+        let extra_sealed_targets: Vec<String> = sealed_targets.collect();
         let explicit = req.email.is_some();
         let o = owner.to_owned();
         let account = self
@@ -415,6 +439,7 @@ impl Aliases {
                 message_count: 0,
                 rate: req.rate.clone(),
                 sealed_target: sealed_target.clone(),
+                extra_sealed_targets: extra_sealed_targets.clone(),
                 sealed_note: sealed_note.clone(),
                 modseq: 0,
                 created_seq: 0,
@@ -485,11 +510,11 @@ impl Aliases {
             Some(n) => Some(self.seal_note(n)?),
             None => None,
         };
-        let sealed_target = match &patch.target {
-            Some(Some(t)) => Some(Some(self.seal_target(t)?)),
-            Some(None) => Some(None),
-            None => None,
-        };
+        let sealed_targets = patch
+            .targets
+            .as_deref()
+            .map(|t| self.seal_targets(t))
+            .transpose()?;
         let sealed_email = match &patch.address {
             Some(address) => Some(self.seal_address(&existing, address).await?),
             None => None,
@@ -516,8 +541,10 @@ impl Aliases {
                     if let Some(v) = patch.rate {
                         a.rate = v;
                     }
-                    if let Some(v) = sealed_target {
-                        a.sealed_target = v;
+                    if let Some(v) = sealed_targets {
+                        let mut v = v.into_iter();
+                        a.sealed_target = v.next();
+                        a.extra_sealed_targets = v.collect();
                     }
                     if a.sealed_email.is_none() {
                         a.sealed_email = sealed_email;
@@ -632,8 +659,8 @@ pub enum Resolution {
     Accept {
         /// The alias (a synthetic one for `system` addresses).
         alias: Box<Alias>,
-        /// Where the drain delivers it.
-        target: Target,
+        /// Where the drain delivers it: at least one, each getting its own copy.
+        targets: Vec<Target>,
     },
     /// 450: paused or over its rate.
     TryLater(&'static str),
@@ -676,11 +703,12 @@ pub fn resolve(
                     message_count: 0,
                     rate: None,
                     sealed_target: None,
+                    extra_sealed_targets: Vec::new(),
                     sealed_note: None,
                     modseq: 0,
                     created_seq: 0,
                 }),
-                target: Target::Plain(t.to_owned()),
+                targets: vec![Target::Plain(t.to_owned())],
             },
             None => Resolution::TryLater("no default_target for postmaster"),
         });
@@ -699,23 +727,25 @@ pub fn resolve(
     if alias.max_messages.is_some_and(|m| alias.message_count >= m) {
         return Ok(Resolution::Refuse("max_messages"));
     }
-    let owner_target = if alias.sealed_target.is_none() {
-        store.user(&alias.owner)?.and_then(|u| u.sealed_target)
-    } else {
-        None
-    };
-    let Some(target) = alias
-        .sealed_target
-        .clone()
-        .or(owner_target)
+    let mut targets: Vec<Target> = alias
+        .sealed_targets()
+        .cloned()
         .map(Target::Sealed)
-        .or_else(|| default_target.map(|t| Target::Plain(t.to_owned())))
-    else {
+        .collect();
+    if targets.is_empty() {
+        let owner = store.user(&alias.owner)?.and_then(|u| u.sealed_target);
+        targets.extend(
+            owner
+                .map(Target::Sealed)
+                .or_else(|| default_target.map(|t| Target::Plain(t.to_owned()))),
+        );
+    }
+    if targets.is_empty() {
         return Ok(Resolution::Refuse("no_target"));
-    };
+    }
     Ok(Resolution::Accept {
         alias: Box::new(alias),
-        target,
+        targets,
     })
 }
 
@@ -824,6 +854,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_alias_has_several_inboxes_each_sealed_alone() {
+        let (_d, al) = setup();
+        al.ensure_user(user("me", 10)).await.unwrap();
+        let of = |r: Resolution| match r {
+            Resolution::Accept { targets, .. } => targets,
+            r => panic!("{r:?}"),
+        };
+        let look = || {
+            let r = resolve(
+                al.store(),
+                "x@example.org",
+                al.domains(),
+                "mx",
+                Some("d@m"),
+                0,
+            );
+            of(r.unwrap())
+        };
+        let req = NewAlias {
+            // A repeat, in another case, is dropped.
+            targets: vec!["a@mail".into(), "b@mail".into(), "A@MAIL".into()],
+            ..chosen("x@example.org")
+        };
+        let a = al.create("me", req).await.unwrap();
+        let targets = look();
+        assert_eq!(targets.len(), 2);
+        assert_ne!(targets[0], targets[1]);
+        assert!(targets.iter().all(|t| matches!(t, Target::Sealed(_))));
+        // Both are sealed fields, so a key rotation reseals both.
+        let fields = al.store().sealed_fields().unwrap();
+        assert_eq!(fields.len(), 2);
+        let swap = fields
+            .iter()
+            .map(|f| (f.clone(), format!("new-{f}")))
+            .collect();
+        assert_eq!(al.store().replace_sealed(&swap).unwrap(), 2);
+        assert!(
+            look()
+                .iter()
+                .all(|t| matches!(t, Target::Sealed(s) if s.starts_with("new-")))
+        );
+        let set = |targets: Vec<String>| AliasPatch {
+            targets: Some(targets),
+            ..AliasPatch::default()
+        };
+        let many = (0..=MAX_TARGETS).map(|i| format!("{i}@mail")).collect();
+        assert!(matches!(
+            al.update(None, &a.id, set(many)).await,
+            Err(AliasError::TooManyTargets)
+        ));
+        assert_eq!(look().len(), 2, "a refused change changes nothing");
+        al.update(None, &a.id, set(vec![])).await.unwrap();
+        assert_eq!(look(), vec![Target::Plain("d@m".into())]);
+    }
+
+    #[tokio::test]
     async fn users_make_aliases_only_in_the_alias_domains() {
         let (_d, al) = setup();
         let served = vec!["example.org".into(), "a.example.org".into()];
@@ -846,7 +932,7 @@ mod tests {
         // The admin's control socket may, and such an alias delivers like any other.
         let fixed = NewAlias {
             unrestricted: true,
-            target: Some("me@mail".into()),
+            targets: vec!["me@mail".into()],
             ..chosen("reports@example.org")
         };
         al.create("me", fixed).await.unwrap();
@@ -1047,7 +1133,7 @@ mod tests {
                 NewAlias {
                     note,
                     created_by: "cli".into(),
-                    target: Some("me@mail".into()),
+                    targets: vec!["me@mail".into()],
                     ..NewAlias::default()
                 },
             )
@@ -1069,7 +1155,7 @@ mod tests {
         .unwrap();
         // The target is stored and passed on sealed: the relay can't read it back.
         assert!(
-            matches!(r, Resolution::Accept { target: Target::Sealed(ref t), .. } if !t.contains("me@mail"))
+            matches!(r, Resolution::Accept { ref targets, .. } if matches!(&targets[..], [Target::Sealed(t)] if !t.contains("me@mail")))
         );
         al.record_delivery(&a.email).await.unwrap();
         assert_eq!(
@@ -1116,7 +1202,7 @@ mod tests {
                 "u",
                 NewAlias {
                     created_by: "cli".into(),
-                    target: Some("t@x".into()),
+                    targets: vec!["t@x".into()],
                     max_messages: Some(1),
                     ..NewAlias::default()
                 },

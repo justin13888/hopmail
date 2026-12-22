@@ -166,6 +166,10 @@ pub struct Alias {
     /// Overrides the owner's target; sealed to the drain's keys, like the note.
     #[serde(default)]
     pub sealed_target: Option<String>,
+    /// More inboxes besides `sealed_target`, each sealed on its own, so the drain delivers to and
+    /// records each one separately. Empty unless `sealed_target` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_sealed_targets: Vec<String>,
     /// `forDomain`, `description` and `url`, sealed to the drain's keys (base64 of the sealed
     /// JSON). The queue can't read it back.
     pub sealed_note: Option<String>,
@@ -175,6 +179,13 @@ pub struct Alias {
     /// Sequence number at creation.
     #[serde(default)]
     pub created_seq: u64,
+}
+
+impl Alias {
+    /// Every sealed target the alias has of its own.
+    pub fn sealed_targets(&self) -> impl Iterator<Item = &String> {
+        self.sealed_target.iter().chain(&self.extra_sealed_targets)
+    }
 }
 
 /// What an API token may do.

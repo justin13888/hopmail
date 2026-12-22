@@ -290,7 +290,9 @@ impl Processor {
                 Err(e) => return self.custody_failed(&e.to_string()),
             }
         };
-        let mut worst: Option<Handled> = None;
+        // Every recipient is tried whatever became of the others: one inbox that refuses never
+        // costs another its copy.
+        let (mut deferred, mut refused, mut unopenable) = (None, None, None);
         let mut last_ok = None;
         for r in &meta.recipients {
             let target = match self.target_of(r) {
@@ -298,7 +300,8 @@ impl Processor {
                 Err(e) => {
                     self.metrics.error(kind::OPEN);
                     error!(kind = kind::OPEN, error = %e, "a recipient's target can't be opened; the message stays in custody");
-                    return Handled::Unopenable(e);
+                    unopenable = Some(e);
+                    continue;
                 }
             };
             let who = format!("{}\0{}", r.original, target);
@@ -349,21 +352,25 @@ impl Processor {
                     inc(&self.metrics.deliveries, &[("result", "tempfail")]);
                     let reply_text = redacted(reply, &self.hash);
                     warn!(kind = kind::DELIVERY, rcpt, reply = %reply_text, "downstream deferred; will retry");
-                    if !matches!(worst, Some(Handled::Refused(_))) {
-                        worst = Some(Handled::Retry(reply.clone()));
-                    }
+                    deferred = Some(reply.clone());
                 }
                 Outcome::PermFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "permfail")]);
                     self.metrics.error(kind::DELIVERY);
                     let reply_text = redacted(reply, &self.hash);
                     error!(kind = kind::DELIVERY, rcpt, reply = %reply_text, "downstream refused; the message stays in custody (hopmail never bounces)");
-                    worst = Some(Handled::Refused(reply.clone()));
+                    refused = Some(reply.clone());
                 }
             }
         }
-        if let Some(w) = worst {
-            w
+        // A deferral comes first, so that recipient is retried on its own schedule instead of
+        // waiting out the hour a refusal gets.
+        if let Some(r) = deferred {
+            Handled::Retry(r)
+        } else if let Some(e) = unopenable {
+            Handled::Unopenable(e)
+        } else if let Some(r) = refused {
+            Handled::Refused(r)
         } else {
             info!(rcpts = meta.recipients.len(), "delivered");
             Handled::Delivered(last_ok.unwrap_or(Reply {
