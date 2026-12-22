@@ -238,8 +238,10 @@ async fn serve(
         info!(in_hand = tasks.len(), "finishing messages in hand");
         while tasks.join_next().await.is_some() {}
     } else {
-        // Receives in hand can't be answered any more; the relay offers them again.
-        tasks.abort_all();
+        // Receives in hand can't be answered any more; the relay offers them again. Those still reading
+        // end by themselves with the connection; one that's writing finishes, so a new offer of it is
+        // answered from custody instead of refused as being received already.
+        tasks.detach_all();
     }
     stopping
 }

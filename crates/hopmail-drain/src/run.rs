@@ -110,6 +110,10 @@ pub async fn run(
         link,
         resealer,
     } = prepared;
+    if let Err(e) = custody.take_back(|b| proc.id_of(b)).await {
+        metrics.error(hopmail_core::telemetry::kind::SPOOL_IO);
+        tracing::error!(kind = hopmail_core::telemetry::kind::SPOOL_IO, error = %e, "couldn't read the returned messages");
+    }
     let mut tasks = tokio::task::JoinSet::new();
     {
         let (stop, custody, metrics) = (shutdown.clone(), custody.clone(), metrics.clone());
@@ -122,9 +126,17 @@ pub async fn run(
     {
         let stop = shutdown.clone();
         let (n, retry) = (cfg.concurrency as usize, cfg.retry_interval.get());
+        let limits = crate::worker::Limits {
+            refused_max: cfg.refused_max.map(hopmail_core::units::ByteSize::bytes),
+            deferred_room: cfg.deferred_room.bytes(),
+            deferred_max: cfg
+                .deliver
+                .fallback
+                .is_some()
+                .then(|| cfg.deferred_max.get()),
+        };
         tasks.spawn(async move {
-            crate::worker::run(custody, proc, n, retry, metrics, stop).await;
-            Ok(())
+            crate::worker::run(custody, proc, n, retry, limits, metrics, stop).await
         });
     }
     if let Some(addr) = ops {

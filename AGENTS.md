@@ -16,7 +16,7 @@ Read README.md for what hopmail is, CONTRIBUTING.md for tools and conventions, a
 
 ## Rules that aren't enforced by a tool
 
-- `250` only after the sealed message is fsynced and indexed; an ack only after downstream's `2xx`. Nothing accepted is ever dropped or bounced.
+- `250` only after the sealed message is fsynced and indexed; an ack only after downstream's `2xx`. Nothing accepted is ever bounced, or dropped outside `drain.refused_max`.
 - Plaintext mail, addresses and alias notes never reach the relay's disk or any log. Log recipients as keyed hashes (`hopmail_core::hash`).
 - Warnings and errors carry a `kind` from `hopmail_core::telemetry::kind`, and errors are things a human must act on.
 - HTTP handlers use kynos; the guard argument comes first. Changing an endpoint changes `openapi/`: run `mise run openapi`, and `mise run web:build` if the public API changed.

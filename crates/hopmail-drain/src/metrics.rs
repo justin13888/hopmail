@@ -65,6 +65,9 @@ impl DrainMetrics {
                 .get_or_create(&vec![("result", result.to_owned())])
                 .inc_by(0);
         }
+        m.messages
+            .get_or_create(&vec![("result", "deleted".to_owned())])
+            .inc_by(0);
         r.register(
             "hopmail_drain_deliveries",
             "Per-recipient deliveries to the mail server, by result",

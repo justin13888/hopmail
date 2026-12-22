@@ -3,7 +3,8 @@
 //! custody says already have it.
 
 use hopmail_core::secret::{SecretVec, Zeroizing};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use std::fmt::Write as _;
 
@@ -13,7 +14,7 @@ use hopmail_core::seal::{Meta, Opener, SealError};
 use hopmail_core::telemetry::kind;
 use tracing::{error, info, warn};
 
-use crate::custody::Custody;
+use crate::custody::{Custody, Millis, now_ms};
 use crate::deliver::{Downstream, Outcome, Reply};
 use crate::metrics::{DrainMetrics, inc};
 
@@ -23,11 +24,40 @@ pub enum Handled {
     /// Every recipient has it: delete it from custody.
     Delivered(Reply),
     /// At least one recipient failed temporarily: try again later.
-    Retry(Reply),
+    Retry {
+        /// Downstream's own reply if it gave one, else why there's none (code 0).
+        reply: Reply,
+        /// The recipient keys whose mailbox deferred it but took other mail since the last attempt.
+        alone: Vec<String>,
+    },
     /// At least one recipient was refused permanently: keep it and alert.
     Refused(Reply),
     /// The seal can't be opened, or the pinning check failed: keep it and alert.
     Unopenable(String),
+}
+
+/// How long a message has been deferred, and so what one more `4xx` means (`drain.deferred_max`,
+/// `drain.deferred_room`).
+#[derive(Clone, Copy, Debug)]
+pub struct Patience<'a> {
+    /// When it was last tried, 0 for never.
+    pub last_attempt: Millis,
+    /// How long each recipient's mailbox deferred it while taking other mail.
+    pub alone_ms: &'a BTreeMap<String, Millis>,
+    /// From how long on that's a refusal, if the mailbox took other mail since the last attempt too.
+    pub max_ms: Option<Millis>,
+    /// Any `4xx` is a refusal.
+    pub out: bool,
+}
+
+/// Whether a reply says the mailbox, or the server's storage, is full. It may still take smaller mail, so that's no sign that
+/// this message is what's wrong. A bare `552` may also mean the message is too large; it counts as
+/// full, since that's the reading that never deletes anything.
+fn full(r: &Reply) -> bool {
+    r.code == 452
+        || r.enhanced.ends_with(".2.2")
+        || r.enhanced.ends_with(".3.1")
+        || r.code == 552 && r.enhanced.is_empty()
 }
 
 /// Opens and delivers.
@@ -40,6 +70,8 @@ pub struct Processor {
     fallback: Option<String>,
     metrics: DrainMetrics,
     hash: HashKey,
+    /// When each mailbox last took a message meant for it, since this start.
+    taken: Mutex<HashMap<String, Millis>>,
 }
 
 impl std::fmt::Debug for Processor {
@@ -50,11 +82,23 @@ impl std::fmt::Debug for Processor {
     }
 }
 
+/// `s` for a header of a message that may not claim SMTPUTF8: anything but printable ASCII is `?`.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .collect()
+}
+
 /// Removes CR and LF, so a value can't start a new header line.
 fn one_line(s: &str) -> String {
     s.chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
         .collect()
+}
+
+/// Whether downstream itself answered, rather than the connection failing.
+fn own_reply(o: &Outcome) -> bool {
+    matches!(o, Outcome::TempFail(r) if r.code >= 400)
 }
 
 /// Ends a word that may be an address: whitespace, and the brackets and punctuation servers put
@@ -120,6 +164,7 @@ impl Processor {
             fallback,
             metrics,
             hash,
+            taken: Mutex::default(),
         }
     }
 
@@ -210,23 +255,27 @@ impl Processor {
     /// After downstream refused `target` for good with `refusal`: delivers to the fallback
     /// mailbox instead, if there is one. `Err` holds the outcome that stands: `refusal` itself
     /// when there's no fallback or it refuses too, or the fallback's own deferral.
+    ///
+    /// Offered in up to three forms: as it came, then from the null sender, then as an attachment to a
+    /// plain message.
+    /// If `target` is the fallback mailbox itself, it has refused the first of these already.
+    ///
+    /// A `4xx` to any of it, or a full mailbox, `refusal` included, makes the whole outcome a
+    /// deferral: only what is refused for good every time may ever be deleted (`drain.refused_max`).
     async fn fall_back(
         &self,
         meta: &Meta,
         target: &str,
         refusal: &Reply,
-        headers: &SecretVec,
-        message: &SecretVec,
+        (headers, message): (&SecretVec, &SecretVec),
         rcpt: &str,
+        patient: bool,
     ) -> Result<Reply, Outcome> {
         let stands = || Outcome::PermFail(refusal.clone());
-        let Some(fallback) = self
-            .fallback
-            .as_deref()
-            .filter(|f| !f.eq_ignore_ascii_case(target))
-        else {
+        let Some(fallback) = self.fallback.as_deref() else {
             return Err(stands());
         };
+        let mut temporary = (refusal.code < 500 || full(refusal)).then(|| refusal.clone());
         // The codes only: the text often quotes the address.
         let why = format!(
             "X-Hopmail-Fallback: refused; code={} {}",
@@ -237,33 +286,125 @@ impl Processor {
         h.extend_from_slice(headers);
         h.extend_from_slice(why.trim_end().as_bytes());
         h.extend_from_slice(b"\r\n");
-        match self
-            .downstream
-            .deliver(&meta.mail_from, fallback, &h, message)
-            .await
+        let from = format!(
+            "X-Hopmail-Original-From: {}\r\n",
+            printable(&meta.mail_from)
+        );
+        let mut unsent = SecretVec::with_capacity(h.len() + from.len());
+        unsent.extend_from_slice(&h);
+        unsent.extend_from_slice(from.as_bytes());
+        // The whole body is the attachment, so nothing has to follow the message.
+        let cover = format!(
+            "From: <{fallback}>\r\nTo: <{fallback}>\r\nDate: {}\r\nMessage-ID: <{}.fallback@hopmail.invalid>\r\n\
+             Subject: A message your mail server refuses\r\nX-Hopmail-Id: {}\r\n{}\r\nMIME-Version: 1.0\r\n\
+             Content-Type: application/octet-stream; name=\"message.eml\"\r\n\
+             Content-Disposition: attachment; filename=\"message.eml\"\r\n\
+             Content-Transfer-Encoding: 8bit\r\n\r\n",
+            rfc5322_date(&meta.received_at),
+            meta.id,
+            meta.id,
+            why.trim_end(),
+        );
+        let mut attached = SecretVec::with_capacity(cover.len() + unsent.len());
+        attached.extend_from_slice(cover.as_bytes());
+        attached.extend_from_slice(&unsent);
+        for (sender, headers) in [
+            (meta.mail_from.as_str(), &h),
+            ("", &unsent),
+            ("", &attached),
+        ]
+        .into_iter()
+        .skip(usize::from(fallback.eq_ignore_ascii_case(target)))
         {
-            Outcome::Delivered(reply) => {
-                warn!(
-                    kind = kind::FALLBACK,
-                    rcpt,
-                    refused_code = refusal.code,
-                    refused_enhanced = %refusal.enhanced,
-                    "downstream refused a recipient for good; delivered to the fallback mailbox"
-                );
-                Ok(reply)
-            }
-            deferred @ Outcome::TempFail(_) => Err(deferred),
-            Outcome::PermFail(reply) => {
-                let reply_text = redacted(&reply, &self.hash);
-                error!(kind = kind::DELIVERY, rcpt, reply = %reply_text, "the fallback mailbox refused too");
-                Err(stands())
+            match self
+                .downstream
+                .deliver(sender, fallback, headers, message)
+                .await
+            {
+                Outcome::Delivered(reply) => {
+                    warn!(
+                        kind = kind::FALLBACK,
+                        rcpt,
+                        refused_code = refusal.code,
+                        refused_enhanced = %refusal.enhanced,
+                        "downstream refused a recipient for good; delivered to the fallback mailbox"
+                    );
+                    return Ok(reply);
+                }
+                deferred @ Outcome::TempFail(_) if patient || !own_reply(&deferred) => {
+                    return Err(deferred);
+                }
+                Outcome::PermFail(reply) | Outcome::TempFail(reply) => {
+                    let reply_text = redacted(&reply, &self.hash);
+                    info!(rcpt, reply = %reply_text, "the fallback mailbox refused one form of it");
+                    // A full mailbox takes it once there's room, even if it says so with a 5xx.
+                    if reply.code < 500 || full(&reply) {
+                        temporary = Some(reply);
+                    }
+                }
             }
         }
+        error!(
+            kind = kind::DELIVERY,
+            rcpt, "the fallback mailbox refused it in every form"
+        );
+        Err(temporary.map_or_else(stands, Outcome::TempFail))
+    }
+
+    /// Tells the fallback mailbox that a message refused with `refusal` is about to be deleted:
+    /// whose it was, to whom, when and how large. True once the mailbox has the notice. A
+    /// second try leaves the addresses out.
+    pub async fn notice(&self, sealed: &[u8], refusal: &Reply) -> bool {
+        let (Some(fallback), Ok(opened)) = (&self.fallback, self.opener.open(sealed)) else {
+            return false;
+        };
+        let meta = &opened.meta;
+        let mut addresses = format!("From: {}\r\n", printable(&meta.mail_from));
+        for r in &meta.recipients {
+            addresses.push_str("To: ");
+            addresses.push_str(&printable(&r.original));
+            addresses.push_str("\r\n");
+        }
+        let text = format!(
+            "Your mail server refused this message in every form, and there is no more room to\r\n\
+             keep such messages (drain.refused_max), so it was deleted.\r\n\r\n\
+             Received: {}\r\nSize: {} bytes\r\nRefused with: {} {}\r\nId: {}\r\n",
+            meta.received_at,
+            opened.message.len(),
+            refusal.code,
+            printable(&refusal.enhanced),
+            meta.id,
+        );
+        let headers = format!(
+            "From: <{fallback}>\r\nTo: <{fallback}>\r\nDate: {}\r\nMessage-ID: <{}.deleted@hopmail.invalid>\r\n\
+             Subject: A message your mail server refused was deleted\r\nX-Hopmail-Id: {}\r\n\r\n",
+            rfc5322_date(&meta.received_at),
+            meta.id,
+            meta.id,
+        );
+        for text in [format!("{text}{addresses}"), text] {
+            let sent = self
+                .downstream
+                .deliver("", fallback, headers.as_bytes(), text.as_bytes())
+                .await;
+            if matches!(sent, Outcome::Delivered(_)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Opens and delivers the sealed message `id` from custody, recording each recipient that
     /// gets it.
-    pub async fn handle(&self, custody: &Custody, id: &str, sealed: &[u8]) -> Handled {
+    ///
+    /// `patience`: what a `4xx` means by now.
+    pub async fn handle(
+        &self,
+        custody: &Custody,
+        id: &str,
+        sealed: &[u8],
+        patience: &Patience<'_>,
+    ) -> Handled {
         let opened = match self.opener.open(sealed) {
             Ok(o) => o,
             Err(e) => {
@@ -292,7 +433,8 @@ impl Processor {
         };
         // Every recipient is tried whatever became of the others: one inbox that refuses never
         // costs another its copy.
-        let (mut deferred, mut refused, mut unopenable) = (None, None, None);
+        let (mut deferred, mut refused, mut unopenable) = (None::<Reply>, None, None);
+        let mut alone = Vec::new();
         let mut last_ok = None;
         for r in &meta.recipients {
             let target = match self.target_of(r) {
@@ -306,9 +448,6 @@ impl Processor {
             };
             let who = format!("{}\0{}", r.original, target);
             let who_key = Custody::recipient_key(id, &who);
-            if already.contains(&who_key) {
-                continue;
-            }
             // The fallback mailbox's own copy for this recipient, whether as its fallback or as
             // one of its inboxes: one is enough.
             let fallback = self
@@ -318,11 +457,31 @@ impl Processor {
             let has_fallback = fallback
                 .as_ref()
                 .is_some_and(|f| already.contains(&Custody::recipient_key(id, f)));
+            let is_fallback = self
+                .fallback
+                .as_ref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(&target));
+            if already.contains(&who_key) || (is_fallback && has_fallback) {
+                continue;
+            }
+            let took_other =
+                patience.last_attempt > 0 && self.took_since(&target, patience.last_attempt);
+            let waited = patience.alone_ms.get(&who_key).copied().unwrap_or(0);
+            let given_up =
+                patience.out || took_other && patience.max_ms.is_some_and(|max| waited >= max);
             let headers = self.headers(meta, &r.original, r.note.as_deref(), r.state == "disabled");
             let outcome = self
                 .downstream
                 .deliver(&meta.mail_from, &target, &headers, &opened.message)
                 .await;
+            let outcome = match outcome {
+                Outcome::TempFail(r)
+                    if r.code >= 400 && (patience.out || given_up && !full(&r)) =>
+                {
+                    Outcome::PermFail(r)
+                }
+                o => o,
+            };
             let rcpt = self.hash.address(&r.original);
             let (outcome, result) = match outcome {
                 Outcome::PermFail(_) if has_fallback => {
@@ -338,7 +497,14 @@ impl Processor {
                     (Outcome::Delivered(reply), "fallback")
                 }
                 Outcome::PermFail(refusal) => match self
-                    .fall_back(meta, &target, &refusal, &headers, &opened.message, &rcpt)
+                    .fall_back(
+                        meta,
+                        &target,
+                        &refusal,
+                        (&headers, &opened.message),
+                        &rcpt,
+                        !given_up,
+                    )
                     .await
                 {
                     Ok(reply) => (Outcome::Delivered(reply), "fallback"),
@@ -358,8 +524,11 @@ impl Processor {
                     hopmail_core::crash::point("drain.delivered");
                     inc(&self.metrics.deliveries, &[("result", result)]);
                     let mut done = vec![who];
-                    if result == "fallback" {
+                    if result == "fallback" || is_fallback {
                         done.extend(fallback);
+                    }
+                    if result == "delivered" {
+                        self.took(&target);
                     }
                     already.extend(done.iter().map(|w| Custody::recipient_key(id, w)));
                     let (c, id2) = (custody.clone(), id.to_owned());
@@ -379,7 +548,12 @@ impl Processor {
                     inc(&self.metrics.deliveries, &[("result", "tempfail")]);
                     let reply_text = redacted(reply, &self.hash);
                     warn!(kind = kind::DELIVERY, rcpt, reply = %reply_text, "downstream deferred; will retry");
-                    deferred = Some(reply.clone());
+                    if took_other && reply.code >= 400 && !full(reply) {
+                        alone.push(who_key);
+                    }
+                    if reply.code >= 400 || deferred.is_none() {
+                        deferred = Some(reply.clone());
+                    }
                 }
                 Outcome::PermFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "permfail")]);
@@ -392,8 +566,8 @@ impl Processor {
         }
         // A deferral comes first, so that recipient is retried on its own schedule instead of
         // waiting out the hour a refusal gets.
-        if let Some(r) = deferred {
-            Handled::Retry(r)
+        if let Some(reply) = deferred {
+            Handled::Retry { reply, alone }
         } else if let Some(e) = unopenable {
             Handled::Unopenable(e)
         } else if let Some(r) = refused {
@@ -411,11 +585,33 @@ impl Processor {
     fn custody_failed(&self, e: &str) -> Handled {
         self.metrics.error(kind::SPOOL_IO);
         error!(kind = kind::SPOOL_IO, error = %e, "reading custody failed");
-        Handled::Retry(Reply {
-            code: 451,
-            enhanced: "4.3.0".into(),
-            text: "custody unavailable".into(),
-        })
+        Handled::Retry {
+            // Not downstream's reply, so not one that counts.
+            reply: Reply {
+                code: 0,
+                enhanced: "4.3.0".into(),
+                text: "custody unavailable".into(),
+            },
+            alone: Vec::new(),
+        }
+    }
+
+    /// Whether `target` took a message meant for it after `t`.
+    fn took_since(&self, target: &str, t: Millis) -> bool {
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken
+            .get(&target.to_ascii_lowercase())
+            .is_some_and(|at| *at > t)
+    }
+
+    fn took(&self, target: &str) {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.insert(target.to_ascii_lowercase(), now_ms());
+    }
+
+    /// The id inside `sealed`, if the drain's keys open it.
+    pub fn id_of(&self, sealed: &[u8]) -> Option<String> {
+        self.opener.open(sealed).ok().map(|o| o.meta.id.to_string())
     }
 
     /// Shared handle.
@@ -530,7 +726,19 @@ mod tests {
         let events = Events::default();
         let _guard = tracing::subscriber::set_default(events.clone());
         let id = meta.id.to_string();
-        let handled = proc.handle(&custody, &id, &sealed).await;
+        let handled = proc
+            .handle(
+                &custody,
+                &id,
+                &sealed,
+                &Patience {
+                    last_attempt: 0,
+                    alone_ms: &BTreeMap::new(),
+                    max_ms: None,
+                    out: false,
+                },
+            )
+            .await;
         let mut text = String::new();
         prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
         let done = !custody.delivered(&id).unwrap().is_empty();
@@ -580,23 +788,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fallback_that_is_the_refused_mailbox_itself_is_skipped() {
-        let (handled, _, _, done, metrics) = deliver_with(
-            "550 5.1.1 <me@mail.internal> unknown\r\n",
-            Some("ME@mail.internal"),
-        )
-        .await;
-        assert!(matches!(handled, Handled::Refused(_)), "{handled:?}");
-        assert!(!done, "nothing recorded as delivered");
-        assert!(metrics.contains("result=\"permfail\"} 1"), "{metrics}");
-        assert!(metrics.contains("result=\"fallback\"} 0"), "{metrics}");
-    }
-
-    #[tokio::test]
     async fn a_deferral_is_logged_with_the_address_in_its_text_hashed() {
         let (handled, events, hash) =
             deliver_once("452 4.2.2 Mailbox full for me@mail.internal.\r\n").await;
-        assert!(matches!(handled, Handled::Retry(_)), "{handled:?}");
+        assert!(matches!(handled, Handled::Retry { .. }), "{handled:?}");
 
         let line = events.find("downstream deferred; will retry").unwrap();
         let target = hash.address("me@mail.internal");

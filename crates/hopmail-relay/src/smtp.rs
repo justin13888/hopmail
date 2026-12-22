@@ -1445,8 +1445,7 @@ pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
 /// Whether a sender is written without quotes (RFC 5321's atoms and dots, or non-ASCII) at a domain
 /// or an address literal.
 ///
-/// Refusing any other is deliberate, though RFC 5321 allows a quoted local part: not every server
-/// supports one, and only here does the sender's own server still hear of it.
+/// Only unquoted local parts are supported. That's deliberate, though RFC 5321 allows quoted ones.
 fn plain_sender(address: &str) -> bool {
     let (local, domain) = address.rsplit_once('@').unwrap_or((address, ""));
     let only = |s: &str, more: &str| {

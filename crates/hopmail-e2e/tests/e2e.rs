@@ -13,7 +13,7 @@ use hopmail_core::secret::ExposeSecret as _;
 use hopmail_drain::custody::Custody;
 use hopmail_drain::metrics::DrainMetrics;
 use hopmail_e2e::harness::{
-    free_port, free_udp_port, link_key, lmtp_sink, send, wait_for_port, wait_until,
+    free_port, free_udp_port, link_key, lmtp_sink, send, send_from, wait_for_port, wait_until,
 };
 use hopmail_relay::aliases::{NewAlias, Note};
 use hopmail_relay::model::{AliasState, User};
@@ -496,6 +496,330 @@ async fn a_refused_recipient_goes_to_the_fallback_mailbox() {
     assert_eq!(deliveries(&metrics, "delivered"), 0);
     assert!(w.delivered.try_recv().is_err(), "delivered once");
     w.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_delivery_forms() {
+    let mut w = World::new().await;
+    retarget(&w, &["a@mail.internal"]).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    let (_, metrics) = w.start_drain(d);
+
+    let body = "Subject: one\r\n\r\nbody";
+    let r = send_from(w.smtp, "bad@shop.test", "shop@example.org", body).await;
+    assert!(r.starts_with("250"), "{r}");
+    let (to, msg) = w.delivered().await;
+    assert_eq!(to, "fallback@mail.internal");
+    assert!(
+        msg.contains("X-Hopmail-Original-From: bad@shop.test\r\n"),
+        "{msg}"
+    );
+    assert!(msg.ends_with(&format!("{body}\r\n")), "unchanged: {msg}");
+
+    let body = "Refuse: yes\r\nSubject: two\r\n\r\nbody";
+    let r = send(w.smtp, "shop@example.org", body).await;
+    assert!(r.starts_with("250"), "{r}");
+    let (to, msg) = w.delivered().await;
+    assert_eq!(to, "fallback@mail.internal");
+    let (cover, attached) = msg.split_once("\r\n\r\n").unwrap();
+    assert!(
+        cover.contains("Content-Type: application/octet-stream"),
+        "{cover}"
+    );
+    assert!(
+        !cover.contains("shop.test"),
+        "nothing of the sender's in the cover: {cover}"
+    );
+    assert!(
+        attached.contains("X-Hopmail-Original-To: shop@example.org\r\n"),
+        "{attached}"
+    );
+    assert!(
+        attached.ends_with(&format!("{body}\r\n")),
+        "unchanged: {attached}"
+    );
+
+    wait_until("custody is empty", || custody(&w) == 0).await;
+    assert_eq!(deliveries(&metrics, "fallback"), 2);
+    assert_eq!(deliveries(&metrics, "permfail"), 0);
+    assert_eq!(deliveries(&metrics, "tempfail"), 0);
+    w.stop.send(true).unwrap();
+}
+
+/// A message the server keeps deferring while it takes others reaches the fallback; mail an outage
+/// defers for far longer never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_message_deferred_on_its_own_counts_as_refused() {
+    let mut w = World::new().await;
+    retarget(&w, &["a@mail.internal"]).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    d.deferred_max = hopmail_core::units::Span(std::time::Duration::from_secs(2));
+    let (_, metrics) = w.start_drain(d);
+
+    // An outage: everything is deferred, for longer than the limit.
+    *w.sink_reply.lock().unwrap() = "451 4.3.0 broken";
+    for n in 0..5 {
+        let body = format!("Subject: outage {n}\r\n\r\nbody");
+        assert!(
+            send(w.smtp, "shop@example.org", &body)
+                .await
+                .starts_with("250")
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert!(deliveries(&metrics, "tempfail") >= 10);
+    *w.sink_reply.lock().unwrap() = "250 2.0.0 delivered";
+    for _ in 0..5 {
+        assert_eq!(w.delivered().await.0, "a@mail.internal");
+    }
+    assert_eq!(deliveries(&metrics, "fallback"), 0);
+
+    // One message alone, while others get through.
+    let body = "Refuse: soon\r\nSubject: soon\r\n\r\nbody";
+    assert!(
+        send(w.smtp, "shop@example.org", body)
+            .await
+            .starts_with("250")
+    );
+    let caught = loop {
+        assert!(
+            send(w.smtp, "shop@example.org", "Subject: other\r\n\r\nbody")
+                .await
+                .starts_with("250")
+        );
+        let (to, msg) = w.delivered().await;
+        if to == "fallback@mail.internal" {
+            break msg;
+        }
+        assert!(msg.contains("Subject: other"), "{msg}");
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    };
+    assert!(
+        caught.contains("X-Hopmail-Fallback: refused; code=450 4.0.0"),
+        "{caught}"
+    );
+    assert!(
+        caught.ends_with(&format!("{body}\r\n")),
+        "unchanged: {caught}"
+    );
+    assert_eq!(deliveries(&metrics, "fallback"), 1);
+    w.stop.send(true).unwrap();
+}
+
+/// A mailbox that takes nothing keeps its mail waiting, whatever other mailboxes take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_mailbox_never_sends_its_mail_elsewhere() {
+    let mut w = World::new().await;
+    retarget(&w, &["busy@mail.internal", "a@mail.internal"]).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    d.deferred_max = hopmail_core::units::Span(std::time::Duration::from_millis(1));
+    let (_, metrics) = w.start_drain(d);
+    for _ in 0..5 {
+        send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+        assert_eq!(w.delivered().await.0, "a@mail.internal");
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    }
+    // Nor does one that takes only some of its mail for now.
+    send(w.smtp, "shop@example.org", "Refuse: large\r\n\r\nbody").await;
+    for _ in 0..5 {
+        send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+        assert_eq!(w.delivered().await.0, "a@mail.internal");
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    }
+    wait_until("deferrals", || deliveries(&metrics, "tempfail") >= 15).await;
+    assert_eq!(deliveries(&metrics, "fallback"), 0);
+    assert_eq!(custody(&w), 11);
+    w.stop.send(true).unwrap();
+}
+
+/// One copy, also if the alias and the setting spell the fallback mailbox differently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fallback_mailbox_is_one_mailbox_in_any_case() {
+    for order in [
+        ["gone@mail.internal", "fallback@mail.internal"],
+        ["fallback@mail.internal", "gone@mail.internal"],
+    ] {
+        let mut w = World::new().await;
+        retarget(&w, &order).await;
+        let _spool = w.start_relay(w.relay("")).await;
+        let mut d = w.drain("drain-link.key");
+        d.deliver.fallback = Some("Fallback@mail.internal".into());
+        let _drain = w.start_drain(d);
+        send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+        w.delivered().await;
+        wait_until("custody is empty", || custody(&w) == 0).await;
+        assert!(w.delivered.try_recv().is_err(), "one copy");
+        w.stop.send(true).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_room_applies() {
+    let mut w = World::new().await;
+    retarget(&w, &["a@mail.internal"]).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    d.deferred_room = hopmail_core::units::ByteSize(50_000);
+    let (_, metrics) = w.start_drain(d);
+    let big = format!(
+        "Refuse: soon\r\n\r\n{}",
+        "0123456789abcdef\r\n".repeat(2_000)
+    );
+    for _ in 0..2 {
+        assert!(
+            send(w.smtp, "shop@example.org", &big)
+                .await
+                .starts_with("250")
+        );
+    }
+    // With no other mail at all.
+    let (to, msg) = w.delivered().await;
+    assert_eq!(to, "fallback@mail.internal");
+    assert!(msg.contains("code=450 4.0.0"), "{msg}");
+    // Both may leave at once: each sees the other as what fills the room.
+    wait_until("its record", || deliveries(&metrics, "fallback") >= 1).await;
+    w.stop.send(true).unwrap();
+}
+
+/// The fallback mailbox may be the alias's own inbox, as with one user: it still gets the message in
+/// a form it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fallback_that_is_the_inbox_itself_gets_the_other_forms() {
+    let mut w = World::new().await;
+    retarget(&w, &["a@mail.internal"]).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("A@mail.internal".into());
+    let (_, metrics) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Refuse: yes\r\n\r\nbody").await;
+    let (_, msg) = w.delivered().await;
+    assert!(msg.contains("filename=\"message.eml\""), "{msg}");
+    wait_until("custody is empty", || custody(&w) == 0).await;
+    assert_eq!(deliveries(&metrics, "fallback"), 1);
+    w.stop.send(true).unwrap();
+}
+
+/// A server that answers `554` or `421` before it has seen a message refuses none: nothing is deleted
+/// or sent to the fallback, however small the limits, and all of it arrives afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_server_refuses_no_message() {
+    for closed in ["554 5.3.2 closed", "421 4.3.2 closed"] {
+        let mut w = World::new().await;
+        retarget(&w, &["a@mail.internal"]).await;
+        let _spool = w.start_relay(w.relay("")).await;
+        let mut d = w.drain("drain-link.key");
+        d.deliver.fallback = Some("fallback@mail.internal".into());
+        d.deferred_max = hopmail_core::units::Span(std::time::Duration::from_millis(1));
+        d.deferred_room = hopmail_core::units::ByteSize(1);
+        d.refused_max = Some(hopmail_core::units::ByteSize(1));
+        let (_, metrics) = w.start_drain(d);
+        *w.sink_reply.lock().unwrap() = closed;
+        for _ in 0..3 {
+            send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+        }
+        wait_until("deferrals", || deliveries(&metrics, "tempfail") >= 9).await;
+        assert_eq!(deliveries(&metrics, "permfail"), 0);
+        *w.sink_reply.lock().unwrap() = "250 2.0.0 delivered";
+        for _ in 0..3 {
+            assert_eq!(w.delivered().await.0, "a@mail.internal");
+        }
+        assert_eq!(deliveries(&metrics, "fallback"), 0);
+        w.stop.send(true).unwrap();
+    }
+}
+
+/// `refused_max` deletes nothing that got a `4xx`, in any form. The notice has a form
+/// without addresses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_what_is_refused_for_good_is_deleted() {
+    let mut w = World::new().await;
+    retarget(&w, &["a@mail.internal"]).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    d.deferred_max = hopmail_core::units::Span(std::time::Duration::from_millis(1));
+    d.refused_max = Some(hopmail_core::units::ByteSize(1));
+    let (_, metrics) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Refuse: later\r\n\r\nbody").await;
+    // Until its deferrals count, and so the fallback was tried too.
+    for _ in 0..8 {
+        send(w.smtp, "shop@example.org", "Subject: other\r\n\r\nbody").await;
+        assert_eq!(w.delivered().await.0, "a@mail.internal");
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    }
+    assert!(deliveries(&metrics, "tempfail") >= 3);
+    assert_eq!(deliveries(&metrics, "permfail"), 0);
+    assert_eq!(custody(&w), 1, "still there");
+
+    // Nor what a full fallback mailbox would take later.
+    let before = deliveries(&metrics, "tempfail");
+    send(w.smtp, "shop@example.org", "Refuse: full\r\n\r\nbody").await;
+    wait_until("it's tried", || deliveries(&metrics, "tempfail") > before).await;
+    assert_eq!(custody(&w), 2, "still there");
+    // Nor what the recipient's own mailbox would, whatever the fallback says.
+    send(w.smtp, "shop@example.org", "Refuse: own full\r\n\r\nbody").await;
+    wait_until("it's in custody", || custody(&w) == 3).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(deliveries(&metrics, "permfail"), 0);
+    assert_eq!(custody(&w), 3, "still there");
+
+    let body = "Refuse: always\r\n\r\nbody";
+    send_from(w.smtp, "blocked@shop.test", "shop@example.org", body).await;
+    let (to, msg) = w.delivered().await;
+    assert_eq!(to, "fallback@mail.internal");
+    assert!(msg.contains("so it was deleted"), "{msg}");
+    assert!(!msg.contains("shop"), "no address in it: {msg}");
+    wait_until("only those three are left", || custody(&w) == 3).await;
+    w.stop.send(true).unwrap();
+}
+
+/// Past `refused_max`, a message refused in every form leaves a notice and is removed,
+/// and other mail goes on. While the mailbox takes no notice either, nothing is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_mail_past_its_limit_leaves_a_notice() {
+    for (fallback, kept) in [("fallback@mail.internal", 1), ("gone@fallback.internal", 3)] {
+        let mut w = World::new().await;
+        retarget(&w, &["a@mail.internal"]).await;
+        let _spool = w.start_relay(w.relay("")).await;
+        let mut d = w.drain("drain-link.key");
+        d.deliver.fallback = Some(fallback.into());
+        // Room for one of them.
+        d.refused_max = Some(hopmail_core::units::ByteSize(60_000));
+        let (_, metrics) = w.start_drain(d);
+        let big = format!(
+            "Refuse: always\r\n\r\n{}",
+            "0123456789abcdef\r\n".repeat(2_000)
+        );
+        for n in 1..=3 {
+            assert!(
+                send(w.smtp, "shop@example.org", &big)
+                    .await
+                    .starts_with("250")
+            );
+            wait_until("a refusal", || deliveries(&metrics, "permfail") >= n).await;
+            if n > 1 && kept == 1 {
+                let (to, msg) = w.delivered().await;
+                assert_eq!(to, fallback);
+                assert!(msg.contains("From: sender@shop.test\r\n"), "{msg}");
+                assert!(msg.contains("To: shop@example.org\r\n"), "{msg}");
+                assert!(!msg.contains("0123456789abcdef"), "the notice only");
+            }
+        }
+        wait_until("custody settles", || custody(&w) == kept).await;
+        send(w.smtp, "shop@example.org", "Subject: hello\r\n\r\nbody").await;
+        let (to, msg) = w.delivered().await;
+        assert_eq!(to, "a@mail.internal");
+        assert!(msg.contains("Subject: hello"), "{msg}");
+        wait_until("only the refused are left", || custody(&w) == kept).await;
+        w.stop.send(true).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

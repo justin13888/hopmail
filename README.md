@@ -54,8 +54,8 @@ The drain dials out, so the private site needs no open port.
 - **Plaintext never touches the relay's disk, and usually nothing does.** The message is sealed while it streams in, held in memory, and handed to the drain at the end of DATA; the relay writes it only when the drain is away or slow. Envelope addresses and authentication results go inside the seal. On disk outside the seal: a random id, the size, the arrival time rounded to the minute, and the message's ledger number. Which recipient or sending domain a message is for is counted in memory only.
 - **Always on disk somewhere.** The relay deletes a message only when the drain answers `durable`: it's fsynced in the drain's custody, still sealed. The drain deletes it only after the mail server accepted it for every recipient. A broken link, or no answer within `link.timeout`, and the relay offers it again; the drain recognises a repeat.
 - **At-least-once.** Each recipient the mail server accepts is recorded before the next is tried, so a crash re-delivers at most to the recipient in hand. Each message carries the same `X-Hopmail-Id` every time, so the mail server or a client can drop the duplicate.
-- **Byte for byte.** The drain prepends its headers (`Received`, `Authentication-Results`, `X-Hopmail-*`) and changes nothing else, so DKIM and S/MIME signatures still verify downstream. If the mail server lacks `8BITMIME` or `SMTPUTF8` and a message needs it, the drain defers and alerts rather than send it altered.
-- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise. With [`drain.deliver.fallback`](#configuration) set, it goes to that mailbox instead.
+- **Byte for byte.** The drain prepends its headers (`Received`, `Authentication-Results`, `X-Hopmail-*`) and changes nothing else, so DKIM and S/MIME signatures still verify downstream. If the mail server lacks `8BITMIME` and a message needs it, the drain defers and alerts rather than send it altered; a missing `SMTPUTF8` counts as a refusal.
+- **No bounces.** Every refusal happens during the SMTP session, so the sender's own server reports it. A message downstream refuses permanently stays in custody and alerts; nothing accepted is dropped, by age or otherwise, unless you set [`drain.refused_max`](#configuration). With [`drain.deliver.fallback`](#configuration) set, it goes to that mailbox instead.
 
 ## The link
 
@@ -166,6 +166,7 @@ Memory is bounded by concurrency times a fixed per-session buffer, not by messag
   2. Set the relay's `seal.recipients` to the new set and restart it. New mail is sealed to it, and the stored fields are sealed again.
   3. The old key is no longer needed once the relay logs `every stored target and note is sealed to the current seal.recipients`, and both `hopmail_relay_spool_oldest_seconds` and `hopmail_drain_custody_oldest_seconds` are shorter than the time since step 2. Messages still held, such as ones downstream refused, were sealed to the old set.
   4. Remove the old key from `identities` and set `expect_stanzas` to the new count.
+- **Taking messages out of custody:** move `custody/<id>.hop` elsewhere and restart the drain, which forgets each one whose file is gone and logs it as `lost`. The copies stay sealed. To deliver one after all, copy it whole into `data_dir/return/`, readable and deletable by the drain, and restart it again. One that doesn't open, or is another message than its name says, stays there as `<id>.taking` until you rename or remove it. It then goes to all its recipients, also to any that had it before.
 - **Recovery:** the recovery key opens any message, in the relay's `data_dir/spool/<id>.hop` or the drain's `data_dir/custody/<id>.hop`, with an `age` CLI that knows `mlkem768x25519` (Go age 1.3.0 or later): `age -d -i recovery.key <id>.hop > frame`. Files in either `tmp/` are unfinished writes, deleted at startup. The frame is `HOPMAIL1`, the message exactly as received, the metadata as JSON, its length (u32, big-endian) and `HOPMEND1`; splitting it is up to you, starting from the length just before `HOPMEND1`. In the metadata's `recipients`, `target` is set only when it's `default_target`; an alias's or owner's target is in `sealed_target`, and the alias note in `note`, each base64 of another such frame whose message is the address, or the note as JSON. Decode and open them with the same key. `age-inspect` before 1.4.0 reports these files' post-quantum status as unknown: the age crate adds a random `*-grease` stanza to each, which wraps no key and which pinning skips.
 
 ## Threat model
@@ -360,13 +361,16 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 
 | Key | Default | |
 | --- | --- | --- |
-| `data_dir` | required | Custody: `custody/` (sealed files) and `custody.redb`; `hash.key`, the drain's own key behind the hashed recipients in its logs. Must be a filesystem where fsync means durable |
+| `data_dir` | required | Custody: `custody/` (sealed files) and `custody.redb`; `hash.key`, the drain's own key behind the hashed recipients in its logs. Must be a filesystem where fsync means durable. Never delete `custody.redb` or replace it with an older copy: the drain deletes files in `custody/` that it doesn't know (if it's missing or empty, the drain doesn't start) |
 | `identities` | required | Files of `AGE-SECRET-KEY-PQ-1…` keys |
 | `expect_stanzas` | required | Recipients every message is sealed to, e.g. `2`, or `[2, 3]` during a rotation; see [pinning](#sealing-and-keys) |
 | `seal_recipients` | unset | The relay's `seal.recipients` (`age1pq1…` or files), which the drain seals stored targets and notes to again when the relay's keys change. Unset, it refuses; see [stored fields](#sealing-and-keys) |
-| `concurrency` | `4` | Deliveries at once, and offers taken from the relay at once |
+| `concurrency` | `4` | Deliveries at once, and offers taken from the relay at once. Places are shared between new mail and retries: from 2 up, retries always leave one free |
 | `max_message_size` | `25MiB` | Set it to the relay's `limits.max_message_size`. A larger sealed message is rejected, and memory is sized from it |
 | `retry_interval` | `1m` | Wait after downstream defers a message, doubling per attempt up to an hour. Refused or unopenable messages are retried hourly |
+| `deferred_max` | `1d` | With a `deliver.fallback`: how long the server may defer one message (`4xx`) before that counts as refusing it, so it goes to the fallback mailbox. Only time in which the same mailbox took other mail counts, and a reply that the mailbox or the server is full (`452`, `x.2.2`, `x.3.1`) doesn't, so an outage never does |
+| `deferred_room` | `256MiB` | With a `deliver.fallback`: once messages the server itself deferred three times or more take more than this together, the next deferral of one of them counts as a refusal, whatever the reason. A full fallback mailbox counts as a deferral too. A server that answers every delivery with `4xx` for long can reach it; one that is down can't. Whoever reads the fallback mailbox then sees other people's mail, so choose about a fifth of the volume, and well above the size at which you're alerted |
+| `refused_max` | unset | How much mail the server and the fallback mailbox both refuse in every form may stay in custody. The next such message is deleted, if every reply to it was `5xx` and none said a mailbox or the server is full (`x.2.2`, `x.3.1`, or `552` alone), once the fallback mailbox has taken a notice with its sender, recipients, time and size (without the addresses, if it refuses them); while it takes none, nothing is deleted. Needs `deliver.fallback`. Unset, there is no limit |
 | `junk_header` | `X-Spam-Flag: YES` | Added for `disabled` aliases |
 
 **`[drain.link]`**
@@ -385,7 +389,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `lmtp` or `smtp` | required | `host:port` |
 | `starttls`, `ca` | `off`, system roots | `require` to insist on STARTTLS, verified against `ca` |
 | `timeout`, `helo` | `2m`, `hopmail-drain` | |
-| `fallback` | none | Mailbox for mail the mail server refuses for good (`5xx`), so it stays readable. It arrives with `X-Hopmail-Fallback: refused; code=…`, the reply's codes only. Without one, or if it refuses too, the message stays in custody. Any `5xx` counts, a full mailbox or a content filter included, so whoever reads this mailbox may see other people's mail |
+| `fallback` | none | Mailbox for mail the mail server refuses for good (`5xx`), so it stays readable. It arrives with `X-Hopmail-Fallback: refused; code=…`, the reply's codes only. If the mailbox refuses it as it came, it comes from the empty sender with `X-Hopmail-Original-From`, then as an attachment (`message.eml`) to a plain message. Without a fallback, or if that refuses every form, the message stays in custody, up to `drain.refused_max`. Any `5xx` counts, a full mailbox or a content filter included, so whoever reads this mailbox may see other people's mail |
 | `add_headers` | `{}` | Extra `Name = "value"` headers on every message |
 
 ## Command line
@@ -425,6 +429,7 @@ The user, alias, token and status commands talk to the running relay through `da
 | `hopmail_relay_spool_refusing == 1` | Spool above high water; senders get `452` | Drain is down or slow, or a flood: `hopmail_relay_smtp_refusals_total` by `reason` |
 | `hopmail_drain_link_up == 0` for 10m | The drain can't reach the relay | DNS, UDP blocked, or a link key that doesn't match the other side's pin (`kind="handoff"`) |
 | `hopmail_drain_custody_oldest_seconds > 3600` | Something in custody isn't getting delivered | `hopmail_drain_messages_total` by `result`, and the drain's logs |
+| `hopmail_drain_messages_total{result="deleted"}` rising | `drain.refused_max` is reached: refused messages are being deleted, each leaving a notice in the fallback mailbox | The notices; look at what's in custody, then make room |
 | `hopmail_drain_deliveries_total{result="permfail"}` rising | The mail server refuses a message for good; it stays in custody | The drain logs downstream's reply |
 | `hopmail_drain_deliveries_total{result="fallback"}` rising | Refused mail went to the fallback mailbox: an alias points at a mailbox that isn't there | The drain's logs, `kind="fallback"` |
 | `hopmail_relay_default_target_total{reason="no_target"}` rising | An alias and its owner have no target, so its mail went to `default_target` | `user set-target`, or `oidc.target_template` |

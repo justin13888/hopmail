@@ -255,6 +255,11 @@ impl DrainConfig {
         {
             return bad("drain.deliver.fallback isn't one address".into());
         }
+        if d.refused_max.is_some() && d.deliver.fallback.is_none() {
+            return bad(
+                "drain.refused_max needs drain.deliver.fallback, which gets the notices".into(),
+            );
+        }
         Ok(())
     }
 }
@@ -885,6 +890,19 @@ pub struct DrainConfig {
     /// Wait after downstream defers a message, doubling with each attempt up to an hour.
     #[serde(default = "default_retry")]
     pub retry_interval: Span,
+    /// How long downstream may defer one message (`4xx`) before that counts as refusing it for good,
+    /// so that it goes to `deliver.fallback`. Only time in which the same mailbox took other mail
+    /// counts, so an outage never does, nor does a reply that it's full. Once messages deferred three
+    /// times or more take more than `deferred_room` together, one more deferral is enough.
+    #[serde(default = "default_deferred_max")]
+    pub deferred_max: Span,
+    /// See `deferred_max`. Bounds the space used.
+    #[serde(default = "default_deferred_room")]
+    pub deferred_room: ByteSize,
+    /// How much mail refused for good, in every form and by `deliver.fallback` too, may stay in
+    /// custody. The next such message is deleted, once the fallback mailbox has taken a notice
+    /// saying whose it was. Unset, there is no limit.
+    pub refused_max: Option<ByteSize>,
     /// The largest message the relay accepts (its `limits.max_message_size`). A sealed message
     /// too large for it is rejected, and memory is sized from it.
     #[serde(default = "default_max_message_size")]
@@ -892,6 +910,14 @@ pub struct DrainConfig {
     /// Header added to messages for `disabled` aliases, so the mail server files them as junk.
     #[serde(default = "default_junk_header")]
     pub junk_header: String,
+}
+
+fn default_deferred_max() -> Span {
+    Span(std::time::Duration::from_hours(24))
+}
+
+fn default_deferred_room() -> ByteSize {
+    ByteSize(256 << 20)
 }
 
 fn default_concurrency() -> u32 {
@@ -1043,6 +1069,11 @@ mod tests {
         for v in ["fallback", "@mail.test", "a@b c@d", "a@b>"] {
             assert!(with(v).is_err(), "{v}");
         }
+        let limited = |s: &str| s.replacen("[drain]\n", "[drain]\nrefused_max = \"1GiB\"\n", 1);
+        assert!(
+            DrainFile::parse(&limited(DRAIN)).is_err(),
+            "nowhere for the notices"
+        );
     }
 
     #[test]
