@@ -20,7 +20,20 @@ struct Api {
     account: String,
     /// The relay's spool, to queue messages the drain hasn't acked.
     spool: hopmail_relay::spool::Spool,
+    aliases: hopmail_relay::aliases::Aliases,
     _dir: tempfile::TempDir,
+}
+
+/// Someone else with an account on the same relay.
+struct Other {
+    id: &'static str,
+    cookie: String,
+    /// A `manage` token of theirs.
+    token: String,
+    /// Their JMAP account id.
+    account: String,
+    /// The private half of their account key.
+    key: hopmail_core::seal::Keypair,
 }
 
 async fn api(admin: bool) -> Api {
@@ -86,7 +99,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
         .run(move |s| s.put_session(&digest, &session))
         .await
         .unwrap();
-    let spool = parts.spool.clone();
+    let (spool, aliases) = (parts.spool.clone(), parts.aliases.clone());
     let api = Arc::new(q.api.clone().unwrap());
     let client = TestClient::new(hopmail_relay::api::service(parts, api, None).unwrap());
     Api {
@@ -96,6 +109,7 @@ mta_sts = {{ mode = "enforce", max_age = "1d" }}
         cookie,
         account: hopmail_relay::api::account_id("local:me"),
         spool,
+        aliases,
         _dir: dir,
     }
 }
@@ -788,4 +802,349 @@ async fn signing_out_works_from_the_pages_own_form() {
         .send()
         .await
         .assert_status(StatusCode::UNAUTHORIZED);
+}
+
+impl Api {
+    /// Adds a user with an account key, a session and a `manage` token.
+    async fn other(&self, id: &'static str, admin: bool) -> Other {
+        let user = User {
+            id: id.into(),
+            name: id.trim_start_matches("local:").into(),
+            sealed_target: None,
+            account_public: None,
+            admin,
+            chosen_alias_limit: 10,
+            created_at: 0,
+        };
+        self.aliases.ensure_user(user).await.unwrap();
+        let key = hopmail_core::seal::generate();
+        let account_key = hopmail_relay::model::AccountKey {
+            public: key.recipient.clone(),
+            passphrase: "wrapped".into(),
+            recovery: "wrapped".into(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        self.aliases
+            .store()
+            .put_account_key(id, &account_key)
+            .unwrap();
+        let cookie = hopmail_core::id::random_token();
+        let session = Session {
+            user: id.into(),
+            expires_at: now_ms() + 60_000,
+        };
+        self.aliases
+            .store()
+            .put_session(&token_digest(&cookie), &session)
+            .unwrap();
+        let (_, token) =
+            hopmail_relay::control::issue_token(&self.aliases, id, Scope::Manage, "cli")
+                .await
+                .unwrap();
+        Other {
+            id,
+            cookie,
+            token,
+            account: hopmail_relay::api::account_id(id),
+            key,
+        }
+    }
+
+    /// One JMAP call from a browser session: its name and result.
+    async fn web(&self, cookie: &str, method: &str, args: Value) -> (String, Value) {
+        let r = self
+            .client
+            .post("/jmap/api/")
+            .cookie(SESSION_COOKIE, cookie)
+            .json(&json!({"using": ["urn:ietf:params:jmap:core", "https://www.fastmail.com/dev/maskedemail"], "methodCalls": [[method, args, "0"]]}))
+            .send()
+            .await;
+        r.assert_status(StatusCode::OK);
+        let v = r.json::<Value>()["methodResponses"][0].clone();
+        (v[0].as_str().unwrap().to_owned(), v[1].clone())
+    }
+
+    async fn delegate(
+        &self,
+        method: &str,
+        cookie: &str,
+        owner: &str,
+        delegate: &str,
+    ) -> StatusCode {
+        let path = format!("/api/ui/admin/users/{owner}/delegates/{delegate}");
+        let r = match method {
+            "PUT" => self.client.put(&path),
+            _ => self.client.delete(&path),
+        };
+        r.cookie(SESSION_COOKIE, cookie).send().await.status()
+    }
+}
+
+/// Opens an address sealed to an account key; `None` if it's sealed to another.
+fn open(key: &hopmail_core::seal::Keypair, sealed: &Value) -> Option<String> {
+    use base64::Engine as _;
+    use hopmail_core::secret::ExposeSecret as _;
+    use std::io::Read as _;
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(sealed.as_str().unwrap())
+        .unwrap();
+    let id: age::pq::Identity = key.identity.expose_secret().parse().unwrap();
+    let mut out = String::new();
+    age::Decryptor::new(&sealed[..])
+        .unwrap()
+        .decrypt(std::iter::once(&id as &dyn age::Identity))
+        .ok()?
+        .read_to_string(&mut out)
+        .unwrap();
+    Some(out)
+}
+
+/// Every MaskedEmail method, on an account that isn't the caller's: each must be refused, and
+/// nothing may change.
+fn every_method(account: &str, id: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "MaskedEmail/get",
+            json!({"accountId": account, "ids": null}),
+        ),
+        ("MaskedEmail/query", json!({"accountId": account})),
+        (
+            "MaskedEmail/changes",
+            json!({"accountId": account, "sinceState": "0"}),
+        ),
+        (
+            "MaskedEmail/set",
+            json!({
+                "accountId": account,
+                "create": {"x": {"state": "enabled"}},
+                "update": {id: {"state": "paused"}},
+                "destroy": [id],
+            }),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn nobody_reaches_another_users_aliases() {
+    // The caller is an admin: that alone gives no access to other people's aliases.
+    let a = api(true).await;
+    let (ann, bob) = (
+        a.other("local:ann", false).await,
+        a.other("local:bob", true).await,
+    );
+    let (name, r) = a
+        .web(
+            &ann.cookie,
+            "MaskedEmail/set",
+            json!({"create": {"x": {"state": "enabled"}}}),
+        )
+        .await;
+    assert_eq!(name, "MaskedEmail/set");
+    let id = r["created"]["x"]["id"].as_str().unwrap().to_owned();
+
+    for (method, args) in every_method(&ann.account, &id) {
+        let (name, r) = a.web(&bob.cookie, method, args.clone()).await;
+        assert_eq!(
+            (name.as_str(), &r["type"]),
+            ("error", &json!("accountNotFound"))
+        );
+        let r = a.jmap(&bob.token, json!([[method, args, "0"]])).await;
+        assert_eq!(r[0][1]["type"], "accountNotFound");
+    }
+    // Naming the id in one's own account doesn't reach it either.
+    for (method, args) in every_method(&bob.account, &id) {
+        for r in [
+            a.web(&bob.cookie, method, args.clone()).await.1,
+            a.jmap(&bob.token, json!([[method, args.clone(), "0"]]))
+                .await[0][1]
+                .clone(),
+        ] {
+            for done in ["updated", "destroyed", "created", "list", "ids"] {
+                assert!(!r[done].to_string().contains(&id), "{method} {done}: {r}");
+            }
+        }
+    }
+    let (_, r) = a
+        .web(&bob.cookie, "MaskedEmail/get", json!({"ids": [id]}))
+        .await;
+    assert_eq!((&r["list"], &r["notFound"]), (&json!([]), &json!([id])));
+    let (_, r) = a
+        .web(&ann.cookie, "MaskedEmail/get", json!({"ids": null}))
+        .await;
+    assert_eq!(r["list"].as_array().unwrap().len(), 1);
+    assert_eq!(r["list"][0]["state"], "enabled");
+}
+
+#[tokio::test]
+async fn a_users_state_shows_only_their_own_changes() {
+    let a = api(false).await;
+    let (ann, bob) = (
+        a.other("local:ann", false).await,
+        a.other("local:bob", false).await,
+    );
+    let state = async |cookie: &str| {
+        a.web(cookie, "MaskedEmail/get", json!({"ids": []})).await.1["state"].clone()
+    };
+    let before = state(&bob.cookie).await;
+    let make = json!({"create": {"x": {"state": "enabled"}, "y": {"state": "enabled"}}});
+    a.web(&ann.cookie, "MaskedEmail/set", make.clone()).await;
+    assert_eq!(state(&bob.cookie).await, before);
+    let (_, r) = a.web(&bob.cookie, "MaskedEmail/set", make).await;
+    let n = |v: &Value| v.as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(n(&r["newState"]), n(&before) + 2, "only their own changes");
+    // `changes` still works from it.
+    let (_, r) = a
+        .web(
+            &bob.cookie,
+            "MaskedEmail/changes",
+            json!({"sinceState": before}),
+        )
+        .await;
+    assert_eq!(r["created"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        state(&ann.cookie).await,
+        json!((n(&before) + 2).to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_delegate_manages_only_the_aliases_an_admin_named() {
+    let a = api(true).await;
+    let (ann, bob, eve) = (
+        a.other("local:ann", false).await,
+        a.other("local:bob", true).await,
+        a.other("local:eve", false).await,
+    );
+    let make = json!({"accountId": ann.account, "create": {"x": {"state": "enabled"}}});
+    let (_, r) = a.web(&ann.cookie, "MaskedEmail/set", make.clone()).await;
+    let older = r["created"]["x"]["id"].clone();
+
+    // Only an admin's session names a delegate; not the owner, nor the would-be delegate.
+    for cookie in [&ann.cookie, &eve.cookie] {
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(
+                a.delegate(method, cookie, ann.id, eve.id).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    let put = async |owner, delegate| a.delegate("PUT", &a.cookie, owner, delegate).await;
+    assert_eq!(put(ann.id, "local:nobody").await, StatusCode::NOT_FOUND);
+    assert_eq!(put("local:nobody", bob.id).await, StatusCode::NOT_FOUND);
+    assert_eq!(put(ann.id, ann.id).await, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(put(ann.id, bob.id).await, StatusCode::NO_CONTENT);
+
+    // Bob creates, sees and changes Ann's aliases, reading the address with his own key.
+    let (_, r) = a.web(&bob.cookie, "MaskedEmail/set", make.clone()).await;
+    let made = r["created"]["x"].clone();
+    let get = json!({"accountId": ann.account, "ids": null});
+    let (_, r) = a.web(&bob.cookie, "MaskedEmail/get", get.clone()).await;
+    assert_eq!(r["accountId"], json!(ann.account));
+    let list = r["list"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    let seen = list.iter().find(|x| x["id"] == made["id"]).unwrap();
+    assert_eq!(
+        open(&bob.key, &seen["sealedEmail"]),
+        made["email"].as_str().map(str::to_owned)
+    );
+    assert!(
+        seen.get("hasTarget").is_none(),
+        "his admin rights aren't over her inboxes"
+    );
+    let earlier = list.iter().find(|x| x["id"] == older).unwrap();
+    assert!(
+        earlier["sealedEmail"].is_null(),
+        "made before him, and never sealed to him"
+    );
+    // Ann reads the same alias with hers.
+    let (_, r) = a.web(&ann.cookie, "MaskedEmail/get", get.clone()).await;
+    let hers = r["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == made["id"])
+        .unwrap()
+        .clone();
+    assert!(open(&ann.key, &hers["sealedEmail"]).is_some());
+    assert!(open(&bob.key, &hers["sealedEmail"]).is_none());
+
+    // Not her inboxes, though he's an admin.
+    let update = json!({"accountId": ann.account, "update": {made["id"].as_str().unwrap(): {"target": "bob@mail.internal"}}});
+    let (_, r) = a.web(&bob.cookie, "MaskedEmail/set", update).await;
+    assert_eq!(
+        r["notUpdated"][made["id"].as_str().unwrap()]["type"],
+        "invalidProperties"
+    );
+    // Nor through his API token, nor the other way round, nor for anyone else.
+    for (method, args) in every_method(&ann.account, older.as_str().unwrap()) {
+        let r = a
+            .jmap(&bob.token, json!([[method, args.clone(), "0"]]))
+            .await;
+        assert_eq!(r[0][1]["type"], "accountNotFound");
+        let (_, r) = a.web(&eve.cookie, method, args).await;
+        assert_eq!(r["type"], "accountNotFound");
+    }
+    for (method, args) in every_method(&bob.account, older.as_str().unwrap()) {
+        let (_, r) = a.web(&ann.cookie, method, args).await;
+        assert_eq!(r["type"], "accountNotFound");
+    }
+    let accounts = async |cookie: &str| {
+        let r = a
+            .client
+            .get("/.well-known/jmap")
+            .cookie(SESSION_COOKIE, cookie)
+            .send()
+            .await;
+        r.json::<Value>()["accounts"].as_object().unwrap().len()
+    };
+    assert_eq!(
+        (accounts(&bob.cookie).await, accounts(&ann.cookie).await),
+        (2, 1)
+    );
+
+    // Both see it.
+    let me = async |cookie: &str| {
+        a.client
+            .get("/api/ui/me")
+            .cookie(SESSION_COOKIE, cookie)
+            .send()
+            .await
+            .json::<Value>()
+    };
+    assert_eq!(me(&ann.cookie).await["delegates"], json!(["bob"]));
+    assert_eq!(
+        me(&bob.cookie).await["delegated"][0]["accountId"],
+        json!(ann.account)
+    );
+
+    // Ended: refused from the next call, and his copies are gone even if he's named again.
+    assert_eq!(
+        a.delegate("DELETE", &a.cookie, ann.id, bob.id).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        a.delegate("DELETE", &a.cookie, ann.id, bob.id).await,
+        StatusCode::NOT_FOUND
+    );
+    for (method, args) in every_method(&ann.account, older.as_str().unwrap()) {
+        let (_, r) = a.web(&bob.cookie, method, args).await;
+        assert_eq!(r["type"], "accountNotFound");
+    }
+    assert_eq!(put(ann.id, bob.id).await, StatusCode::NO_CONTENT);
+    let (_, r) = a.web(&bob.cookie, "MaskedEmail/get", get.clone()).await;
+    assert!(
+        r["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["sealedEmail"].is_null())
+    );
+
+    // A removed user's delegations go with them, either way round.
+    assert!(a.aliases.store().delete_user(ann.id).unwrap());
+    assert_eq!(a.aliases.store().delegations().unwrap(), []);
+    let (_, r) = a.web(&bob.cookie, "MaskedEmail/get", get).await;
+    assert_eq!(r["type"], "accountNotFound");
+    a.client.assert_conformance();
 }

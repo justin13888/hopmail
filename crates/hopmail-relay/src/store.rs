@@ -18,7 +18,9 @@ use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition}
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{AccountKey, Alias, Millis, PendingLogin, Queued, Session, Token, User};
+use crate::model::{
+    AccountKey, Alias, Delegation, Millis, PendingLogin, Queued, Session, Token, User,
+};
 
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 /// Directory key (see [`Store::key_of`]) → alias.
@@ -29,6 +31,12 @@ const ALIAS_IDS: TableDefinition<&str, &str> = TableDefinition::new("alias_ids")
 /// insert, so the limit check reads one row: an alias's owner and `chosen` never change, and its
 /// row is never removed.
 const CHOSEN: TableDefinition<&str, u64> = TableDefinition::new("chosen_counts");
+/// Owner → the sequence number of the last change to their aliases: their JMAP `state`. One per
+/// owner, so nobody's state shows how busy anyone else is. An owner without a row starts from
+/// `META`'s `modseq`, the one counter every owner shared before.
+const OWNER_SEQ: TableDefinition<&str, u64> = TableDefinition::new("owner_seq");
+/// `(owner, delegate)` → [`Delegation`].
+const DELEGATES: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("delegates");
 const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
 /// `(user, key id)` → a history key, sealed to the user's account key (see [`crate::history`]).
 const HISTORY_KEYS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("history_keys");
@@ -200,6 +208,8 @@ impl Store {
         tx.open_table(ALIASES)?;
         tx.open_table(ALIAS_IDS)?;
         tx.open_table(CHOSEN)?;
+        tx.open_table(OWNER_SEQ)?;
+        tx.open_table(DELEGATES)?;
         tx.open_table(TOKENS)?;
         tx.open_table(ACCOUNT_KEYS)?;
         tx.open_table(HISTORY_KEYS)?;
@@ -317,7 +327,6 @@ impl Store {
             }
         }
         {
-            let mut seq = next_seq(&tx)?;
             let mut aliases = tx.open_table(ALIASES)?;
             let owned: Vec<(String, Alias)> = aliases
                 .iter()?
@@ -331,11 +340,24 @@ impl Store {
                 .collect();
             for (k, mut a) in owned {
                 a.state = crate::model::AliasState::Deleted;
-                seq += 1;
-                a.modseq = seq;
+                a.modseq = bump_seq(&tx, id)?;
                 aliases.insert(k.as_str(), enc(&a)?.as_slice())?;
             }
-            tx.open_table(META)?.insert("modseq", seq)?;
+        }
+        {
+            let doomed: Vec<(String, String)> = tx
+                .open_table(DELEGATES)?
+                .iter()?
+                .map(|r| {
+                    let (k, _) = r?;
+                    let (owner, delegate) = k.value();
+                    Ok((owner.to_owned(), delegate.to_owned()))
+                })
+                .filter(|r: &Result<_>| r.as_ref().map_or(true, |(o, d)| o == id || d == id))
+                .collect::<Result<_>>()?;
+            for (owner, delegate) in doomed {
+                end_delegation(&tx, &owner, &delegate)?;
+            }
         }
         tx.commit()?;
         Ok(existed)
@@ -560,13 +582,26 @@ impl Store {
                 }
                 chosen.insert(alias.owner.as_str(), held + 1)?;
             }
-            let seq = next_seq(&tx)? + 1;
+            {
+                // A delegation may have ended since the copies were sealed.
+                let delegates = tx.open_table(DELEGATES)?;
+                let owner = alias.owner.as_str();
+                let mut ended = Vec::new();
+                for d in alias.delegate_emails.keys() {
+                    if delegates.get((owner, d.as_str()))?.is_none() {
+                        ended.push(d.clone());
+                    }
+                }
+                for d in ended {
+                    alias.delegate_emails.remove(&d);
+                }
+            }
+            let seq = bump_seq(&tx, &alias.owner)?;
             alias.modseq = seq;
             alias.created_seq = seq;
             t.insert(key.as_str(), enc(alias)?.as_slice())?;
             tx.open_table(ALIAS_IDS)?
                 .insert(alias.id.as_str(), key.as_str())?;
-            tx.open_table(META)?.insert("modseq", seq)?;
         }
         tx.commit()?;
         Ok(Inserted::Yes)
@@ -650,10 +685,8 @@ impl Store {
             if !f(&mut a) {
                 return Ok(Some(a));
             }
-            let seq = next_seq(&tx)? + 1;
-            a.modseq = seq;
+            a.modseq = bump_seq(&tx, &a.owner)?;
             t.insert(key, enc(&a)?.as_slice())?;
-            tx.open_table(META)?.insert("modseq", seq)?;
             a
         };
         tx.commit()?;
@@ -675,10 +708,55 @@ impl Store {
         Ok(out)
     }
 
-    /// The current alias modification sequence: the JMAP `state` string.
-    pub fn modseq(&self) -> Result<u64> {
+    /// The sequence number of the last change to `owner`'s aliases: the JMAP `state` string.
+    pub fn modseq(&self, owner: &str) -> Result<u64> {
         let tx = self.db.begin_read()?;
+        if let Some(v) = tx.open_table(OWNER_SEQ)?.get(owner)? {
+            return Ok(v.value());
+        }
         Ok(tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value()))
+    }
+
+    // --- delegates -----------------------------------------------------------------------------
+
+    /// Lets `d.delegate` manage `d.owner`'s aliases. False, changing nothing, if either user
+    /// doesn't exist, or they're the same one. A delegation that exists stays as it was.
+    pub fn put_delegation(&self, d: &Delegation) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        {
+            let users = tx.open_table(USERS)?;
+            if d.owner == d.delegate
+                || users.get(d.owner.as_str())?.is_none()
+                || users.get(d.delegate.as_str())?.is_none()
+            {
+                return Ok(false);
+            }
+            let mut t = tx.open_table(DELEGATES)?;
+            let key = (d.owner.as_str(), d.delegate.as_str());
+            if t.get(key)?.is_none() {
+                t.insert(key, enc(d)?.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Ends a delegation, and deletes the delegate's copies of the owner's addresses. False if
+    /// there was none.
+    pub fn delete_delegation(&self, owner: &str, delegate: &str) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        let existed = end_delegation(&tx, owner, delegate)?;
+        tx.commit()?;
+        Ok(existed)
+    }
+
+    /// Every delegation.
+    pub fn delegations(&self) -> Result<Vec<Delegation>> {
+        let tx = self.db.begin_read()?;
+        tx.open_table(DELEGATES)?
+            .iter()?
+            .map(|r| dec(r?.1.value()))
+            .collect()
     }
 
     /// Moves `pending` aliases created before `before` to `deleted`. Returns how many.
@@ -698,14 +776,11 @@ impl Store {
                     a.state == crate::model::AliasState::Pending && a.created_at < before
                 })
                 .collect();
-            let mut seq = next_seq(&tx)?;
             for (k, mut a) in stale.iter().cloned() {
-                seq += 1;
                 a.state = crate::model::AliasState::Deleted;
-                a.modseq = seq;
+                a.modseq = bump_seq(&tx, &a.owner)?;
                 t.insert(k.as_str(), enc(&a)?.as_slice())?;
             }
-            tx.open_table(META)?.insert("modseq", seq)?;
             stale.len()
         };
         tx.commit()?;
@@ -1150,8 +1225,35 @@ fn order_key(id: MessageId, q: &Queued) -> (u64, u64) {
     )
 }
 
-fn next_seq(tx: &redb::WriteTransaction) -> Result<u64> {
-    Ok(tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value()))
+/// The next sequence number for a change to one of `owner`'s aliases, recorded as their state.
+fn bump_seq(tx: &redb::WriteTransaction, owner: &str) -> Result<u64> {
+    let shared = tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value());
+    let mut t = tx.open_table(OWNER_SEQ)?;
+    let seq = t.get(owner)?.map_or(shared, |v| v.value()) + 1;
+    t.insert(owner, seq)?;
+    Ok(seq)
+}
+
+/// Removes a delegation and the delegate's copies of the owner's addresses. The owner sees no
+/// change to the aliases themselves, so their state doesn't move.
+fn end_delegation(tx: &redb::WriteTransaction, owner: &str, delegate: &str) -> Result<bool> {
+    let existed = tx
+        .open_table(DELEGATES)?
+        .remove((owner, delegate))?
+        .is_some();
+    let mut t = tx.open_table(ALIASES)?;
+    let mut changed = Vec::new();
+    for r in t.iter()? {
+        let (k, v) = r?;
+        let mut a: Alias = dec(v.value())?;
+        if a.owner == owner && a.delegate_emails.remove(delegate).is_some() {
+            changed.push((k.value().to_owned(), enc(&a)?));
+        }
+    }
+    for (k, v) in changed {
+        t.insert(k.as_str(), v.as_slice())?;
+    }
+    Ok(existed)
 }
 
 fn put<T: Serialize>(
@@ -1201,6 +1303,7 @@ mod tests {
             id: ulid::Ulid::generate().to_string(),
             email: email.into(),
             sealed_email: None,
+            delegate_emails: std::collections::BTreeMap::new(),
             owner: owner.into(),
             class: "direct".into(),
             state: AliasState::Pending,
@@ -1235,7 +1338,7 @@ mod tests {
         );
         // By id, the address isn't known: the directory doesn't hold it.
         assert_eq!(s.alias_by_id(&a.id).unwrap().unwrap().email, "");
-        let before = s.modseq().unwrap();
+        let before = s.modseq("local:me").unwrap();
         let u = s
             .update_alias(&a.email, |a| {
                 a.state = AliasState::Enabled;
@@ -1244,7 +1347,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(u.modseq, before + 1);
-        assert_eq!(s.modseq().unwrap(), before + 1);
+        assert_eq!(s.modseq("local:me").unwrap(), before + 1);
     }
 
     #[test]
@@ -1277,7 +1380,7 @@ mod tests {
             true
         })
         .unwrap();
-        let before = s.modseq().unwrap();
+        let before = s.modseq("local:me").unwrap();
         let map = [
             ("user-old", "user-new"),
             ("target-old", "target-new"),
@@ -1297,7 +1400,11 @@ mod tests {
                 .as_deref(),
             Some("user-new")
         );
-        assert_eq!(s.modseq().unwrap(), before, "re-sealing isn't a change");
+        assert_eq!(
+            s.modseq("local:me").unwrap(),
+            before,
+            "re-sealing isn't a change"
+        );
     }
 
     #[test]

@@ -256,7 +256,8 @@ export interface SealedHistory {
 export interface HistoryRecord {
   seq: number;
   at: string;
-  type: "created" | "changed" | "arrivals";
+  type: "created" | "changed" | "arrivals" | "delegateAdded" | "delegateRemoved";
+  delegate?: string;
   alias?: string;
   email?: string;
   via?: string;

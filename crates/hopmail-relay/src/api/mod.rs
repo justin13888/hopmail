@@ -19,8 +19,9 @@ use sha2::Digest as _;
 use tokio::sync::watch;
 
 use self::principal::{ApiToken, Principal, SessionCookie, Sessions, Tokens};
-use crate::model::Alias;
+use crate::model::{Alias, User};
 use crate::run::Parts;
+use crate::store::StoreError;
 
 kynos::assets! {
     /// The web UI: `web/`, built by `mise run web:build` into `web-dist/` and compiled in.
@@ -41,17 +42,50 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// The JMAP state: the store's change counter.
-    async fn state(&self) -> Result<u64, ()> {
-        self.parts.aliases.store().run(super::store::Store::modseq).await.map_err(|e| {
+    /// The JMAP state of `user`'s aliases.
+    async fn state(&self, user: &str) -> Result<u64, ()> {
+        let user = user.to_owned();
+        self.parts.aliases.store().run(move |s| s.modseq(&user)).await.map_err(|e| {
             tracing::error!(kind = hopmail_core::telemetry::kind::STATE_DB, error = %e, "reading the state counter");
         })
+    }
+
+    /// The users whose aliases `who` may manage besides their own: read afresh for every call, so
+    /// a delegation ends at once. Only for the web UI's session; an API token never reaches
+    /// another user's aliases, whoever its owner is a delegate of.
+    async fn delegated_to(&self, who: &Principal) -> Result<Vec<User>, StoreError> {
+        if !who.session {
+            return Ok(Vec::new());
+        }
+        let delegate = who.user.clone();
+        self.parts
+            .aliases
+            .store()
+            .run(move |s| {
+                let mut owners = Vec::new();
+                for d in s.delegations()? {
+                    if d.delegate == delegate {
+                        owners.extend(s.user(&d.owner)?);
+                    }
+                }
+                Ok(owners)
+            })
+            .await
+    }
+
+    /// A user's display name, or their id if it can't be read.
+    async fn user_name(&self, id: &str) -> String {
+        let key = id.to_owned();
+        let user = self.parts.aliases.store().run(move |s| s.user(&key)).await;
+        user.ok()
+            .flatten()
+            .map_or_else(|| id.to_owned(), |u| u.name)
     }
 
     /// The state and the user's aliases, read together.
     async fn mine(&self, user: &str) -> Result<(u64, Vec<Alias>), jmap::JmapError> {
         let user = user.to_owned();
-        self.parts.aliases.store().run(move |s| Ok((s.modseq()?, s.aliases(Some(&user))?))).await.map_err(|e| {
+        self.parts.aliases.store().run(move |s| Ok((s.modseq(&user)?, s.aliases(Some(&user))?))).await.map_err(|e| {
             tracing::error!(kind = hopmail_core::telemetry::kind::STATE_DB, error = %e, "reading aliases");
             jmap::JmapError::Storage
         })
@@ -106,11 +140,15 @@ async fn jmap_session(
         .parts
         .aliases
         .store()
-        .run(move |s| Ok((s.modseq()?, s.user(&id)?)))
+        .run(move |s| Ok((s.modseq(&id)?, s.user(&id)?)))
+        .await
+        .map_err(|_| jmap::JmapError::Storage)?;
+    let delegated = ctx
+        .delegated_to(&who)
         .await
         .map_err(|_| jmap::JmapError::Storage)?;
     let name = user.map_or_else(|| who.user.clone(), |u| u.name);
-    Ok(Json(jmap::session(&ctx, &who, name, state)))
+    Ok(Json(jmap::session(&ctx, &who, name, &delegated, state)))
 }
 
 /// A JMAP request.
@@ -171,6 +209,8 @@ macro_rules! router {
                 ui::queue_status,
                 ui::list_users,
                 ui::set_chosen_alias_limit,
+                ui::add_delegate,
+                ui::remove_delegate,
                 oidc::login,
                 oidc::callback,
                 oidc::logout,

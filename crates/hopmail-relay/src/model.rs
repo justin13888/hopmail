@@ -58,6 +58,19 @@ pub struct User {
     pub created_at: Millis,
 }
 
+/// An admin's word that one user may manage another's aliases, from the web UI only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// Whose aliases.
+    pub owner: String,
+    /// Who may manage them.
+    pub delegate: String,
+    /// The admin's user id, or `control socket`.
+    pub granted_by: String,
+    /// When.
+    pub granted_at: Millis,
+}
+
 /// A user's account key: an age hybrid (post-quantum) keypair made in their browser. The relay
 /// keeps the public half, which addresses and history are sealed to, and the private half twice
 /// wrapped by the browser: under the passphrase (Argon2id) and under the recovery key. Both
@@ -137,6 +150,10 @@ pub struct Alias {
     /// the address was shown once and is gone.
     #[serde(default)]
     pub sealed_email: Option<String>,
+    /// The address sealed to each delegate's account key, by delegate id: a copy each, for the
+    /// delegates the owner had when the alias was made, removed with the delegation.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub delegate_emails: std::collections::BTreeMap<String, String>,
     /// The owning [`User::id`].
     pub owner: String,
     /// `direct`, `system`, or the name of a configured handoff class.

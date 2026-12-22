@@ -28,6 +28,7 @@ vi.mock("./api", async (original) => {
         hasTarget: false,
         chosenAliases: 1,
         chosenAliasLimit: 5,
+        delegates: [],
         createdAt: "2026-01-01T00:00:00Z",
       },
     ],
@@ -57,6 +58,8 @@ const ME = {
   chosenAliasLimit: 5,
   bitwardenAddy: false,
   publicUrl: "https://mx.example.test",
+  delegates: [],
+  delegated: [],
 };
 
 beforeEach(() => {

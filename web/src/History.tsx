@@ -62,6 +62,18 @@ export function History(props: { me: Me }) {
             <strong>{name(r.alias)}</strong>: {(r.changes ?? []).join(", ")}, by {r.by}
           </>
         );
+      case "delegateAdded":
+        return (
+          <>
+            <strong>{r.delegate}</strong> may now manage your aliases, by {r.by}
+          </>
+        );
+      case "delegateRemoved":
+        return (
+          <>
+            <strong>{r.delegate}</strong> may no longer manage your aliases, by {r.by}
+          </>
+        );
       case "arrivals":
         return (
           <>

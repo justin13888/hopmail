@@ -88,6 +88,70 @@ function ChosenLimit(props: { user: UserInfo; onSaved: () => void }) {
   );
 }
 
+/** Who else may manage a user's aliases, which the admin can change in place. */
+function Delegates(props: { user: UserInfo; users: UserInfo[]; onSaved: () => void }) {
+  const [error, setError] = createSignal("");
+  const nameOf = (id: string) => props.users.find((u) => u.id === id)?.name ?? id;
+  const others = () =>
+    props.users.filter((u) => u.id !== props.user.id && !props.user.delegates.includes(u.id));
+  const change = async (method: "PUT" | "DELETE", delegate: string) => {
+    const init = { params: { path: { id: props.user.id, delegate } } };
+    const path = "/api/ui/admin/users/{id}/delegates/{delegate}";
+    setError("");
+    try {
+      await call<unknown>(method === "PUT" ? api.PUT(path, init) : api.DELETE(path, init));
+      props.onSaved();
+    } catch (err) {
+      setError(String(err instanceof Error ? err.message : err));
+    }
+  };
+  const add = (id: string) => {
+    if (
+      confirm(
+        `Let ${nameOf(id)} see, create and change ${props.user.name}'s aliases? Both will see it.`,
+      )
+    )
+      change("PUT", id);
+  };
+  return (
+    <span class="row">
+      <For each={props.user.delegates}>
+        {(id) => (
+          <span class="tag" title={id}>
+            {nameOf(id)}{" "}
+            <button
+              type="button"
+              class="ghost"
+              aria-label={`Remove ${nameOf(id)}`}
+              onClick={() => change("DELETE", id)}
+            >
+              ×
+            </button>
+          </span>
+        )}
+      </For>
+      <Show when={others().length > 0}>
+        <select
+          aria-label={`Add a delegate for ${props.user.name}`}
+          onChange={(e) => {
+            const id = e.currentTarget.value;
+            e.currentTarget.value = "";
+            if (id) add(id);
+          }}
+        >
+          <option value="" disabled selected>
+            Add…
+          </option>
+          <For each={others()}>{(u) => <option value={u.id}>{u.name}</option>}</For>
+        </select>
+      </Show>
+      <Show when={error()}>
+        <span class="error">{error()}</span>
+      </Show>
+    </span>
+  );
+}
+
 export function Admin() {
   const queue = createMemo(() => call(api.GET("/api/ui/admin/queue")));
   const users = createMemo(() => call(api.GET("/api/ui/admin/users")));
@@ -124,6 +188,7 @@ export function Admin() {
             <th title="Addresses chosen rather than generated, deleted ones included, against the user's limit">
               Chosen
             </th>
+            <th title="Who else may manage this user's aliases">Delegates</th>
             <th>Since</th>
           </tr>
         </thead>
@@ -141,6 +206,9 @@ export function Admin() {
                 <td>{u.hasTarget ? "own (sealed)" : "default"}</td>
                 <td>
                   <ChosenLimit user={u} onSaved={saved} />
+                </td>
+                <td>
+                  <Delegates user={u} users={users()} onSaved={saved} />
                 </td>
                 <td>{new Date(u.createdAt).toLocaleDateString()}</td>
               </tr>

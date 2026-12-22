@@ -34,11 +34,13 @@ vi.mock("./api", async (original) => {
   const real = await original<typeof import("./api")>();
   return {
     ...real,
-    listAliases: async () =>
-      [alias("busy", 42, 3), alias("idle", 7, 0)].map((a) => ({
-        ...a,
-        state: (relay.states[a.id] ?? a.state) as MaskedEmail["state"],
-      })),
+    listAliases: async (account: string) =>
+      (account === "ann" ? [alias("hers", 1, 0)] : [alias("busy", 42, 3), alias("idle", 7, 0)]).map(
+        (a) => ({
+          ...a,
+          state: (relay.states[a.id] ?? a.state) as MaskedEmail["state"],
+        }),
+      ),
     updateAlias: async (_account: string, id: string, patch: { state: string }) => {
       relay.updates += 1;
       if (relay.refuse) throw new Error("refused");
@@ -57,7 +59,14 @@ afterEach(() => {
   relay.updates = 0;
 });
 
-const me = { name: "user", admin: false, hasAccountKey: true, accountId: "a1" } as Me;
+const me = {
+  name: "user",
+  admin: false,
+  hasAccountKey: true,
+  accountId: "a1",
+  delegates: [] as string[],
+  delegated: [],
+} as unknown as Me;
 
 /** The Messages cell of the row whose address is `id@example.test`. */
 async function messages(id: string) {
@@ -113,5 +122,29 @@ describe("changing an alias's state", () => {
     change("busy", "paused");
     await screen.findByText("refused");
     expect(state("busy")).toBe("enabled");
+  });
+});
+
+describe("a delegate", () => {
+  const ann = { accountId: "ann", name: "Ann", hasAccountKey: true, chosenAliasLimit: 10 };
+
+  it("switches to the other person's aliases, and says whose they are", async () => {
+    render(() => <Aliases me={{ ...me, delegated: [ann] }} />);
+    await screen.findByText("busy@example.test");
+    fireEvent.change(screen.getByLabelText("Whose aliases"), { target: { value: "ann" } });
+    await screen.findByText("hers@example.test");
+    expect(screen.queryByText("busy@example.test")).toBeNull();
+    expect(screen.getByText((t) => t.includes("managing"))).toBeTruthy();
+  });
+
+  it("is named to the owner", async () => {
+    render(() => <Aliases me={{ ...me, delegates: ["Bob"] }} />);
+    expect(await screen.findByText((t) => t.startsWith("Bob can also manage"))).toBeTruthy();
+  });
+
+  it("sees no switch without a delegation", async () => {
+    render(() => <Aliases me={me} />);
+    await screen.findByText("busy@example.test");
+    expect(screen.queryByLabelText("Whose aliases")).toBeNull();
   });
 });

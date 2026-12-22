@@ -7,7 +7,7 @@ use base64::Engine as _;
 use hopmail_core::seal::{Meta, Recipients};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Alias, AliasState, Millis, User, now_ms};
+use crate::model::{Alias, AliasState, Delegation, Millis, User, now_ms};
 use crate::store::{Inserted, Store, StoreError};
 
 const WORDS: &str = include_str!("words.txt");
@@ -211,6 +211,13 @@ pub enum AliasError {
     Store(#[from] StoreError),
 }
 
+/// Seals an address to an account key, base64.
+fn seal_address_to(account: &str, email: &str) -> Result<String, AliasError> {
+    let sealed = hopmail_core::seal::seal_to(account, email.as_bytes())
+        .map_err(|e| AliasError::Seal(e.to_string()))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
+}
+
 /// Alias rules, over the store.
 #[derive(Clone, Debug)]
 pub struct Aliases {
@@ -362,6 +369,53 @@ impl Aliases {
         Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
     }
 
+    /// Lets `delegate` manage `owner`'s aliases, on `by`'s word: an admin's user id, or the
+    /// control socket. Callers check that it is an admin's. False if there's no such pair of
+    /// users.
+    pub async fn add_delegate(
+        &self,
+        owner: &str,
+        delegate: &str,
+        by: &str,
+    ) -> Result<bool, AliasError> {
+        let d = Delegation {
+            owner: owner.to_owned(),
+            delegate: delegate.to_owned(),
+            granted_by: by.to_owned(),
+            granted_at: now_ms(),
+        };
+        let added = self.store.run(move |s| s.put_delegation(&d)).await?;
+        if added {
+            tracing::info!(owner, delegate, by, "delegate added");
+            let event = crate::history::Event::DelegateAdded {
+                delegate: delegate.to_owned(),
+                by: by.to_owned(),
+            };
+            self.history.record(owner, event).await;
+        }
+        Ok(added)
+    }
+
+    /// Ends `delegate`'s access to `owner`'s aliases, at once. False if there was none.
+    pub async fn remove_delegate(
+        &self,
+        owner: &str,
+        delegate: &str,
+        by: &str,
+    ) -> Result<bool, AliasError> {
+        let (o, d) = (owner.to_owned(), delegate.to_owned());
+        let removed = self.store.run(move |s| s.delete_delegation(&o, &d)).await?;
+        if removed {
+            tracing::info!(owner, delegate, by, "delegate removed");
+            let event = crate::history::Event::DelegateRemoved {
+                delegate: delegate.to_owned(),
+                by: by.to_owned(),
+            };
+            self.history.record(owner, event).await;
+        }
+        Ok(removed)
+    }
+
     /// Creates an alias owned by `owner`.
     pub async fn create(&self, owner: &str, req: NewAlias) -> Result<Alias, AliasError> {
         let class = req.class.unwrap_or_else(|| "direct".into());
@@ -378,9 +432,20 @@ impl Aliases {
         let extra_sealed_targets: Vec<String> = sealed_targets.collect();
         let explicit = req.email.is_some();
         let o = owner.to_owned();
-        let account = self
+        let (account, delegates) = self
             .store
-            .run(move |s| Ok(s.user(&o)?.and_then(|u| u.account_public)))
+            .run(move |s| {
+                let account = s.user(&o)?.and_then(|u| u.account_public);
+                let mut delegates = Vec::new();
+                for d in s.delegations()? {
+                    if d.owner == o
+                        && let Some(k) = s.user(&d.delegate)?.and_then(|u| u.account_public)
+                    {
+                        delegates.push((d.delegate, k));
+                    }
+                }
+                Ok((account, delegates))
+            })
             .await?;
         if req.require_account_key && account.is_none() {
             return Err(AliasError::Refused(
@@ -414,18 +479,18 @@ impl Aliases {
                 };
                 generate_address(&domain)
             };
-            let sealed_email = match &account {
-                Some(k) => Some(
-                    base64::engine::general_purpose::STANDARD.encode(
-                        hopmail_core::seal::seal_to(k, email.as_bytes())
-                            .map_err(|e| AliasError::Seal(e.to_string()))?,
-                    ),
-                ),
-                None => None,
-            };
+            let sealed_email = account
+                .as_ref()
+                .map(|k| seal_address_to(k, &email))
+                .transpose()?;
+            let delegate_emails = delegates
+                .iter()
+                .map(|(id, k)| Ok((id.clone(), seal_address_to(k, &email)?)))
+                .collect::<Result<_, AliasError>>()?;
             let mut alias = Alias {
                 id: ulid::Ulid::generate().to_string(),
                 sealed_email,
+                delegate_emails,
                 email,
                 owner: owner.to_owned(),
                 class: class.clone(),
@@ -600,9 +665,7 @@ impl Aliases {
                 "that isn't this alias's address".into(),
             ));
         }
-        let sealed = hopmail_core::seal::seal_to(&account, email.as_bytes())
-            .map_err(|e| AliasError::Seal(e.to_string()))?;
-        Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
+        seal_address_to(&account, &email)
     }
 
     /// Records an accepted message: `pending` becomes `enabled`, the count and time move.
@@ -691,6 +754,7 @@ pub fn resolve(
                     id: "system".into(),
                     email: rcpt.clone(),
                     sealed_email: None,
+                    delegate_emails: std::collections::BTreeMap::new(),
                     owner: String::new(),
                     class: "system".into(),
                     state: AliasState::Enabled,

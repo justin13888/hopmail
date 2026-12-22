@@ -83,7 +83,9 @@ There is no catch-all and no subaddressing. An address exists only if it's in th
 - **Owner and target:** every alias belongs to a user. Mail goes to the alias's own target, else its owner's, else `default_target`. An admin can give an alias up to 8 inboxes, each getting every message: they're sealed apart and delivered, retried and recorded apart, so one that refuses never costs another its copy. Targets are sealed to `seal.recipients` (the drain's key and the recovery key) when set, like notes: the relay passes them on but can't read them back, and the API shows only whether there is one. The original recipient travels inside the seal and arrives as `X-Hopmail-Original-To`.
 - **Note:** `forDomain`, `description` and `url` say what the alias is for, and `tag` labels it for filing. They're sealed to `seal.recipients` when written, so the relay never stores them readable; the drain adds `forDomain` as `X-Hopmail-Alias-For` and `tag` as `X-Hopmail-Tag` (match it in Sieve: `header :is "X-Hopmail-Tag" "shopping"`).
 
-Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-relay user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the spool and all users in the web UI.
+Users come from OpenID Connect sign-in (`oidc:<subject>`), or from `hopmail-relay user add` (`local:<name>`). Admins are the members of `oidc.admin_group`, or users added with `--admin`; they see the spool and all users in the web UI, but not other people's aliases.
+
+**Delegates:** a person sees and changes only their own aliases, and so does each of their API tokens. To help someone with theirs, an admin names a delegate, in the web UI or with `hopmail-relay user delegate add OWNER DELEGATE`. The delegate then switches to that person's aliases in the web UI, to create them and change their state, note and limits; not to their inboxes, tokens, account key or history, and never through an API token. Both people see the delegation in the web UI. Every change is logged and recorded in the owner's history with the delegate's name. The delegate sees the addresses made from then on, each sealed to their own account key as well. Removing the delegation takes effect on their next request and deletes those copies.
 
 ### Alias APIs
 
@@ -107,7 +109,7 @@ The OpenAPI 3.1 document is [`openapi/public.openapi.json`](openapi/public.opena
 
 ### Web UI
 
-Set `api.web_ui = true` and configure `api.oidc` to serve a small UI at `/` (78 KB of script gzipped, compiled into the binary): your aliases with search, state changes and creation; your API tokens and the Bitwarden settings; your account key; and for admins, the spool's fill and the users.
+Set `api.web_ui = true` and configure `api.oidc` to serve a small UI at `/` (78 KB of script gzipped, compiled into the binary): your aliases with search, state changes and creation; your API tokens and the Bitwarden settings; your account key; and for admins, the spool's fill, the users and their delegates.
 
 The relay keeps an alias's address only sealed to its owner's **account key**, a post-quantum age key the browser makes and unlocks with a passphrase, or with a recovery key shown once. The relay can't open it and can't reset it. The web UI creates aliases only once you have the key. API tokens (a password manager, a JMAP client) may create them without one, since the client keeps the address it gets back; such aliases keep no address on the relay until you type it back in the web UI once you have the key. API clients get `sealedEmail` rather than `email` for existing aliases. The same key opens your **history**: each alias's creation (how, with which token, for which site), its changes, and hourly counts of the mail it accepted with their DMARC results, for the last `history_days` active days. The relay writes it sealed, keeping each day's key only in memory. Sign-in is OpenID Connect with PKCE, handled by the server: the browser holds only an HttpOnly, `SameSite=Strict` session cookie. Register `{public_url}/auth/callback` as the redirect URI.
 
@@ -398,6 +400,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `hopmail-relay user add\|list\|remove` | Users (`--target`, `--admin`, `--no-admin`). `add` on an existing name updates it: `--target` re-seals its target, and the admin flag changes only with `--admin` or `--no-admin` |
 | `hopmail-relay user set-target ID TARGET\|--clear` | Set or clear any user's own target by id, `oidc:` users included; sign-in never overwrites it |
 | `hopmail-relay user set-limit ID N` | How many addresses a user may choose, deleted ones included (new users get `chosen_alias_limit`) |
+| `hopmail-relay user delegate add\|remove OWNER DELEGATE`, `user delegate list` | Let one user manage another's aliases in the web UI, or end it |
 | `hopmail-relay alias add\|list\|set` | Aliases; `set` changes state, by id or address. `list` shows ids, not addresses: the relay keeps those sealed to their owner |
 | `hopmail-relay alias set-target ALIAS INBOX…\|--clear` | Give an alias its own inboxes instead of its owner's target, each getting every message (`alias add --target`, repeatable, does it at creation) |
 | `hopmail-relay token create\|list\|revoke` | API tokens |

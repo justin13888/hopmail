@@ -12,8 +12,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
 use crate::aliases::{AliasPatch, Aliases, NewAlias};
-use crate::model::{Alias, AliasState, Scope, Token, User, now_ms};
+use crate::model::{Alias, AliasState, Delegation, Scope, Token, User, now_ms};
 use crate::spool::Spool;
+use crate::store::Store;
 
 /// A request on the control socket.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,6 +45,25 @@ pub enum Request {
         id: String,
         /// The new limit. Below what they hold, it only stops new choices.
         limit: u32,
+    },
+    /// Lets one user manage another's aliases in the web UI.
+    DelegateAdd {
+        /// Whose aliases (user id).
+        user: String,
+        /// Who may manage them (user id).
+        delegate: String,
+    },
+    /// Ends a delegate's access.
+    DelegateRemove {
+        /// Whose aliases (user id).
+        user: String,
+        /// Who managed them (user id).
+        delegate: String,
+    },
+    /// Every delegation, optionally only one owner's.
+    DelegateList {
+        /// Whose aliases (user id).
+        user: Option<String>,
     },
     /// Every user.
     UserList,
@@ -116,6 +136,8 @@ pub enum Response {
     Ok,
     /// Users.
     Users(Vec<User>),
+    /// Delegations.
+    Delegations(Vec<Delegation>),
     /// Tokens.
     Tokens(Vec<Token>),
     /// A new token: its record and the secret, shown once.
@@ -291,8 +313,35 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 Err(e) => err(&e),
             }
         }
+        Request::DelegateAdd { user, delegate } => {
+            match aliases
+                .add_delegate(&user, &delegate, "control socket")
+                .await
+            {
+                Ok(true) => Response::Ok,
+                Ok(false) => Response::Error("no such pair of different users".into()),
+                Err(e) => err(&e),
+            }
+        }
+        Request::DelegateRemove { user, delegate } => {
+            match aliases
+                .remove_delegate(&user, &delegate, "control socket")
+                .await
+            {
+                Ok(true) => Response::Ok,
+                Ok(false) => Response::Error("no such delegate".into()),
+                Err(e) => err(&e),
+            }
+        }
+        Request::DelegateList { user } => store.run(Store::delegations).await.map_or_else(
+            |e| err(&e),
+            |v| {
+                let mine = |d: &Delegation| user.as_ref().is_none_or(|u| *u == d.owner);
+                Response::Delegations(v.into_iter().filter(mine).collect())
+            },
+        ),
         Request::UserList => store
-            .run(super::store::Store::users)
+            .run(Store::users)
             .await
             .map_or_else(|e| err(&e), Response::Users),
         Request::UserRemove { id } => match store.run(move |s| s.delete_user(&id)).await {

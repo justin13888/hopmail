@@ -37,13 +37,21 @@ A session thief can't read sealed addresses, but can replace both wrappings with
 
 ### Cross-site requests without CSRF tokens
 
-Cookie-authenticated requests are refused unless `Sec-Fetch-Site` is `same-origin` or `none` and `Origin`, when present, is exactly `public_url`'s origin. Every browser that supports `SameSite=Strict` sends Fetch Metadata, so the header check is the primary defence and the cookie attribute the backstop. A request carrying neither header (an old browser, or not a browser) passes this check, and then has no cookie to send cross-site anyway. Bearer tokens aren't affected: browsers don't attach them on their own.
+Cookie-authenticated requests are refused unless `Sec-Fetch-Site` is `same-origin` or `none` and `Origin`, when present, is exactly `public_url`'s origin. The exception is `Origin: null` with `Sec-Fetch-Site: same-origin`, which is what a browser sends with the UI's own sign-out form under `Referrer-Policy: no-referrer`; a sandboxed frame's `null` comes marked `cross-site`. Every browser that supports `SameSite=Strict` sends Fetch Metadata, so the header check is the primary defence and the cookie attribute the backstop. A request carrying neither header (an old browser, or not a browser) passes this check, and then has no cookie to send cross-site anyway. Bearer tokens aren't affected: browsers don't attach them on their own.
 
 The UI is served with a same-origin Content Security Policy and `X-Frame-Options: DENY`.
 
 ### API tokens
 
 `hmc_` (create) and `hmm_` (manage) followed by 256 random bits; only the SHA-256 is stored, and comparison is by that digest. Tokens never carry admin rights: administration needs a signed-in admin or the control socket.
+
+### Who may touch an alias
+
+An alias belongs to one user, and every API call names whose aliases it's about. The account must be the caller's own, or, for a web session only, one an admin made them a delegate of. That is looked up again for every method call, so ending a delegation ends the access, and an account that isn't the caller's is refused with the same `accountNotFound` whether it exists or not. Being an admin gives no access to other people's aliases, but an admin can name themself a delegate: that is logged, shown to the owner, and recorded in the owner's history if they have an account key.
+
+A delegate can't touch the owner's inboxes (even as an admin), tokens, account key or history. Each address made during the delegation is sealed to the delegate's account key too, as a separate copy that is deleted with the delegation; what the delegate read or wrote down before that can't be taken back.
+
+Each owner has their own change counter (JMAP `state`), so it doesn't show how busy anyone else's aliases are.
 
 ### Local and private surfaces
 

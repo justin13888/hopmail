@@ -119,12 +119,40 @@ enum UserCmd {
         /// The new limit. One below what they already hold only stops new choices.
         limit: u32,
     },
+    /// Let one user manage another's aliases in the web UI, or end it. Recorded in the owner's
+    /// history and the log.
+    #[command(subcommand)]
+    Delegate(DelegateCmd),
     /// List users.
     List,
     /// Remove a user with their tokens and aliases.
     Remove {
         /// User id, e.g. `local:me`.
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DelegateCmd {
+    /// Let DELEGATE manage USER's aliases. Not their tokens, account key, history or inboxes.
+    Add {
+        /// Whose aliases: a user id, e.g. `oidc:<subject>` as `user list` shows it.
+        user: String,
+        /// Who may manage them: a user id.
+        delegate: String,
+    },
+    /// End DELEGATE's access, at once.
+    Remove {
+        /// Whose aliases: a user id.
+        user: String,
+        /// Who managed them: a user id.
+        delegate: String,
+    },
+    /// List delegates.
+    List {
+        /// Only this user's.
+        #[arg(long)]
+        user: Option<String>,
     },
 }
 
@@ -258,6 +286,13 @@ fn user_request(c: UserCmd) -> Request {
         },
         UserCmd::SetTarget { id, target, .. } => Request::UserSetTarget { id, target },
         UserCmd::SetLimit { id, limit } => Request::UserSetLimit { id, limit },
+        UserCmd::Delegate(DelegateCmd::Add { user, delegate }) => {
+            Request::DelegateAdd { user, delegate }
+        }
+        UserCmd::Delegate(DelegateCmd::Remove { user, delegate }) => {
+            Request::DelegateRemove { user, delegate }
+        }
+        UserCmd::Delegate(DelegateCmd::List { user }) => Request::DelegateList { user },
         UserCmd::List => Request::UserList,
         UserCmd::Remove { id } => Request::UserRemove { id },
     }
@@ -340,6 +375,7 @@ fn control(config: &Path, req: &Request) -> Result<(), String> {
         Response::Ok => {}
         Response::Error(e) => return Err(e),
         Response::Users(v) => lines(v.iter().map(json).collect()),
+        Response::Delegations(v) => lines(v.iter().map(json).collect()),
         Response::Tokens(v) => lines(v.iter().map(json).collect()),
         Response::Aliases(v) => lines(v.iter().map(json).collect()),
         Response::NewToken { token, secret } => {

@@ -38,7 +38,10 @@ function when(iso: string | null): string {
 }
 
 export function Aliases(props: { me: Me }) {
-  const account = () => props.me.accountId;
+  // Whose aliases are shown: the user's own, or those of someone they're a delegate of.
+  const [picked, setPicked] = createSignal("");
+  const other = createMemo(() => props.me.delegated.find((d) => d.accountId === picked()));
+  const account = () => other()?.accountId ?? props.me.accountId;
   // Optimistic: a state change shows at once, and the refresh after it brings the server's answer.
   const [aliases, setAliases] = createOptimistic(() => listAliases(account()));
   const [filter, setFilter] = createSignal<AliasState | "all">("all");
@@ -137,11 +140,47 @@ export function Aliases(props: { me: Me }) {
         <h2>Aliases</h2>
         <CreateAlias
           me={props.me}
+          owner={other() ?? props.me}
           chosen={aliases().filter((a) => a.chosen).length}
           onCreate={created}
         />
       </div>
+      <Show when={props.me.delegated.length > 0}>
+        <label class="row">
+          Whose
+          <select
+            aria-label="Whose aliases"
+            onChange={(e) => {
+              setError("");
+              setPicked(e.currentTarget.value);
+            }}
+          >
+            <option value="">Yours</option>
+            <For each={props.me.delegated}>
+              {(d) => <option value={d.accountId}>{d.name}</option>}
+            </For>
+          </select>
+        </label>
+      </Show>
+      <Show when={!other() && props.me.delegates.length > 0}>
+        <p class="muted small">
+          {props.me.delegates.join(", ")} can also manage your aliases. Ask an admin to change that.
+        </p>
+      </Show>
+      <Show when={other()}>
+        {(o) => (
+          <p class="card notice small">
+            You're managing {o().name}'s aliases. Each change is recorded in their history with your
+            name. You see the addresses made since you were given access.
+          </p>
+        )}
+      </Show>
       <Switch>
+        <Match when={other() && !other()?.hasAccountKey}>
+          <p class="card notice small">
+            {other()?.name} has to set up their account key before an alias can be made here.
+          </p>
+        </Match>
         <Match when={!props.me.hasAccountKey}>
           <p class="card notice small">
             <a href="#account">Set up your account key</a> before creating an alias: addresses are
@@ -204,12 +243,18 @@ export function Aliases(props: { me: Me }) {
                             title={
                               a.sealedEmail
                                 ? "Sealed to your account key: unlock to see it"
-                                : "Made before your account key, so not kept"
+                                : other()
+                                  ? "Made before you were given access, or before your account key"
+                                  : "Made before your account key, so not kept"
                             }
                           >
-                            {a.sealedEmail ? "sealed address" : "address not kept"}
+                            {a.sealedEmail
+                              ? "sealed address"
+                              : other()
+                                ? "address not shared"
+                                : "address not kept"}
                           </span>
-                          <Show when={!a.sealedEmail && props.me.hasAccountKey}>
+                          <Show when={!a.sealedEmail && !other() && props.me.hasAccountKey}>
                             {" "}
                             <button
                               type="button"
@@ -290,14 +335,20 @@ export function Aliases(props: { me: Me }) {
 }
 
 /**
- * `chosen` counts the user's chosen addresses, deleted ones included: the relay holds them to
- * `me.chosenAliasLimit`, and deleted addresses are never given out again.
+ * `owner` is whose alias it will be: the user, or someone they're a delegate of. `chosen` counts
+ * the owner's chosen addresses, deleted ones included: the relay holds them to
+ * `owner.chosenAliasLimit`, and deleted addresses are never given out again.
  */
-function CreateAlias(props: { me: Me; chosen: number; onCreate: (a: MaskedEmail) => void }) {
+function CreateAlias(props: {
+  me: Me;
+  owner: Pick<Me, "accountId" | "hasAccountKey" | "chosenAliasLimit">;
+  chosen: number;
+  onCreate: (a: MaskedEmail) => void;
+}) {
   const [open, setOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
-  const atLimit = () => props.chosen >= props.me.chosenAliasLimit;
+  const atLimit = () => props.chosen >= props.owner.chosenAliasLimit;
 
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -315,7 +366,7 @@ function CreateAlias(props: { me: Me; chosen: number; onCreate: (a: MaskedEmail)
     setBusy(true);
     setError("");
     try {
-      props.onCreate(await createAlias(props.me.accountId, fields));
+      props.onCreate(await createAlias(props.owner.accountId, fields));
       setOpen(false);
     } catch (err) {
       setError(String(err instanceof Error ? err.message : err));
@@ -331,8 +382,8 @@ function CreateAlias(props: { me: Me; chosen: number; onCreate: (a: MaskedEmail)
         <button
           type="button"
           class="primary"
-          disabled={!props.me.hasAccountKey}
-          title={props.me.hasAccountKey ? undefined : "Set up your account key first"}
+          disabled={!props.owner.hasAccountKey}
+          title={props.owner.hasAccountKey ? undefined : "An account key is needed first"}
           onClick={() => setOpen(true)}
         >
           New alias
@@ -357,9 +408,9 @@ function CreateAlias(props: { me: Me; chosen: number; onCreate: (a: MaskedEmail)
           </select>
         </label>
         <p class="muted small">
-          You've chosen {props.chosen} of {props.me.chosenAliasLimit} addresses you may choose.
-          Deleted ones count, since nobody can take their address again, you included. Generated
-          addresses don't count.
+          {props.chosen} of {props.owner.chosenAliasLimit} addresses that may be chosen are taken.
+          Deleted ones count, since nobody can take their address again, their owner included.
+          Generated addresses don't count.
         </p>
         <Show when={props.me.classes.length > 0}>
           <label>

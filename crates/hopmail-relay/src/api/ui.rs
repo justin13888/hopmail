@@ -65,6 +65,24 @@ pub struct Me {
     /// How many addresses the user may choose rather than have generated, deleted ones
     /// included. MaskedEmail objects say which are `chosen`.
     pub chosen_alias_limit: u32,
+    /// Who else may manage the user's aliases, by display name. An admin decides.
+    pub delegates: Vec<String>,
+    /// The users whose aliases this one may manage.
+    pub delegated: Vec<DelegatedAccount>,
+}
+
+/// Another user's aliases, which the signed-in user may manage.
+#[derive(Debug, Schema, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedAccount {
+    /// The JMAP account id for MaskedEmail calls.
+    pub account_id: String,
+    /// The owner's display name.
+    pub name: String,
+    /// The owner has an account key, without which the web UI creates no aliases.
+    pub has_account_key: bool,
+    /// How many addresses may be chosen for the owner rather than generated.
+    pub chosen_alias_limit: u32,
 }
 
 /// The account key: an age hybrid keypair made in the browser. The relay keeps the public half
@@ -203,6 +221,8 @@ pub struct UserInfo {
     pub chosen_alias_limit: u32,
     /// How many they've chosen, deleted ones included.
     pub chosen_aliases: u64,
+    /// User ids of those who may manage this user's aliases.
+    pub delegates: Vec<String>,
     /// RFC 3339.
     pub created_at: String,
 }
@@ -222,8 +242,27 @@ pub struct UserPath {
     pub id: String,
 }
 
-fn user_info(u: crate::model::User, chosen: u64) -> UserInfo {
+/// A user and one of their delegates.
+#[derive(Debug, Schema, PathParams, Deserialize)]
+pub struct DelegatePath {
+    /// Whose aliases: a user id.
+    pub id: String,
+    /// Who may manage them: a user id.
+    pub delegate: String,
+}
+
+/// `delegations` may hold other owners' too.
+fn user_info(
+    u: crate::model::User,
+    chosen: u64,
+    delegations: &[crate::model::Delegation],
+) -> UserInfo {
     UserInfo {
+        delegates: delegations
+            .iter()
+            .filter(|d| d.owner == u.id)
+            .map(|d| d.delegate.clone())
+            .collect(),
         id: u.id,
         name: u.name,
         admin: u.admin,
@@ -252,14 +291,23 @@ pub(super) async fn me(
 ) -> Result<Json<Me>, UiError> {
     let who = who.into_inner();
     let id = who.user.clone();
-    let user = ctx
+    let (user, delegates) = ctx
         .parts
         .aliases
         .store()
-        .run(move |s| s.user(&id))
+        .run(move |s| {
+            let mut delegates = Vec::new();
+            for d in s.delegations()? {
+                if d.owner == id {
+                    delegates.extend(s.user(&d.delegate)?.map(|u| u.name));
+                }
+            }
+            Ok((s.user(&id)?, delegates))
+        })
         .await
-        .map_err(|e| storage(&e))?
-        .ok_or(UiError::NotFound)?;
+        .map_err(|e| storage(&e))?;
+    let user = user.ok_or(UiError::NotFound)?;
+    let delegated = ctx.delegated_to(&who).await.map_err(|e| storage(&e))?;
     Ok(Json(Me {
         account_id: super::account_id(&user.id),
         id: user.id,
@@ -277,6 +325,16 @@ pub(super) async fn me(
         public_url: ctx.api.public_url.clone(),
         has_account_key: user.account_public.is_some(),
         chosen_alias_limit: user.chosen_alias_limit,
+        delegates,
+        delegated: delegated
+            .into_iter()
+            .map(|u| DelegatedAccount {
+                account_id: super::account_id(&u.id),
+                name: u.name,
+                has_account_key: u.account_public.is_some(),
+                chosen_alias_limit: u.chosen_alias_limit,
+            })
+            .collect(),
     }))
 }
 
@@ -518,11 +576,11 @@ pub(super) async fn list_users(
     if !who.into_inner().admin {
         return Err(UiError::NotAdmin);
     }
-    let (users, chosen) = ctx
+    let (users, chosen, delegations) = ctx
         .parts
         .aliases
         .store()
-        .run(|s| Ok((s.users()?, s.chosen_counts()?)))
+        .run(|s| Ok((s.users()?, s.chosen_counts()?, s.delegations()?)))
         .await
         .map_err(|e| storage(&e))?;
     Ok(Json(
@@ -530,7 +588,7 @@ pub(super) async fn list_users(
             .into_iter()
             .map(|u| {
                 let n = chosen.get(&u.id).copied().unwrap_or(0);
-                user_info(u, n)
+                user_info(u, n, &delegations)
             })
             .collect(),
     ))
@@ -551,7 +609,7 @@ pub(super) async fn set_chosen_alias_limit(
         return Err(UiError::NotAdmin);
     }
     let limit = req.limit;
-    let (user, chosen) = ctx
+    let (user, chosen, delegations) = ctx
         .parts
         .aliases
         .store()
@@ -561,11 +619,70 @@ pub(super) async fn set_chosen_alias_limit(
                 Some(u) => s.chosen_count(&u.id)?,
                 None => 0,
             };
-            Ok((u, n))
+            Ok((u, n, s.delegations()?))
         })
         .await
         .map_err(|e| storage(&e))?;
     let user = user.ok_or(UiError::NotFound)?;
     tracing::info!(user = %user.id, limit, "chosen-address limit set from the web UI");
-    Ok(Json(user_info(user, chosen)))
+    Ok(Json(user_info(user, chosen, &delegations)))
+}
+
+/// Lets a user manage another's aliases. Admins only.
+#[kynos::put(
+    "/api/ui/admin/users/{id}/delegates/{delegate}",
+    operation_id = "addDelegate"
+)]
+pub(super) async fn add_delegate(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+    Path(p): Path<DelegatePath>,
+) -> Result<NoContent, UiError> {
+    let who = who.into_inner();
+    if !who.admin {
+        return Err(UiError::NotAdmin);
+    }
+    if p.id == p.delegate {
+        return Err(UiError::Invalid(
+            "a user can't be their own delegate".into(),
+        ));
+    }
+    let added = ctx
+        .parts
+        .aliases
+        .add_delegate(&p.id, &p.delegate, &who.user)
+        .await
+        .map_err(|e| storage(&e))?;
+    if added {
+        Ok(NoContent)
+    } else {
+        Err(UiError::NotFound)
+    }
+}
+
+/// Ends a delegate's access, at once. Admins only.
+#[kynos::delete(
+    "/api/ui/admin/users/{id}/delegates/{delegate}",
+    operation_id = "removeDelegate"
+)]
+pub(super) async fn remove_delegate(
+    who: Auth<SessionCookie>,
+    Inject(ctx): Inject<Ctx>,
+    Path(p): Path<DelegatePath>,
+) -> Result<NoContent, UiError> {
+    let who = who.into_inner();
+    if !who.admin {
+        return Err(UiError::NotAdmin);
+    }
+    let removed = ctx
+        .parts
+        .aliases
+        .remove_delegate(&p.id, &p.delegate, &who.user)
+        .await
+        .map_err(|e| storage(&e))?;
+    if removed {
+        Ok(NoContent)
+    } else {
+        Err(UiError::NotFound)
+    }
 }

@@ -12,6 +12,8 @@
 //!   token's name), and its note: the site, page, description and tag the relay seals to the
 //!   drain at the same moment.
 //! - `changed`: state, limits or note changed, and by which credential.
+//! - `delegateAdded`, `delegateRemoved`: an admin let another user manage these aliases, or
+//!   ended it. What a delegate does is recorded as `created` and `changed`, with `by` naming them.
 //! - `arrivals`: per alias, messages and bytes accepted and their DMARC results, counted in
 //!   memory and written once an hour, so the disk shows at most one row per user per hour. A
 //!   crash loses the uncounted hour, never mail.
@@ -72,6 +74,22 @@ pub enum Event {
         by: String,
         /// What changed, e.g. `state: paused`.
         changes: Vec<String>,
+    },
+    /// An admin let another user manage these aliases.
+    #[serde(rename_all = "camelCase")]
+    DelegateAdded {
+        /// The delegate's user id.
+        delegate: String,
+        /// The admin's user id, or `control socket`.
+        by: String,
+    },
+    /// A delegate's access ended.
+    #[serde(rename_all = "camelCase")]
+    DelegateRemoved {
+        /// The delegate's user id.
+        delegate: String,
+        /// The admin's user id, or `control socket`.
+        by: String,
     },
     /// Messages accepted since `from`.
     #[serde(rename_all = "camelCase")]
