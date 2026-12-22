@@ -385,11 +385,15 @@ impl Custody {
         done_key(id, recipient)
     }
 
-    /// Records that `recipient` of `id` has it.
-    pub fn mark_delivered(&self, id: &str, recipient: &str) -> Result<()> {
+    /// Records that each of `recipients` of `id` has it, together.
+    pub fn mark_delivered(&self, id: &str, recipients: &[impl AsRef<str>]) -> Result<()> {
         let tx = self.db.begin_write()?;
-        tx.open_table(DONE)?
-            .insert(done_key(id, recipient).as_str(), ())?;
+        {
+            let mut t = tx.open_table(DONE)?;
+            for r in recipients {
+                t.insert(done_key(id, r.as_ref()).as_str(), ())?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -474,7 +478,7 @@ mod tests {
         c.receive("01B", seq(2), b"sealed-b").await.unwrap();
         assert_eq!(c.usage().unwrap().messages, 2);
 
-        c.mark_delivered("01A", "a@x\0b@y").unwrap();
+        c.mark_delivered("01A", &["a@x\0b@y"]).unwrap();
         let done = c.delivered("01A").unwrap();
         assert!(done.contains(&Custody::recipient_key("01A", "a@x\0b@y")));
         assert!(c.delivered("01B").unwrap().is_empty());

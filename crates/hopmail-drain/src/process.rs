@@ -282,7 +282,7 @@ impl Processor {
             error!(kind = kind::OPEN, sealed_id = %meta.id, "the sealed message's id isn't the one it was offered under; it stays in custody");
             return Handled::Unopenable("id mismatch".into());
         }
-        let already = {
+        let mut already = {
             let (c, id) = (custody.clone(), id.to_owned());
             match tokio::task::spawn_blocking(move || c.delivered(&id)).await {
                 Ok(Ok(d)) => d,
@@ -305,9 +305,19 @@ impl Processor {
                 }
             };
             let who = format!("{}\0{}", r.original, target);
-            if already.contains(&Custody::recipient_key(id, &who)) {
+            let who_key = Custody::recipient_key(id, &who);
+            if already.contains(&who_key) {
                 continue;
             }
+            // The fallback mailbox's own copy for this recipient, whether as its fallback or as
+            // one of its inboxes: one is enough.
+            let fallback = self
+                .fallback
+                .as_ref()
+                .map(|f| format!("{}\0{f}", r.original));
+            let has_fallback = fallback
+                .as_ref()
+                .is_some_and(|f| already.contains(&Custody::recipient_key(id, f)));
             let headers = self.headers(meta, &r.original, r.note.as_deref(), r.state == "disabled");
             let outcome = self
                 .downstream
@@ -315,6 +325,18 @@ impl Processor {
                 .await;
             let rcpt = self.hash.address(&r.original);
             let (outcome, result) = match outcome {
+                Outcome::PermFail(_) if has_fallback => {
+                    info!(
+                        rcpt,
+                        "downstream refused a recipient for good; the fallback mailbox already has this message for it"
+                    );
+                    let reply = Reply {
+                        code: 250,
+                        enhanced: "2.0.0".into(),
+                        text: "already in the fallback mailbox".into(),
+                    };
+                    (Outcome::Delivered(reply), "fallback")
+                }
                 Outcome::PermFail(refusal) => match self
                     .fall_back(meta, &target, &refusal, &headers, &opened.message, &rcpt)
                     .await
@@ -335,9 +357,14 @@ impl Processor {
                     );
                     hopmail_core::crash::point("drain.delivered");
                     inc(&self.metrics.deliveries, &[("result", result)]);
+                    let mut done = vec![who];
+                    if result == "fallback" {
+                        done.extend(fallback);
+                    }
+                    already.extend(done.iter().map(|w| Custody::recipient_key(id, w)));
                     let (c, id2) = (custody.clone(), id.to_owned());
                     let marked =
-                        tokio::task::spawn_blocking(move || c.mark_delivered(&id2, &who)).await;
+                        tokio::task::spawn_blocking(move || c.mark_delivered(&id2, &done)).await;
                     if !matches!(marked, Ok(Ok(()))) {
                         // Delivered, but not recorded: the next attempt delivers it again.
                         self.metrics.error(kind::SPOOL_IO);
@@ -553,7 +580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fallback_that_refuses_too_leaves_the_message_in_custody() {
+    async fn a_fallback_that_is_the_refused_mailbox_itself_is_skipped() {
         let (handled, _, _, done, metrics) = deliver_with(
             "550 5.1.1 <me@mail.internal> unknown\r\n",
             Some("ME@mail.internal"),
