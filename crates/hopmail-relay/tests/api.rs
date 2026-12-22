@@ -755,3 +755,37 @@ async fn an_address_shown_once_is_kept_once_typed_back() {
         .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
     a.client.assert_conformance();
 }
+
+#[tokio::test]
+async fn signing_out_works_from_the_pages_own_form() {
+    let a = api(false).await;
+    // A form POST under `Referrer-Policy: no-referrer` carries `Origin: null`. Only the
+    // browser's own word that it's same-origin lets it through.
+    for site in [None, Some("cross-site"), Some("same-site"), Some("none")] {
+        let mut r = a
+            .client
+            .post("/auth/logout")
+            .cookie(SESSION_COOKIE, &a.cookie)
+            .header("origin", "null");
+        if let Some(s) = site {
+            r = r.header("sec-fetch-site", s);
+        }
+        r.send().await.assert_status(StatusCode::FORBIDDEN);
+    }
+    a.me().await;
+    let r = a
+        .client
+        .post("/auth/logout")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .header("origin", "null")
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await;
+    r.assert_status(StatusCode::SEE_OTHER);
+    a.client
+        .get("/api/ui/me")
+        .cookie(SESSION_COOKIE, &a.cookie)
+        .send()
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+}
