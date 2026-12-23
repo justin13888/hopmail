@@ -569,6 +569,9 @@ impl Session {
                         if done {
                             phase = Phase::Command;
                             self.end_of_data().await;
+                            if self.disconnect {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -582,6 +585,9 @@ impl Session {
                             phase = Phase::Command;
                             if last {
                                 self.end_of_data().await;
+                                if self.disconnect {
+                                    break;
+                                }
                             } else {
                                 let size = self.body.as_ref().map_or(0, |b| b.size);
                                 reply(
@@ -1107,6 +1113,7 @@ impl Session {
             return;
         };
         if chunk.is_empty() || body.oversize || body.bare_eol || body.io_error.is_some() {
+            body.last = chunk.last().copied().unwrap_or(body.last);
             body.size += chunk.len() as u64;
             body.oversize |= body.size > max;
             return;
@@ -1182,14 +1189,11 @@ impl Session {
         let fail = |s: &mut Self, code, enh, text, reason| {
             s.refuse("data", code, enh, text, reason);
         };
-        if let Some(e) = &body.io_error {
+        // smtp-proto also ends DATA at `<CR><LF>.<CR><CR><LF>`, which leaves a CR behind.
+        if body.bare_eol || body.last == b'\r' {
             draft.abort().await;
-            self.ctx.metrics.error(kind::SPOOL_IO);
-            tracing::error!(kind = kind::SPOOL_IO, error = %e, "writing the sealed message failed");
-            return fail(self, 451, "4.3.0", "Temporary local problem", "spool");
-        }
-        if body.bare_eol {
-            draft.abort().await;
+            // What follows may be part of the same message, for a server that ends it elsewhere.
+            self.disconnect = true;
             return fail(
                 self,
                 550,
@@ -1197,6 +1201,12 @@ impl Session {
                 "Bare CR or LF in message; use CRLF line endings",
                 "bare_eol",
             );
+        }
+        if let Some(e) = &body.io_error {
+            draft.abort().await;
+            self.ctx.metrics.error(kind::SPOOL_IO);
+            tracing::error!(kind = kind::SPOOL_IO, error = %e, "writing the sealed message failed");
+            return fail(self, 451, "4.3.0", "Temporary local problem", "spool");
         }
         if body.oversize {
             draft.abort().await;
