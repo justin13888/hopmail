@@ -5,6 +5,12 @@ All notable changes to hopmail are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and hopmail adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.6](https://github.com/justin13888/hopmail/compare/v0.1.0-alpha.5...v0.1.0-alpha.6) - 2026-12-23
+
+### Fixed
+
+- *(smtp)* Only <CR><LF>.<CR><LF> ends a message
+
 ## [0.1.0-alpha.5](https://github.com/justin13888/hopmail/compare/v0.1.0-alpha.4...v0.1.0-alpha.5) - 2026-12-22
 
 ### Fixed
