@@ -503,8 +503,8 @@ user-login = "mdecimus"
 user-name = "Maurus Decimus"
 
 [[publisher.mail-parser]]
-version = "1.0.3"
-when = "2026-11-29"
+version = "1.0.6"
+when = "2026-12-15"
 user-id = 136999
 user-login = "mdecimus"
 user-name = "Maurus Decimus"

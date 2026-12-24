@@ -135,7 +135,7 @@ Each check runs at the earliest stage that has its information.
 | RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source ([`max_unknown_recipients`](#configuration)) | `250`, `450`, `452`, `550`, `421` |
 | DATA | Line endings (bare CR or LF refused and the session closed, against [SMTP smuggling](https://www.postfix.org/smtp-smuggling.html)); size; SPF, DKIM, DMARC and ARC; handoff authentication; spool limits | `250`, `451`, `452`, `550`, `552` |
 
-DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`); every other result goes inside the seal for downstream, in the `Authentication-Results` header: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
+DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`). Every From line before the body counts, and From must name exactly one valid author domain ([RFC 9989](https://www.rfc-editor.org/rfc/rfc9989.html)): several authors of one domain are fine, and a bounce may have only a name there. Every other result goes inside the seal for downstream, in the `Authentication-Results` header: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
 
 ## Queue limits
 
@@ -299,7 +299,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
 | `seal.none` | `false` | Store plaintext instead |
 | `auth.resolver` | `system` | DNS for SPF/DKIM/DMARC/ARC: `system`, `cloudflare`, `google`, `quad9` |
-| `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject` |
+| `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject`, and for a From without exactly one valid author domain |
 
 **`[relay.limits]`**
 

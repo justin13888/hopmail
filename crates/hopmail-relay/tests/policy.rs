@@ -624,6 +624,44 @@ async fn dmarc_reject_is_enforced() {
 }
 
 #[tokio::test]
+async fn a_from_without_one_domain_is_refused() {
+    let q = start(
+        "",
+        Offline {
+            from_unusable: true,
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("550 5.7.1"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
+#[tokio::test]
+async fn a_from_line_nobody_judged_is_refused() {
+    let q = start(
+        "",
+        Offline {
+            from_lines_differ: true,
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("550 5.7.1"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+    let labels = vec![
+        ("stage", "data".to_owned()),
+        ("code", "550".to_owned()),
+        ("reason", "from_lines".to_owned()),
+    ];
+    assert_eq!(q.metrics.refusals.get(&labels).map_or(0, |c| c.get()), 1);
+}
+
+#[tokio::test]
 async fn full_queue_says_try_later() {
     let q = start(
         "[relay.limits]\nmax_messages = 2\nhigh_water = 0.5\nlow_water = 0.25",

@@ -1272,6 +1272,7 @@ dependencies = [
  "hopmail-core",
  "kynos",
  "mail-auth",
+ "mail-parser",
  "prometheus-client",
  "quinn",
  "rand 0.10.4",
@@ -1989,9 +1990,9 @@ dependencies = [
 
 [[package]]
 name = "mail-parser"
-version = "1.0.3"
+version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94566d105248e1623dd2310333c897389d3c3fdef8f1339f3f6fcf7b3cc14774"
+checksum = "6379255df2007202a5aa9999f2fccbff6d74607e04a5692d708eda01c366a1c7"
 dependencies = [
  "encodify",
  "encoding_rs",

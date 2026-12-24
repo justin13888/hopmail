@@ -1190,6 +1190,21 @@ impl Session {
                 "dmarc",
             );
         }
+        let from_refused = if verdict.from_lines_differ {
+            Some("from_lines")
+        } else {
+            verdict.from_unusable.then_some("from_domain")
+        };
+        if let Some(reason) = from_refused.filter(|_| self.ctx.cfg.auth.enforce_dmarc_reject) {
+            draft.abort().await;
+            return fail(
+                self,
+                550,
+                "5.7.1",
+                "From must name exactly one valid author domain",
+                reason,
+            );
+        }
         let mut handoff = None;
         if let Some(class) = tx.class.as_deref().filter(|c| *c != "direct") {
             if let Some(dkim_domain) = &tx.needs_dkim {

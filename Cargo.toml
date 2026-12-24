@@ -39,6 +39,7 @@ kynos = { version = "0.6.2", default-features = false, features = [
   "cookie",
   "assets",
 ] }
+mail-parser = { version = "1.0.6", default-features = false }
 mail-auth = { version = "0.16", default-features = false, features = ["aws-lc-rs", "dns-hickory", "arc"] }
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
