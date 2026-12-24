@@ -5,6 +5,15 @@ All notable changes to hopmail are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and hopmail adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.2.1](https://github.com/justin13888/hopmail/compare/v0.1.0-alpha.2...v0.1.0-alpha.2.1) - 2026-12-23
+
+0.1.0-alpha.2 with two fixes, for relays that can't move to a newer database yet. The first is in 0.1.0-alpha.6 too; the second comes to the main line with 0.1.0-alpha.7.
+
+### Fixed
+
+- *(smtp)* Only `<CR><LF>.<CR><LF>` ends a message
+- *(relay)* Every From line before the body counts, and From must name exactly one valid author domain (RFC 9989), or the message gets `550`. Several authors of one domain are fine, and a bounce may have only a name there. `auth.enforce_dmarc_reject = false` turns this off too
+
 ## [0.1.0-alpha.2](https://github.com/justin13888/hopmail/compare/v0.1.0-alpha.1...v0.1.0-alpha.2) - 2026-12-11
 
 ### Added
