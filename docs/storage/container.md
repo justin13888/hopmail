@@ -46,7 +46,7 @@ To read only part of a body, it opens the segments the metadata is in, the last 
 
 `u32 metadata length ‖ metadata ‖ body ‖ zero padding`. Metadata is deterministic CBOR, [defined here](schema.md); unknown keys are kept and ignored. The body's length is in the metadata. Padding that isn't zero, or is more or less than the rule below gives, is an error.
 
-With *L* the bytes before the padding, they are padded to max(3952, Padmé(*L*)), which makes the smallest file 4096 bytes. Padmé rounds *L* up to a multiple of 2^(*E* − *S*), where *E* = ⌊log₂ *L*⌋ and *S* = ⌊log₂ *E*⌋ + 1.
+With *L* the bytes before the padding, they are padded to 3952 if *L* is at most 3952, otherwise to Padmé(*L*). That makes the smallest file 4096 bytes. Padmé rounds *L* up to a multiple of 2^(*E* − *S*), where *E* = ⌊log₂ *L*⌋ and *S* = ⌊log₂ *E*⌋ + 1.
 
 The body is one zstd frame, or stored as it is where that isn't smaller or is smaller than 1⁄1024, and always in a keyring or recovery file ([KEY.6](keys.md#invariants)). A reader needs to allow no more than:
 
