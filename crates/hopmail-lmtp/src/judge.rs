@@ -132,26 +132,30 @@ impl Message<'_> {
         self.parsed.root.as_ref().map_or(&[], |root| &root.headers)
     }
 
-    /// What a field says. A parser that died says nothing, so nothing from a field that isn't blank
-    /// is no answer: the message waits, and whatever depends on the field isn't decided without it.
-    async fn text(&self, header: &Header) -> Result<String, Reply> {
+    /// What a field says, which may be nothing. If the parser died, the message waits, and whatever
+    /// depends on the field isn't decided without it. `None` if trying again wouldn't help either.
+    async fn text(&self, header: &Header) -> Result<Option<String>, Reply> {
         let raw = self.bytes.slice(header.value);
-        let blank = raw.trim_ascii().is_empty();
-        let text = match self.parser.header(HeaderForm::Text, raw).await {
-            HeaderValue::Text(text) => text.trim().to_owned(),
-            _ => String::new(),
+        let problem = match self.parser.header(HeaderForm::Text, raw).await {
+            HeaderValue::Text(text) => return Ok(Some(text.trim().to_owned())),
+            HeaderValue::Failed(problem) => Some(problem),
+            _ => None,
         };
-        if text.is_empty() && !blank {
-            tracing::warn!(kind = kind::PARSE, "a header field couldn't be read");
-            return Err(Reply::TRY_LATER);
+        tracing::warn!(
+            kind = kind::PARSE,
+            ?problem,
+            "a header field couldn't be read"
+        );
+        match problem {
+            Some(Problem::Crashed) => Err(Reply::TRY_LATER),
+            _ => Ok(None),
         }
-        Ok(text)
     }
 
-    /// The topmost field of this name.
+    /// What the topmost field of this name says.
     async fn text_of(&self, name: &str) -> Result<Option<String>, Reply> {
         match self.headers().iter().find(|h| is(h, name)) {
-            Some(header) => self.text(header).await.map(Some),
+            Some(header) => self.text(header).await,
             None => Ok(None),
         }
     }
@@ -162,7 +166,11 @@ impl Message<'_> {
         let edge = edge.to_ascii_lowercase();
         let mut own = 0;
         for header in self.headers().iter().filter(|h| is(h, RESULTS)) {
-            let text = self.text(header).await?.to_ascii_lowercase();
+            // One that can't be read may be the planted one.
+            let Some(text) = self.text(header).await? else {
+                return Ok(false);
+            };
+            let text = text.to_ascii_lowercase();
             if text
                 .split(';')
                 .next()
@@ -194,7 +202,10 @@ impl Message<'_> {
             return Ok(false);
         }
         match below.find(|h| !own(h)) {
-            Some(h) if is(h, JUNK_HEADER) => Ok(self.text(h).await?.eq_ignore_ascii_case("yes")),
+            Some(h) if is(h, JUNK_HEADER) => {
+                let text = self.text(h).await?;
+                Ok(text.is_some_and(|text| text.eq_ignore_ascii_case("yes")))
+            }
             _ => Ok(false),
         }
     }

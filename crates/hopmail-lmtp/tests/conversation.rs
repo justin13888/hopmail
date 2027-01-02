@@ -115,6 +115,8 @@ impl EdgeChecks for Store {
 struct Dying {
     /// What a parse comes to, instead of the truth.
     outcome: Option<Outcome>,
+    /// What it says of that header value, instead of having died.
+    problem: Option<Problem>,
     /// The start of the header value it dies of.
     header: Arc<Mutex<Option<&'static str>>>,
 }
@@ -144,7 +146,7 @@ impl Parser for Dying {
     async fn header(&self, form: HeaderForm, raw: Plaintext) -> HeaderValue {
         let fatal = *self.header.lock().unwrap();
         if fatal.is_some_and(|start| raw.trim_ascii().starts_with(start.as_bytes())) {
-            return HeaderValue::Text(String::new());
+            return HeaderValue::Failed(self.problem.unwrap_or(Problem::Crashed));
         }
         FakeParser.header(form, raw).await
     }
@@ -801,6 +803,48 @@ async fn a_test_message_waits_if_the_parser_dies_of_a_field() {
     assert!(office.store.edge_check(&edge).await.unwrap().passed());
 }
 
+/// What the real parser finds nothing in, though it isn't blank.
+const EMPTY: [&str; 2] = ["=?utf-8?Q??=", "\u{1}"];
+
+/// INB.25: a field that was read and says nothing is an answer.
+#[tokio::test]
+async fn a_message_with_an_empty_field_is_stored_while_a_check_waits() {
+    let office = Office::new(settings(), Arc::new(MessageReader::new())).await;
+    let edge = EdgeName(MX.to_owned());
+    for empty in EMPTY {
+        let token = office.store.start_edge_check(&edge).await.unwrap();
+        // Anybody's, in place of the token.
+        let message = format!("{CHECK_HEADER}: {empty}\r\n{HELLO}");
+        office.deliver(MX, &message).await;
+        let check = office.store.edge_check(&edge).await.unwrap();
+        assert!(matches!(check, EdgeCheck::Waiting { .. }), "{check:?}");
+
+        // The test message itself, with nothing planted.
+        let (_, rest) = test_message(MX, &token);
+        let message = format!("Authentication-Results: {empty}\r\n{rest}");
+        office.deliver(MX, &message).await;
+        let check = office.store.edge_check(&edge).await.unwrap();
+        assert!(check.passed(), "{empty:?}: {check:?}");
+    }
+}
+
+/// INB.25: reading it again wouldn't help, and it may be the planted result.
+#[tokio::test]
+async fn a_test_message_with_a_field_past_a_limit_passes_no_edge() {
+    let parser = Dying {
+        problem: Some(Problem::Limit),
+        ..Dying::default()
+    };
+    let office = Office::new(settings(), Arc::new(parser.clone())).await;
+    let edge = EdgeName(MX.to_owned());
+    let token = office.store.start_edge_check(&edge).await.unwrap();
+    let (planted, rest) = test_message(MX, &token);
+    *parser.header.lock().unwrap() = Some(MX);
+    office.deliver(MX, &format!("{planted}{rest}")).await;
+    let check = office.store.edge_check(&edge).await.unwrap();
+    assert!(matches!(check, EdgeCheck::Failed { .. }), "{check:?}");
+}
+
 /// INB.25: what wasn't read may hold the planted result.
 #[tokio::test]
 async fn a_test_message_read_in_part_passes_no_edge() {
@@ -883,6 +927,17 @@ async fn only_the_drain_marks_junk() {
         // Except at the very top of its message, where nothing tells the two apart.
         let top = format!("{unmarked}X-Spam-Flag: YES\r\nReceived: by eve id y; now\r\n{HELLO}");
         assert!(office.is_junk(DRAIN, &top).await);
+    }
+}
+
+/// INB.31: a mark that says nothing isn't the drain's, and doesn't hold the message up.
+#[tokio::test]
+async fn a_message_with_an_empty_mark_is_stored() {
+    let office = Office::new(settings(), Arc::new(MessageReader::new())).await;
+    for empty in EMPTY {
+        let marked = MARKED.replace("X-Spam-Flag: YES", &format!("X-Spam-Flag: {empty}"));
+        let message = format!("{marked}{HELLO}");
+        assert!(!office.is_junk(DRAIN, &message).await, "{empty:?}");
     }
 }
 
