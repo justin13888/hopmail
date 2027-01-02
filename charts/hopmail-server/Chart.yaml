@@ -1,0 +1,12 @@
+apiVersion: v2
+name: hopmail-server
+description: Mail on files that outlive the software, over IMAP and JMAP. An alpha; nobody's only copy belongs in it.
+type: application
+# Both set from the release tag by .github/workflows/release.yml.
+version: 0.1.0-alpha.1
+appVersion: 0.1.0-alpha.1
+home: https://github.com/hopmail/hopmail
+sources:
+  - https://github.com/hopmail/hopmail
+keywords: [mail, imap, jmap, lmtp, encryption]
+kubeVersion: ">=1.29.0-0"

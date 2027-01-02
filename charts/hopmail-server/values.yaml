@@ -1,0 +1,135 @@
+# hopmail-server: one pod that holds the mail and serves it. There's no `replicas`: two stores never
+# run on one volume, so the old pod ends before a new one starts.
+# The first start needs a person: docs/operate/deploy-server.md in the repository.
+
+image:
+  repository: ghcr.io/hopmail/hopmail-server
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Set to pin the exact image, e.g. sha256:…; takes precedence over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# server.toml, verbatim. See examples/server.toml in the repository for every key, with these paths:
+#   volume = "/var/lib/hopmail"
+#   root_key = "/etc/hopmail/keys/root.key"
+#   tls = { cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+#   service_ca = "/etc/hopmail/service-ca/ca.crt"
+# Leave `control` at its default. Each `listen` must use the port given in `ports` below.
+config: ""
+
+# Logging verbosity on top of `log.level`: e.g. ["-v"] for debug.
+args: []
+
+# Secrets that exist already. The chart makes none, and no key belongs in these values.
+secrets:
+  # Required. Its key `root.key` is what `hopmail-server root-key` wrote. At /etc/hopmail/keys.
+  rootKey: ""
+  # The certificate for `hostname`: keys `tls.crt` and `tls.key`. At /etc/hopmail/tls.
+  tls: ""
+  # The CAs of whoever delivers by LMTP: key `ca.crt`. At /etc/hopmail/service-ca. Its other keys
+  # aren't mounted.
+  serviceCa: ""
+
+# The mail. ReadWriteOnce, and a local filesystem on a block device: not NFS, SMB or CephFS. The
+# chart's own claim stays when the release is uninstalled, and is taken up again by a release of the
+# same name. Deleting the namespace deletes it all the same: use a class that retains volumes.
+persistence:
+  # A claim that's there already, instead of the chart's own. `size` and `storageClassName` don't
+  # apply to it.
+  existingClaim: ""
+  # Can be raised later where the storage class allows it, never lowered.
+  size: 50Gi
+  # Empty: the cluster's default class. Can't be changed afterwards.
+  storageClassName: ""
+
+# Ports the config listens on inside the pod, by name. Set one to null where the config doesn't have
+# that front end.
+ports:
+  imap: 10993
+  jmap: 10443
+  lmtp: 10024
+  metrics: 9092
+
+# For clients: imap at 993 and jmap at 443. TLS ends in hopmail, so whatever is in front of it has to
+# pass TLS through untouched.
+service:
+  type: ClusterIP
+  clusterIP: ""
+  annotations: {}
+  loadBalancerClass: ""
+  # Where the type isn't ClusterIP.
+  externalTrafficPolicy: Local
+
+# For the cluster alone: lmtp at 24, and metrics. Its name ends in `-internal`.
+internalService:
+  clusterIP: ""
+  annotations: {}
+
+# The ops listener (`telemetry.listen`): probes and /metrics. Without probes a rollout doesn't wait
+# for the server to be ready, and clients reach it before it is.
+probes:
+  enabled: true
+  port: metrics
+
+# More files, such as a certificate for `lmtp.tls`. Never a directory that holds the root key.
+volumes: []
+volumeMounts: []
+
+env: []
+
+# A starting point, not a measurement of yours: the index of all mail is held in memory, and each
+# message being read may take `max_message_size` several times over.
+resources:
+  requests: {cpu: 100m, memory: 512Mi}
+  limits: {memory: 2Gi}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  # The kubelet gives the volume to this group and adds group read and write. The group is the pod's
+  # own, so nothing else gains access.
+  fsGroup: 65532
+  # Not file by file at every start, which takes long with much mail.
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile: {type: RuntimeDefault}
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+
+podAnnotations: {}
+podLabels: {}
+# The node needs Landlock (Linux 5.13 or newer), a synchronised clock, and no swap.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Allow only the listed traffic in, and nothing out. `from` entries are NetworkPolicy peers. For imap
+# and jmap an empty list allows any source; for lmtp and metrics it allows none.
+networkPolicy:
+  enabled: false
+  ingress:
+    imap: []
+    jmap: []
+    # The drain, and any other peer. For example:
+    #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mail}}
+    #     podSelector: {matchLabels: {app.kubernetes.io/name: hopmail-drain}}
+    lmtp: []
+    # Prometheus. The kubelet's probes aren't affected.
+    metrics: []
+
+# For the Prometheus Operator, whose CRDs the cluster must have. With `networkPolicy.enabled`, list
+# Prometheus in `networkPolicy.ingress.metrics` too, or HopmailServerDown fires while mail is served.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+prometheusRule:
+  enabled: false
+  labels: {}
+  # Certificates are renewed well before this. The server itself warns from 14 days on.
+  certificateDays: 7

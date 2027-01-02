@@ -1,0 +1,102 @@
+# hopmail-server with Flux. docs/operate/deploy-server.md says what has to be there first, and what
+# has to be done by hand after. Set the version, and everything under example.org.
+#
+# Three Secrets in the same namespace, encrypted in Git with SOPS or the like:
+#   hopmail-root-key    root.key          what `hopmail-server root-key` wrote
+#   hopmail-tls         tls.crt, tls.key  the certificate for `hostname`, for example cert-manager's
+#   hopmail-service-ca  ca.crt            the CAs of whoever delivers by LMTP
+---
+# `prune: disabled` here too: Flux deleting the namespace would delete the claim in it, whatever the
+# claim says. If the namespace is declared elsewhere, put the annotation there and drop this.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mail
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+---
+# The mail. Not part of the release, and not deleted when it leaves Git. Deleting the namespace by
+# hand still deletes it, so give it a class whose reclaimPolicy is Retain.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hopmail-mail
+  namespace: mail
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  accessModes: [ReadWriteOnce]
+  # storageClassName: <a class with reclaimPolicy Retain, on block devices>
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: hopmail-server
+  namespace: mail
+spec:
+  interval: 1h
+  url: oci://ghcr.io/hopmail/charts/hopmail-server
+  ref:
+    tag: "<version>" # exact: these are pre-releases
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: hopmail
+  namespace: mail
+spec:
+  interval: 1h
+  chartRef:
+    kind: OCIRepository
+    name: hopmail-server
+  # The server isn't ready until a person has made its volume, so nothing waits for it, and nothing
+  # is uninstalled or rolled back because of it. `Ready` on this release therefore doesn't mean that
+  # mail is served: the pod's own readiness does.
+  install:
+    disableWait: true
+    remediation:
+      retries: 0
+      remediateLastFailure: false
+  upgrade:
+    disableWait: true
+    remediation:
+      retries: 0
+      remediateLastFailure: false
+  values:
+    secrets:
+      rootKey: hopmail-root-key
+      tls: hopmail-tls
+      serviceCa: hopmail-service-ca
+    persistence:
+      existingClaim: hopmail-mail
+    config: |
+      [telemetry]
+      listen = "[::]:9092"
+
+      [server]
+      hostname = "mail.example.org"
+      domains = ["example.org"]
+      volume = "/var/lib/hopmail"
+      root_key = "/etc/hopmail/keys/root.key"
+      tls = { cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+      service_ca = "/etc/hopmail/service-ca/ca.crt"
+
+      [server.imap]
+      listen = "[::]:10993"
+
+      [server.jmap]
+      listen = "[::]:10443"
+
+      [server.lmtp]
+      listen = "[::]:10024"
+
+      # Who may deliver, by the name in its certificate. The drain's is the relay's `hostname`.
+      [[server.lmtp.peer]]
+      name = "mx.example.org"
+      role = "drain"

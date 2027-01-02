@@ -28,7 +28,9 @@ flowchart LR
 | **OPS.4** | Containers run without root, capabilities, shell or a writable root filesystem; hosts without swap | |
 | **OPS.5** | The clock is synchronised. Hardened hosts use NTS | Certificates, tokens and DKIM all depend on it |
 
-| Workload | Shape |
+**Today** one pod holds everything, and the old one ends before the new one starts: [the chart](deploy-server.md#the-chart) does that, and no other shape is safe. The picture and the two workloads below are where it's going.
+
+| Workload, not there yet | Shape |
 | --- | --- |
 | Front ends | A Deployment, two replicas or more, spread over nodes, with time to drain long connections |
 | Store | A Deployment of one with surge 1 and unavailable 0, required to land on the node the old one is on; volume `ReadWriteOnce`, not `ReadWriteOncePod`. A StatefulSet stops the old pod first, so it can't [hand over](../architecture/upgrades.md) |
@@ -78,7 +80,7 @@ curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1:10443 --user "ada@exam
 | --- | --- |
 | Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/hopmail/hopmail/releases). Check one: `gh attestation verify <file> --repo hopmail/hopmail` |
 | Images, multi-arch | `ghcr.io/hopmail/hopmail-relay:<version>`, `ghcr.io/hopmail/hopmail-drain:<version>`. The server's is [on its own page](deploy-server.md) |
-| Charts | `oci://ghcr.io/hopmail/charts/hopmail-relay`, `…/hopmail-drain` |
+| Charts | `oci://ghcr.io/hopmail/charts/hopmail-relay`, `…/hopmail-drain`, [`…/hopmail-server`](deploy-server.md#the-chart) |
 | Up to 0.1.0-alpha.6 | Images and charts are under `ghcr.io/justin13888` instead |
 | Source | `cargo install hopmail-relay --locked`, `cargo install hopmail-drain --locked` |
 

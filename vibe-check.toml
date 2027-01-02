@@ -110,7 +110,7 @@ command = ["mise", "exec", "--locked", "pkl", "--", "scripts/references.sh", "--
 
 [[repo.command]]
 name = "chart"
-description = "Both Helm charts lint, and what they render fits the Kubernetes schemas"
+description = "The Helm charts and the Flux example lint, fit the Kubernetes schemas, and keep the mail"
 command = ["mise", "exec", "--locked", "helm", "kubeconform", "--", "scripts/chart.sh", "check"]
 
 # rust.semver compares with the merge base; this compares with what users have.

@@ -1,0 +1,19 @@
+{{- if not .Values.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "hopmail.claim" . }}
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+  annotations:
+    # It outlives the release: uninstalling, or switching to `existingClaim`, leaves the mail.
+    helm.sh/resource-policy: keep
+spec:
+  # A claim of its own rather than the StatefulSet's, so that another kind of workload can take it up.
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}
