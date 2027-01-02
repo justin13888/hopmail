@@ -599,6 +599,18 @@ fn a_journal_that_went_on_past_such_a_checkpoint_opens_without_it() {
             let expected = ["1.seg", "2.seg", "3.seg", "10.ckp"].map(|name| path(0, name));
             assert_eq!(names, expected);
             assert!(replaced.iter().all(|r| r.since == 9), "{what:?}, {next}");
+
+            // Deleting those stopped before it, so that nothing shows it went back anymore.
+            for copy in 0..2 {
+                for name in ALL {
+                    made.disk.delete(&path(copy, name));
+                }
+                assert!(made.disk.files().contains_key(&path(copy, "4.seg")));
+            }
+            let replaced = journal.replaced().unwrap();
+            let found: Vec<_> = replaced.iter().map(|r| (&r.paths, r.since)).collect();
+            let paths = [0, 1].map(|copy| path(copy, "10.ckp")).to_vec();
+            assert_eq!(found, [(&paths, 9)], "{what:?}, {next}");
         }
     }
 }
