@@ -42,7 +42,7 @@ stateDiagram-v2
 | **REV.9** | If a grant is replaced on use, the new one is stored before anything else happens | Losing it would suspend an innocent person |
 | **REV.10** | `suspend` works with the provider down, and neither a later "yes" nor signing in lifts it, only an administrator | It's the emergency brake |
 | **REV.11** | A connection opened with a token closes after 1 hour, and at once when the grant is refused. Without a grant to check, it closes when the token expires. Not a setting ([DEC.26](../decisions.md)) | Checking only at the start makes 5 minutes mean days; IMAP can't sign in again on an open connection |
-| **REV.12** | Push goes only to accounts whose grant is live. Without a grant, none is sent | A subscription has no token to expire |
+| **REV.12** | An account with a provider gets push only while its grant is live; without a grant, none is sent. A local account gets it until it's suspended | A subscription has no token to expire |
 
 > [!WARNING]
 > Whoever can cut hopmail off from the provider buys 24 hours for app passwords already made. The first failure alerts; `suspend` ends it.
