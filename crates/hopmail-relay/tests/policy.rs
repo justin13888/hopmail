@@ -419,6 +419,25 @@ async fn bare_lf_is_refused_and_nothing_is_kept() {
     assert_eq!(q.spool.usage().messages, 0);
 }
 
+/// The network may bring the last line end in two parts.
+#[tokio::test]
+async fn a_message_whose_last_line_end_comes_in_two_parts_is_accepted() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    c.w.as_ref().set_nodelay(true).unwrap();
+    assert!(c.cmd("MAIL FROM:<a@shop.test>").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("250"));
+    assert!(c.cmd("DATA").await.starts_with("354"));
+    c.w.write_all(MSG).await.unwrap();
+    c.w.write_all(b"\r\n.\r").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.w.write_all(b"\n").await.unwrap();
+    let r = c.reply().await;
+    assert!(r.starts_with("250 2.0.0"), "{r}");
+    assert_eq!(&*spooled(&q).message, [MSG, b"\r\n"].concat());
+    assert!(c.cmd("NOOP").await.starts_with("250"));
+}
+
 /// Endings that some servers take for the end of a message, each followed by a second message in
 /// the same write, as SMTP smuggling sends it. Only `<CR><LF>.<CR><LF>` may end one, so the whole
 /// is one message with a bare CR or LF: refused once, and the session closed.
