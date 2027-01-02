@@ -357,7 +357,7 @@ async fn a_request_needs_no_room_among_files() {
     let setup = Setup::new().await;
     let front = &setup.jmap.0;
     let share = front.load.share(setup.desk.ada.account, &front.limits);
-    let _all = share.held.room(u64::MAX).await.unwrap();
+    let _all = share.hold(u64::MAX).await.unwrap();
     setup.call("Core/echo", json!({})).await;
 }
 

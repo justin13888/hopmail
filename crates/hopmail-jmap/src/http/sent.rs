@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,7 +23,7 @@ use serde_json::Value;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::Connection;
-use super::load::{Share, Turn};
+use super::load::{Presence, Running, Turn};
 
 /// What's handed to the connection at a time: small, so that a slow client is seen to move.
 const PIECE: usize = 16 << 10;
@@ -54,6 +54,20 @@ struct Piece {
     bytes: Bytes,
     number: u64,
     outbox: Arc<Outbox>,
+    _whose: Option<Arc<Presence>>,
+}
+
+/// Whose answer a request gets, once they have signed in. It goes along with the request, and every
+/// piece of the answer holds it. So no kind of answer can be left behind by an account that's
+/// forgotten.
+#[derive(Clone, Default)]
+pub(super) struct Whose(Arc<OnceLock<Arc<Presence>>>);
+
+impl Whose {
+    pub(super) fn is(&self, presence: &Arc<Presence>) {
+        // A request has one header to sign in by, so it's never another's.
+        self.0.get_or_init(|| presence.clone());
+    }
 }
 
 impl AsRef<[u8]> for Piece {
@@ -76,7 +90,7 @@ impl Outbox {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn hand_over(self: &Arc<Self>, bytes: Bytes) -> Bytes {
+    fn hand_over(self: &Arc<Self>, bytes: Bytes, whose: Option<Arc<Presence>>) -> Bytes {
         let mut waiting = self.waiting();
         let number = waiting.next;
         waiting.next += 1;
@@ -86,6 +100,7 @@ impl Outbox {
             bytes,
             number,
             outbox: self.clone(),
+            _whose: whose,
         })
     }
 
@@ -137,17 +152,19 @@ impl Interceptor<Connection> for InPieces {
 
     async fn intercept(
         &self,
-        request: Request,
+        mut request: Request,
         (): (),
         here: &Connection,
         next: Next<'_, Connection>,
     ) -> Result<Continued, Infallible> {
+        let whose = Whose::default();
+        request.extensions_mut().insert(whose.clone());
         let mut answer = next.run(request).await;
         let body = answer.take_body();
         answer.set_body(if is_over(&body) {
             body
         } else {
-            in_pieces(body, here.activity.outbox.clone())
+            in_pieces(body, here.activity.outbox.clone(), whose.0.get().cloned())
         });
         Ok(answer)
     }
@@ -157,9 +174,9 @@ fn is_over(body: &impl BodyExt) -> bool {
     body.is_end_stream()
 }
 
-fn in_pieces(body: Body, outbox: Arc<Outbox>) -> Body {
-    let start = (body.into_data_stream(), Bytes::new(), outbox);
-    let pieces = stream::try_unfold(start, |(mut body, mut rest, outbox)| async move {
+fn in_pieces(body: Body, outbox: Arc<Outbox>, whose: Option<Arc<Presence>>) -> Body {
+    let start = (body.into_data_stream(), Bytes::new(), (outbox, whose));
+    let pieces = stream::try_unfold(start, |(mut body, mut rest, to)| async move {
         while rest.is_empty() {
             match body.try_next().await? {
                 Some(more) => rest = more,
@@ -172,7 +189,9 @@ fn in_pieces(body: Body, outbox: Arc<Outbox>) -> Body {
         } else {
             std::mem::take(&mut rest)
         };
-        Ok(Some((outbox.hand_over(piece), (body, rest, outbox))))
+        let (outbox, whose) = &to;
+        let piece = outbox.hand_over(piece, whose.clone());
+        Ok(Some((piece, (body, rest, to))))
     });
     streamed(pieces)
 }
@@ -213,13 +232,13 @@ impl io::Write for Chunks {
 }
 
 /// Part of an answer, and what it holds until it's sent.
-struct Chunk<T>(
+struct Chunk(
     Vec<u8>,
     #[allow(dead_code, reason = "held until it's sent")] Option<Turn>,
-    #[allow(dead_code, reason = "held until all is sent")] Option<Arc<T>>,
+    #[allow(dead_code, reason = "held until all is sent")] Option<Arc<Running>>,
 );
 
-impl<T> AsRef<[u8]> for Chunk<T> {
+impl AsRef<[u8]> for Chunk {
     fn as_ref(&self) -> &[u8] {
         &self.0
     }
@@ -230,23 +249,21 @@ impl<T> AsRef<[u8]> for Chunk<T> {
 /// The turn is over if the account has room for what it hasn't read yet, and then each chunk gives
 /// its room back. Otherwise the answer keeps the turn until it's sent: what the request did is
 /// done, so it can't be refused any more.
-pub(super) fn answer<T: Send + Sync + 'static>(
-    value: &Value,
-    share: &Share,
-    turn: T,
-) -> io::Result<(usize, Body)> {
+pub(super) fn answer(value: Value, turn: Running) -> io::Result<(usize, Body)> {
     let mut chunks = Chunks::default();
-    serde_json::to_writer(&mut chunks, value)?;
+    serde_json::to_writer(&mut chunks, &value)?;
+    // It's as large as what was written, so it must be gone before the turn is.
+    drop(value);
     let Chunks { mut all, size } = chunks;
     if let Some(last) = all.last_mut() {
         last.shrink_to_fit();
     }
-    let mut room = share.unread.room_now(size as u64);
+    let mut room = turn.unread(size as u64);
     let turn = room.is_none().then(|| Arc::new(turn));
     let chunks = all.into_iter().map(move |chunk| {
         // All but the last are whole kibibytes, so this adds up.
         let own = room.as_mut();
-        let own = own.and_then(|room| room.split(chunk.len().div_ceil(1024)));
+        let own = own.and_then(|room| room.split(chunk.len() as u64));
         Ok::<_, Infallible>(Bytes::from_owner(Chunk(chunk, own, turn.clone())))
     });
     Ok((size, streamed(stream::iter(chunks))))
@@ -270,14 +287,14 @@ mod tests {
     async fn nothing_to_take_is_no_stall() {
         let outbox = Arc::new(Outbox::default());
         assert_eq!(stalls(&outbox).await, None);
-        drop(outbox.hand_over(Bytes::from_static(b"x")));
+        drop(outbox.hand_over(Bytes::from_static(b"x"), None));
         assert_eq!(stalls(&outbox).await, None);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_client_that_takes_nothing_has_stalled() {
         let outbox = Arc::new(Outbox::default());
-        let _piece = outbox.hand_over(Bytes::from_static(b"x"));
+        let _piece = outbox.hand_over(Bytes::from_static(b"x"), None);
         assert_eq!(stalls(&outbox).await, Some(60));
         let outbox = Outbox::default();
         outbox.block(true);
@@ -291,10 +308,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_client_has_not_but_it_may_not_leave_one_answer_for_ever() {
         let outbox = Arc::new(Outbox::default());
-        let _left = outbox.hand_over(Bytes::from_static(b"x"));
+        let _left = outbox.hand_over(Bytes::from_static(b"x"), None);
         let moving = async {
             loop {
-                let piece = outbox.hand_over(Bytes::from_static(b"y"));
+                let piece = outbox.hand_over(Bytes::from_static(b"y"), None);
                 sleep(Duration::from_secs(50)).await;
                 drop(piece);
             }

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hopmail_model::Role;
+use hopmail_model::contract::person;
+use hopmail_model::{Accounts as _, Role};
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf, duplex, split,
@@ -14,7 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::{CORE, Setup};
+use super::{CORE, Setup, basic};
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;
@@ -119,6 +120,13 @@ impl Client {
 
     /// Asks for something, and gives the number of its stream.
     async fn ask(&mut self, method: &str, path: &str, body: &[u8]) -> u32 {
+        let stream = self.begin(method, path, body).await;
+        write(&self.write, DATA, END_STREAM, stream, b"").await;
+        stream
+    }
+
+    /// The same without an end to what it sends.
+    async fn begin(&mut self, method: &str, path: &str, body: &[u8]) -> u32 {
         let stream = self.next;
         self.next += 2;
         let mut block = Vec::new();
@@ -136,8 +144,27 @@ impl Client {
         for some in body.chunks(1 << 14) {
             write(&self.write, DATA, 0, stream, some).await;
         }
-        write(&self.write, DATA, END_STREAM, stream, b"").await;
         stream
+    }
+
+    /// Signs someone in anew so often that nobody else stays signed in by this connection. Gives
+    /// the streams of the answers, which are left.
+    async fn push_out(&mut self, other: &str) -> Vec<u32> {
+        let own = std::mem::take(&mut self.authorization);
+        let mut streams = Vec::new();
+        for n in 0..8 {
+            self.authorization = spelled(other, n);
+            let stream = self.ask("GET", "/.well-known/jmap", b"").await;
+            assert_eq!(self.answered(&[stream]).await, [stream]);
+            streams.push(stream);
+        }
+        self.authorization = own;
+        streams
+    }
+
+    /// Wants nothing more of `stream`.
+    async fn reset(&self, stream: u32) {
+        write(&self.write, RESET, 0, stream, &8_u32.to_be_bytes()).await;
     }
 
     async fn echo(&mut self, size: usize) -> u32 {
@@ -199,14 +226,26 @@ impl Client {
     }
 }
 
+/// The `n`th way to write an `Authorization`, of 32. To the server each is another sign-in.
+fn spelled(authorization: &str, n: usize) -> String {
+    let (scheme, token) = authorization.split_once(' ').unwrap();
+    let scheme = scheme.char_indices().map(|(at, c)| match n >> at & 1 {
+        0 => c.to_ascii_lowercase(),
+        _ => c.to_ascii_uppercase(),
+    });
+    format!("{} {token}", scheme.collect::<String>())
+}
+
+/// Someone else's `Authorization`.
+async fn another(setup: &Setup) -> String {
+    let bob = person(&*setup.store, "bob").await;
+    basic(bob.address.as_str(), bob.password.expose())
+}
+
 /// Everything that the account can hold for its answers is free.
 fn nothing_is_held(setup: &Setup) -> bool {
-    let front = &setup.jmap.0;
-    let share = front.load.share(setup.desk.ada.account, &front.limits);
-    let all = |kib: u32| u64::from(kib) * 1024;
-    let unread = share.unread.room_now(all(front.limits.unread_kib));
-    let held = share.held.room_now(all(front.limits.held_kib));
-    unread.is_some() && held.is_some()
+    let share = setup.jmap.0.load.find(setup.desk.ada.account);
+    share.is_none_or(|share| share.is_idle())
 }
 
 #[tokio::test(start_paused = true)]
@@ -339,4 +378,146 @@ async fn a_client_that_stops_reading_is_cut_off() {
     served.await.unwrap();
     assert_eq!(start.elapsed().as_secs(), 300);
     assert!(nothing_is_held(&setup));
+}
+
+/// Signing in anew is no way to more than the account may have: what's unread still counts.
+#[tokio::test(start_paused = true)]
+async fn whoever_signs_in_anew_still_has_their_unread_answers() {
+    let setup = Setup::with(|limits| {
+        limits.requests = 2;
+        limits.unread_kib = 128;
+    })
+    .await;
+    let other = another(&setup).await;
+    let account = setup.desk.ada.account;
+    let mut client = Client::connect(&setup).await;
+    let mut good = 0;
+    for round in 0..5 {
+        let mut asked = Vec::new();
+        for _ in 0..8 {
+            asked.push(client.echo(50_000).await);
+        }
+        good += client.answered(&asked).await.len();
+        if round % 2 == 0 {
+            client.push_out(&other).await;
+        } else {
+            setup.store.set_suspended(account, true).await.unwrap();
+            setup.store.set_suspended(account, false).await.unwrap();
+        }
+    }
+    assert_eq!(good, 4);
+}
+
+/// Nor is signing in twice. What a connection may have of the account's turns, it has once.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_signs_in_twice_has_no_more_turns() {
+    let setup = Setup::with(|limits| {
+        limits.requests = 2;
+        limits.unread_kib = 1;
+        limits.connections = 2;
+    })
+    .await;
+    let mut client = Client::connect(&setup).await;
+    let own = setup.password();
+    let mut asked = Vec::new();
+    for n in 0..6 {
+        client.authorization = spelled(&own, n);
+        asked.push(client.echo(50_000).await);
+    }
+    assert_eq!(client.answered(&asked).await.len(), 2);
+    // It's one connection too, and the two spare turns are for another.
+    let mut second = Client::connect(&setup).await;
+    let asked = [second.echo(50_000).await, second.echo(50_000).await];
+    assert_eq!(second.answered(&asked).await, asked);
+}
+
+/// A connection is the account's for as long as anything of the account is left on it.
+#[tokio::test(start_paused = true)]
+async fn a_connection_counts_until_its_last_answer_is_gone() {
+    let setup = Setup::with(|limits| limits.connections = 1).await;
+    let other = another(&setup).await;
+    let mut client = Client::connect(&setup).await;
+    let left = client.echo(50_000).await;
+    client.answered(&[left]).await;
+    client.push_out(&other).await;
+    let mut second = Client::connect(&setup).await;
+    for good in [0, 1] {
+        let stream = second.echo(1).await;
+        assert_eq!(second.answered(&[stream]).await.len(), good);
+        client.reset(left).await;
+    }
+}
+
+/// Whatever is left of an account on a connection, and however its sign-in ended, the account is
+/// remembered until that's gone, and no longer.
+#[tokio::test(start_paused = true)]
+async fn an_account_is_remembered_until_nothing_of_it_is_left() {
+    let setup = Setup::new().await;
+    let other = another(&setup).await;
+    let account = setup.desk.ada.account;
+    let inbox = setup.desk.role(Role::Inbox).await;
+    let object = setup.desk.append(inbox, vec![b'a'; 900_000]).await.object;
+    let file = |name: &str| format!("/jmap/download/{account}/{object}/{name}?type=");
+    let upload = format!("/jmap/upload/{account}/");
+    let source = "/jmap/eventsource/?types=*&closeafter=no&ping=0";
+    let echo = json!({"using": [CORE], "methodCalls": [["Core/echo", {}, "0"]]}).to_string();
+    let remembered = || {
+        let share = setup.jmap.0.load.find(account);
+        share.map(|share| Arc::as_ptr(&share))
+    };
+    for (method, path, body, whole) in [
+        ("GET", "/.well-known/jmap", "", true),
+        ("POST", "/jmap/api/", &*echo, true),
+        // Refused by a handler, and by what comes before it.
+        ("POST", "/jmap/api/", "no JSON", true),
+        ("GET", &*file("%FF"), "", true),
+        ("GET", &*file("x"), "", true),
+        ("GET", source, "", true),
+        ("POST", &*upload, "x", true),
+        // Still running.
+        ("POST", "/jmap/api/", &*echo, false),
+        ("POST", &*upload, "x", false),
+    ] {
+        for (pushed_out, reset) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("{path} {body} {whole} {pushed_out} {reset}");
+            let mut client = Client::connect(&setup).await;
+            let stream = if whole {
+                let stream = client.ask(method, path, body.as_bytes()).await;
+                client.answered(&[stream]).await;
+                stream
+            } else {
+                client.begin(method, path, body.as_bytes()).await
+            };
+            sleep(Duration::from_secs(1)).await;
+            let share = remembered();
+            assert!(share.is_some(), "{case}");
+            if pushed_out {
+                client.push_out(&other).await;
+            } else {
+                setup.store.set_suspended(account, true).await.unwrap();
+                setup.store.set_suspended(account, false).await.unwrap();
+                // The end is heard of with the next request, whoever it's from.
+                let own = std::mem::replace(&mut client.authorization, other.clone());
+                let stream = client.ask("GET", "/.well-known/jmap", b"").await;
+                // An event source ends by itself.
+                while client.frame().await.unwrap().stream != stream {}
+                client.authorization = own;
+            }
+            sleep(Duration::from_secs(1)).await;
+            if path != source || pushed_out {
+                assert_eq!(remembered(), share, "{case}");
+            }
+            if reset {
+                client.reset(stream).await;
+                sleep(Duration::from_secs(1)).await;
+            } else {
+                // The client leaves.
+                let Client { write, frames, .. } = client;
+                write.lock().await.shutdown().await.unwrap();
+                drop(frames);
+                client.served.await.unwrap();
+            }
+            assert_eq!(remembered(), None, "{case}");
+        }
+    }
 }

@@ -19,7 +19,8 @@ pub struct Limits {
     pub uploads: usize,
     /// The largest request, in bytes.
     pub request_size: u64,
-    /// Requests at once by one connection. The account may have two more, over all of its own.
+    /// Requests at once by one connection, however often it signs in to the account. The account
+    /// may have two more, over all of its own.
     pub requests: usize,
     /// Method calls in a request.
     pub calls: usize,
@@ -36,7 +37,8 @@ pub struct Limits {
     pub answer_size: usize,
     /// Event sources at once.
     pub event_sources: usize,
-    /// Connections at once.
+    /// Connections at once. One counts for as long as anything of the account is left on it, such as
+    /// an answer that nobody took.
     pub connections: usize,
     /// Bytes of uploads and downloads held at once, in kibibytes.
     pub held_kib: u32,

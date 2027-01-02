@@ -30,7 +30,7 @@ use tokio::sync::{Mutex, watch};
 
 pub(crate) use self::load::Load;
 use self::reply::Reply;
-use self::sign_in::{SignedIn, Who};
+use self::sign_in::{People, SignedIn, Who};
 use self::stream::{Activity, Busy, Watched};
 use crate::call::{BadRequest, Request};
 use crate::table::Table;
@@ -50,7 +50,7 @@ pub(crate) struct Front {
 /// One connection, and everything kept for it.
 pub(crate) struct Connection {
     front: Arc<Front>,
-    signed_in: Mutex<Vec<Arc<SignedIn>>>,
+    people: Mutex<People>,
     stop: watch::Receiver<bool>,
     activity: Arc<Activity>,
 }
@@ -123,7 +123,7 @@ impl Jmap {
             .intercept(kynos::middleware::csrf::Csrf::new())
             .build(Connection {
                 front: self.0.clone(),
-                signed_in: Mutex::default(),
+                people: Mutex::default(),
                 stop,
                 activity,
             })
@@ -255,8 +255,7 @@ async fn run(who: &SignedIn, here: &Here, raw: Raw) -> Result<Reply, Reply> {
         return Err(Reply::refused("notJSON", "send it as application/json"));
     }
     let busy = || Reply::busy("maxConcurrentRequests");
-    let own = who.requests.take(1).await.ok_or_else(busy)?;
-    let turn = who.share.requests.take(1).await.ok_or_else(busy)?;
+    let turn = who.presence.request().await.ok_or_else(busy)?;
     // The turn is what bounds it. Files that take all the room there is mustn't keep mail away.
     let (bytes, _) = files::collect(None, raw, limits.request_size, "maxSizeRequest").await?;
     let request = json::read(&bytes, limits.request_weight()).map_err(|why| match why {
@@ -276,13 +275,13 @@ async fn run(who: &SignedIn, here: &Here, raw: Raw) -> Result<Reply, Reply> {
     let call = Call::new(
         profile.account,
         &*who.session,
-        &*who.parser,
+        &*who.presence.parser,
         limits,
         &front.table,
     );
     let mut answer = call.run(request).await;
     answer["sessionState"] = session_object(front, &profile)["state"].take();
-    let (size, body) = sent::answer(&answer, &who.share, (own, turn)).map_err(|error| {
+    let (size, body) = sent::answer(answer, turn).map_err(|error| {
         tracing::error!(kind = kind::PANIC, %error, "an answer can't be written");
         Reply::error(StatusCode::INTERNAL_SERVER_ERROR, "this didn't work")
     })?;
