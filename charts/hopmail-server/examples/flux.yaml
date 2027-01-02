@@ -6,8 +6,17 @@
 #   hopmail-tls         tls.crt, tls.key  the certificate for `hostname`, for example cert-manager's
 #   hopmail-service-ca  ca.crt            the CAs of whoever delivers by LMTP
 ---
-# The mail. Not part of the release, and not deleted when it leaves Git. Deleting the namespace still
-# deletes it, so give it a class whose reclaimPolicy is Retain.
+# `prune: disabled` here too: Flux deleting the namespace would delete the claim in it, whatever the
+# claim says. If the namespace is declared elsewhere, put the annotation there and drop this.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mail
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+---
+# The mail. Not part of the release, and not deleted when it leaves Git. Deleting the namespace by
+# hand still deletes it, so give it a class whose reclaimPolicy is Retain.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

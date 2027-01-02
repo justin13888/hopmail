@@ -59,7 +59,12 @@ podman exec hopmail hopmail-server password add ada laptop
 
 With [the chart](#the-chart) or [Flux](#with-flux), in a namespace of its own, `mail` here:
 
-1. Make the root key on a workstation, with the `root-key` line above, and keep a copy. It's mounted read-only, so `init` couldn't make it there.
+1. Make the root key on a workstation, and keep a copy. It's mounted read-only, so `init` couldn't make it there.
+
+   ```sh
+   mkdir -p keys
+   podman run --rm --userns=keep-id:uid=65532,gid=65532 -v ./keys:/keys:Z ghcr.io/hopmail/hopmail-server:<version> root-key --out /keys/root.key
+   ```
 2. Make the three Secrets, as below or in Git, encrypted with SOPS or the like:
 
    ```sh
@@ -77,7 +82,7 @@ Don't make `init` a Job, an init container or the pod's own command: the recover
 
 ## The chart
 
-Write `server.toml` and the values from [its example](../../charts/hopmail-server/ci/server-values.yaml); [every value](../../charts/hopmail-server/values.yaml) is explained there. The config listens on ports above 1024, which the Services map. Don't add `--wait`: nothing is ready before step 4. Name the version, since Helm skips pre-releases:
+Write `server.toml` and the values from [its example](../../charts/hopmail-server/ci/server-values.yaml); [every value](../../charts/hopmail-server/values.yaml) is explained there. Leave out `serviceMonitor` and `prometheusRule` unless the cluster has the Prometheus Operator: without its CRDs the install fails. The config listens on ports above 1024, which the Services map. Don't add `--wait`: nothing is ready before step 4. Name the version, since Helm skips pre-releases:
 
 ```sh
 helm install hopmail oci://ghcr.io/hopmail/charts/hopmail-server --version <version> -n mail --set-file config=server.toml -f values.yaml
@@ -89,17 +94,17 @@ helm install hopmail oci://ghcr.io/hopmail/charts/hopmail-server --version <vers
 | A claim, `<release>-server` | Uninstalling leaves it, and a release of the same name finds its mail again. **Deleting the namespace deletes it**: use a storage class with `reclaimPolicy: Retain`, or your own claim as `persistence.existingClaim` |
 | Service `<release>-server` | IMAP at 993 and JMAP at 443, for clients. Make it a `LoadBalancer`, or pass TLS through to it by SNI (OPS.1) |
 | Service `<release>-server-internal` | LMTP at 24, and metrics. Whoever delivers checks that the certificate is for the name it dials: give `lmtp.tls` one for this Service, through `volumes`, or make `hostname` lead here inside the cluster |
-| Optional | NetworkPolicy, which lets only the peers you list reach LMTP, and nothing out; ServiceMonitor; alerts on errors, on a part or all of the server being down, and on a certificate's last 7 days |
+| Optional | NetworkPolicy, which lets only the peers you list reach LMTP, or the metrics (list Prometheus), and nothing out; ServiceMonitor; alerts on errors, on a part or all of the server being down, and on a certificate's last 7 days |
 
 What it can't do for you: a local filesystem on a block device (OPS.2), and nodes with Landlock, without swap (OPS.4) and with a synchronised clock (OPS.5).
 
 ### With Flux
 
-[This example](../../charts/hopmail-server/examples/flux.yaml) has the claim, the chart's source and the `HelmRelease`.
+[This example](../../charts/hopmail-server/examples/flux.yaml) has the namespace, the claim, the chart's source and the `HelmRelease`.
 
 - **`Ready` on the release doesn't mean that mail is served.** The example turns waiting off (`disableWait`), or the first install would fail before anyone could run `init`. Watch the pod, or the alerts.
 - Nothing is uninstalled or rolled back on a failure (`retries: 0`). After one, correct what's in Git.
-- The claim is outside the release, and `prune: disabled` keeps it when it leaves Git. Deleting the namespace still deletes it, so `Retain` matters here too.
+- The claim is outside the release. `prune: disabled`, on it **and on the namespace**, keeps both when they leave Git. If your namespace is declared elsewhere, annotate it there: pruning it deletes the claim. Deleting the namespace or the claim by hand still deletes the mail if the storage class reclaims volumes. A class with `reclaimPolicy: Retain` is the last safeguard.
 
 ## When it doesn't go through
 
