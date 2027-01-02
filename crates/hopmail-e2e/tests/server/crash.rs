@@ -5,7 +5,10 @@
 //! writes to the server's own journal, so the journal's points come by before any mail does. The
 //! supervisor starts a store that died again, and the test then kills all of it and starts anew.
 
+use serde_json::json;
+
 use super::harness::Server;
+use super::jmap::Jmap;
 use super::message;
 
 const ARMED: &str = "armed";
@@ -148,6 +151,48 @@ fn killed_while_flags_change() {
             assert_eq!(one, other, "{point}: {flags}");
             imap.ok(&store);
             assert!(imap.flags(uid).contains(&format!("other{copy}{step}")));
+            crashes.server.stop();
+        }
+    }
+}
+
+/// The same by JMAP. Whoever stays connected goes on once the store is back.
+#[test]
+fn killed_while_an_email_changes() {
+    let mut crashes = Crashes::new();
+    for copy in [1, 2] {
+        for step in ["written", "synced"] {
+            let point = format!("journal.commit.{copy}.{step}");
+            println!("--- {point}");
+            crashes.start(&point);
+            let mut jmap = Jmap::new(&crashes.server);
+            let id = jmap.call("Email/query", json!({}))["ids"][0].take();
+            let id = id.as_str().unwrap();
+            let name = |what: &str| format!("keywords/{what}{copy}{step}");
+            let kept = json!({"update": {id: {name("kept"): true}}});
+            assert_eq!(jmap.call("Email/set", kept)["updated"], json!({id: null}));
+            crashes.arm();
+            let both = json!({"update": {id: {name("one"): true, name("other"): true}}});
+            let answer = jmap.try_call("Email/set", both.clone());
+            let refused = answer.is_ok_and(|(name, _)| name == "error");
+            assert!(refused, "{point}");
+            crashes.server.store_died(1);
+            crashes.restart();
+            let mut jmap = Jmap::new(&crashes.server);
+            let mut keywords = || {
+                let get = json!({"ids": [id], "properties": ["keywords"]});
+                let email = jmap.call("Email/get", get)["list"][0].take();
+                ["kept", "one", "other"].map(|what| {
+                    let name = format!("{what}{copy}{step}");
+                    email["keywords"].get(name).is_some()
+                })
+            };
+            let [kept, one, other] = keywords();
+            assert!(kept, "{point}");
+            assert_eq!(one, other, "{point}");
+            let mut again = Jmap::new(&crashes.server);
+            again.call("Email/set", both);
+            assert_eq!(keywords(), [true; 3], "{point}");
             crashes.server.stop();
         }
     }
