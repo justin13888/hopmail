@@ -158,7 +158,7 @@ impl Lab {
 
     /// Waits until everything is up, and all mail has gone on to the server.
     pub fn settle(&self, limit: Duration) -> Result<(), String> {
-        wait_for("everything to settle", limit, || {
+        let settled = wait_for("everything to settle", limit, || {
             self.up()?;
             // In the order that mail takes, or it could slip past.
             for (program, metric) in [
@@ -171,6 +171,16 @@ impl Lab {
                 }
             }
             Ok(())
+        });
+        // One that doesn't start says why in its last words.
+        settled.map_err(|why| {
+            let last = |program| {
+                let pod = place(program).pod;
+                let log = self.kubectl(program, &format!("logs {pod} --tail 1"));
+                format!("{pod}: {}", log.unwrap_or_else(|why| why))
+            };
+            let [relay, drain, server] = Machine::ALL.map(last);
+            format!("{why}\n  {relay}\n  {drain}\n  {server}")
         })
     }
 
@@ -332,11 +342,8 @@ impl Lab {
         let set = "statefulset hopmail-server";
         self.kubectl(Machine::Server, &format!("scale {set} --replicas=0"))?;
         wait_for("the store to stop", KUBERNETES, || {
-            let left = self.shell(
-                Machine::Server,
-                "pgrep -f '^(/usr/local/bin/)?hopmail-server'",
-            );
-            left.map_or(Ok(()), |pids| Err(format!("there's still {pids}")))
+            let none = "if pgrep -f '^(/usr/local/bin/)?hopmail-server'; then exit 1; fi";
+            self.shell(Machine::Server, none)
         })?;
         let copied = self.copy_volume(into);
         self.kubectl(Machine::Server, &format!("scale {set} --replicas=1"))?;

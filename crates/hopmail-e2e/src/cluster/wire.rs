@@ -177,9 +177,10 @@ pub fn imap(ways: &Ways, address: &str, password: &str) -> io::Result<Vec<Vec<u8
     let mut tls = ways.mail("imap.sock")?;
     let wrong = |line: String| io::Error::other(format!("IMAP said: {line}"));
     line(&mut tls)?;
+    let plain = STANDARD.encode(format!("\0{address}\0{password}"));
     let mut all = Vec::new();
     for (tag, command) in [
-        ("a", format!("LOGIN \"{address}\" \"{password}\"")),
+        ("a", format!("AUTHENTICATE PLAIN {plain}")),
         ("b", "EXAMINE INBOX".to_owned()),
         ("c", "UID FETCH 1:* (UID BODY.PEEK[])".to_owned()),
         ("d", "LOGOUT".to_owned()),
