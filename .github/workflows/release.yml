@@ -1,6 +1,6 @@
-# On a `v*` tag (pushed by release-plz.yml): both binaries for both architectures, the two
-# multi-arch images (hopmail-relay, hopmail-drain), the two charts, and the GitHub release. Each architecture builds natively
-# on its own runner; Rust under QEMU emulation would take an hour.
+# On a `v*` tag (pushed by release-plz.yml): the relay's and the drain's binaries for both
+# architectures, the three multi-arch images (hopmail-relay, hopmail-drain, hopmail-server), the two
+# charts, and the GitHub release. Each architecture builds natively on its own runner; Rust under QEMU emulation would take an hour.
 
 name: release
 
@@ -74,15 +74,25 @@ jobs:
           target: drain
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.REGISTRY }}/hopmail-drain,push-by-digest=true,name-canonical=true,push=true
+      - id: server
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          target: server
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/hopmail-server,push-by-digest=true,name-canonical=true,push=true
       - name: Record digests
         env:
           RELAY: ${{ steps.relay.outputs.digest }}
           DRAIN: ${{ steps.drain.outputs.digest }}
+          SERVER: ${{ steps.server.outputs.digest }}
           TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p digests/hopmail-relay digests/hopmail-drain
+          mkdir -p digests/hopmail-relay digests/hopmail-drain digests/hopmail-server
           echo "$RELAY" >"digests/hopmail-relay/$TARGET"
           echo "$DRAIN" >"digests/hopmail-drain/$TARGET"
+          echo "$SERVER" >"digests/hopmail-server/$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ matrix.target }}
@@ -127,7 +137,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           version=${TAG#v}
-          for name in hopmail-relay hopmail-drain; do
+          for name in hopmail-relay hopmail-drain hopmail-server; do
             image="$REGISTRY/$name"
             tags=(-t "$image:$version")
             # Pre-releases don't move `latest`.
@@ -149,6 +159,11 @@ jobs:
         with:
           subject-name: ${{ env.REGISTRY }}/hopmail-drain
           subject-digest: ${{ steps.manifest.outputs.drain }}
+          push-to-registry: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/hopmail-server
+          subject-digest: ${{ steps.manifest.outputs.server }}
           push-to-registry: true
       - name: Chart
         env:

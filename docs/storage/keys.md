@@ -24,7 +24,7 @@ All are 256 random bits and symmetric.
 | **KEY.4** | The keyring and the sealed root key exist twice, each sealed on its own, with a generation number. The highest that verifies wins, and replaces the other before anything else is written | Small, and losing them loses everything |
 | **KEY.8** | A new key seals nothing until both keyrings that hold it are durable | Otherwise a crash leaves mail nobody can open |
 | **KEY.9** | An account's key epoch never goes down along its journal | A stolen old key can't write new history |
-| **KEY.5** | The server won't start for the first time until the recovery key has been typed back | An untested recovery key is a hope |
+| **KEY.5** | Nothing is served until the recovery key has been typed back. A server without a volume waits for that, and holds nothing meanwhile. One with accounts but no `FORMAT` was made once: it isn't waited for, and never made again | An untested recovery key is a hope |
 | **KEY.6** | Keys are erased from memory when dropped, never swapped, logged or dumped. So the keyring and the sealed root key are [stored as they are](container.md#inside) | The compressor keeps copies it doesn't erase |
 | **KEY.7** | A file's purpose is part of its key derivation | One kind can't be passed off as another |
 

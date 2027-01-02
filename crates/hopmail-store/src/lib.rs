@@ -45,3 +45,4 @@ mod tests;
 pub use account::CRASH_POINTS;
 pub use error::OpenError;
 pub use store::{Settings, VolumeStore};
+pub use volume::{Found, look, make_root_key};

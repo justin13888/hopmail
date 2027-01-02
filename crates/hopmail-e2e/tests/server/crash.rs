@@ -240,10 +240,9 @@ fn killed_while_the_volume_is_made() {
         !made.success() && !shown.contains("HOPRECOVERY1-"),
         "{shown}"
     );
-    let ran = server.command(&["run"]).output().unwrap();
-    assert!(!ran.status.success());
+    server.start_unmade();
     let (made, _) = server.init(&[], |key| vec![String::new(), key.to_owned()]);
     assert!(made.success());
-    server.start(&[]);
+    server.up();
     server.admin(&["account", "list"]);
 }

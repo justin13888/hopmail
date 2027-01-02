@@ -14,6 +14,8 @@ mod edge;
 mod harness;
 mod jmap;
 
+use std::path::Path;
+
 use serde_json::json;
 
 use harness::{ADA, Ca, EDGE, RELAY, Server, files, signal, wait_for};
@@ -205,20 +207,48 @@ fn nothing_readable_reaches_the_disk_or_the_log() {
     }
 }
 
-/// KEY.5.
+/// What the operations listener says to `GET path`.
+fn ops(port: u16, path: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let mut stream = wait_for("the operations port", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+    });
+    let asked = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    stream.write_all(asked.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+/// KEY.5: until then it waits, in nobody's way, and it goes on by itself.
 #[test]
-fn it_runs_only_once_the_recovery_key_was_typed_back() {
+fn it_serves_only_once_the_recovery_key_was_typed_back() {
     let mut server = Server::without_volume();
-    let refused = |server: &Server| {
-        let ran = server.command(&["run"]).output().unwrap();
-        assert!(!ran.status.success());
-        String::from_utf8(ran.stderr).unwrap()
+    let port = hopmail_e2e::harness::free_port();
+    let config = server.path("server.toml");
+    let telemetry = format!("\n[telemetry]\nlisten = \"127.0.0.1:{port}\"\n");
+    let text = std::fs::read_to_string(&config).unwrap() + &telemetry;
+    std::fs::write(config, text).unwrap();
+
+    server.start_unmade();
+    let waits = |server: &Server| {
+        assert!(ops(port, "/healthz").starts_with("HTTP/1.1 204"));
+        let ready = ops(port, "/readyz");
+        assert!(ready.starts_with("HTTP/1.1 503") && ready.contains("KEY.5"));
+        assert!(!server.path("run/server.sock").exists());
+        assert_eq!(server.roles(), []);
     };
-    assert!(refused(&server).contains("there's no volume"));
+    waits(&server);
+    assert!(!server.volume().exists(), "it only looks");
+    signal("HUP", server.pid());
     let (made, _) = server.init(&[], |_| vec![String::new()]);
     assert!(!made.success(), "the person left");
-    assert!(refused(&server).contains("KEY.5"));
+    waits(&server);
     let (made, said) = server.init(&[], |key| {
+        // Somebody else tries at the same time, and spoils nothing.
+        let (other, shown) = server.init(&[], |_| unreachable!("the first has the volume"));
+        assert!(!other.success() && !shown.contains("HOPRECOVERY1-"));
+        waits(&server);
         vec![
             String::new(),
             key.replace('-', " ").replace(' ', "x"),
@@ -226,8 +256,78 @@ fn it_runs_only_once_the_recovery_key_was_typed_back() {
         ]
     });
     assert!(made.success() && said.contains("typing error"), "{said}");
+    server.up();
+    assert_eq!(server.admin(&["account", "list"]), "");
+    wait_for("it to be ready", || {
+        ops(port, "/readyz")
+            .starts_with("HTTP/1.1 204")
+            .then_some(())
+    });
+    let (again, _) = server.init(&[], |_| unreachable!("it's made"));
+    assert!(!again.success());
+    server.stop();
+}
+
+/// KEY.5.
+#[test]
+fn a_server_that_waits_stops_when_told() {
+    let mut server = Server::without_volume();
+    server.start_unmade();
+    server.stop();
+}
+
+/// It was made once, so it isn't waited for, and `init` leaves it alone.
+#[test]
+fn a_volume_that_lost_its_format_is_not_a_new_one() {
+    let mut server = Server::new();
+    server.stop();
+    std::fs::remove_file(server.volume().join("FORMAT")).unwrap();
+    let ran = server.command(&["run"]).output().unwrap();
+    let said = String::from_utf8(ran.stderr).unwrap();
+    assert!(
+        !ran.status.success() && said.contains("no FORMAT"),
+        "{said}"
+    );
+    let (made, shown) = server.init(&[], |_| unreachable!("there's an account"));
+    assert!(!made.success() && !shown.contains("HOPRECOVERY1-"));
+}
+
+/// KEY.1: the root key is there before the volume is, as Kubernetes mounts a Secret: read-only,
+/// through a link to a link.
+#[test]
+fn a_root_key_made_beforehand_needs_no_writable_place() {
+    use std::fs::{Permissions, create_dir_all, set_permissions};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let mut server = Server::without_volume();
+    let (keys, data) = (server.path("keys"), server.path("keys/..2027"));
+    create_dir_all(&data).unwrap();
+    let key = data.join("root.key");
+    let make = |out: &Path| {
+        let mut command = server.command(&["root-key", "--out"]);
+        command.current_dir(&data).arg(out).output().unwrap()
+    };
+    let made = make(Path::new("root.key"));
+    assert!(made.status.success());
+    let written = std::fs::read_to_string(&key).unwrap();
+    let said = String::from_utf8([made.stdout, made.stderr].concat()).unwrap();
+    assert!(!said.contains("HOPROOT1-"), "{said}");
+    assert!(!make(&key).status.success(), "never over another");
+
+    symlink("..2027", keys.join("..data")).unwrap();
+    symlink("..data/root.key", keys.join("root.key")).unwrap();
+    for (path, mode) in [(&key, 0o400), (&data, 0o500), (&keys, 0o500)] {
+        set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+    let (init, _) = server.init(&[], |key| vec![String::new(), key.to_owned()]);
+    assert!(init.success());
     server.start(&[]);
     assert_eq!(server.admin(&["account", "list"]), "");
+    server.stop();
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), written);
+    // So that it can be deleted.
+    for path in [&keys, &data] {
+        set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 /// ARC.14. That Landlock is on as well can't be seen from outside; a role that can't have it ends.
