@@ -74,7 +74,7 @@ Don't make `init` a Job, an init container or the pod's own command: the recover
 | "another process holds the volume" | An earlier `init` is still there, or another pod. Restart the pod, then run `init` again |
 | `init` says that the volume is ready | It is: nothing was changed |
 | "there are accounts here, but no FORMAT" | It was made once, and has lost a file. Nothing makes it again: [restore it](../storage/backup.md#restoring) |
-| The log asks for `init`, but there was a volume | It isn't mounted. Mount it: the server goes on by itself |
+| The log asks for `init`, but there was a volume | Its disk isn't mounted. **Don't run `init`**: it would make a new volume in the empty directory. Mount the disk, then restart the container, which doesn't see it before |
 
 ---
 <small>Related: [Deploy](deploy.md) · [Configuration](configuration.md) · [Keys](../storage/keys.md) · [Backup](../storage/backup.md)</small>

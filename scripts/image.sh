@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The server's image, used as docs/operate/deploy-server.md says: a root key made beforehand, a first
 # start beside a server that waits (as in a cluster) and one on its own (as with Podman), an account,
-# a delivery over LMTP and reading it over IMAP. Neither key may reach a container's log.
+# a delivery over LMTP, reading it over IMAP and asking JMAP for its session. Neither key may reach a
+# container's log.
 #
 #   scripts/image.sh           builds the image, then checks it
 #   scripts/image.sh <image>   checks that one
@@ -109,7 +110,7 @@ root_key "$dir/beside"
 if root_key "$dir/beside" 2>/dev/null; then fail "a root key was written over another"; fi
 before=$(sha256sum "$dir/beside/keys/root.key")
 server "$dir/beside" -d --name "$name" \
-  -p 127.0.0.1::9092 -p 127.0.0.1::993 -p 127.0.0.1::24 "$image" >/dev/null
+  -p 127.0.0.1::9092 -p 127.0.0.1::993 -p 127.0.0.1::443 -p 127.0.0.1::24 "$image" >/dev/null
 becomes 503
 [[ $(ops healthz) == 204 ]] || fail "it isn't healthy while it waits"
 init podman exec -i "$name" hopmail-server init
@@ -129,12 +130,16 @@ mail() {
     "imaps://mail.example.org:${at##*:}/INBOX;MAILINDEX=1"
 }
 [[ $(mail) == *'Hello, Ada.'* ]] || fail "the message can't be read"
+at=$(podman port "$name" 443/tcp)
+session=$(curl -sS --cacert "$dir/service-ca.crt" --connect-to "::127.0.0.1:${at##*:}" \
+  --user "ada@example.org:$password" https://mail.example.org/.well-known/jmap)
+[[ $session == *'"urn:ietf:params:jmap:mail"'* ]] || fail "JMAP doesn't answer"
 podman restart "$name" >/dev/null
 becomes 204
 [[ $(mail) == *'Hello, Ada.'* ]] || fail "the message is gone after a restart"
 log=$(podman logs "$name" 2>&1)
 # That the log can be read at all.
-[[ $log == *"there's no volume yet"* ]] || fail "the log doesn't say what to do"
+[[ $log == *"there's no volume here"* ]] || fail "the log doesn't say what to do"
 no_keys_in "$dir/beside" "$log"
 
 echo "image: first start on its own"

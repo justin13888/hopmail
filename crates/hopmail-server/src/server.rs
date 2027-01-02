@@ -33,8 +33,9 @@ const LOOK: Duration = Duration::from_secs(1);
 /// How long whoever made the volume may take to let go of it.
 const LET_GO: Duration = Duration::from_secs(60);
 
-const UNMADE: &str = "there's no volume yet: mount it, or make it with `hopmail-server init`. \
-     Until then nothing is served (KEY.5)";
+const UNMADE: &str = "there's no volume here. If there was one, its disk isn't mounted: mount it \
+     and restart. Only if there never was one, make it with `hopmail-server init`. Until then \
+     nothing is served (KEY.5)";
 
 /// Runs the server until it's told to stop. Until its volume is made it only answers health checks:
 /// it holds neither the volume nor the control socket, so `init` can run beside it.
@@ -396,6 +397,32 @@ mod tests {
             killed: launch.killed.load(SeqCst),
             took: began.elapsed(),
         }
+    }
+
+    /// Whoever made the volume never lets go of it. The store then says who has it.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_waits_a_minute_for_its_volume_to_be_let_go_of() {
+        use rustix::fs::{FlockOperation, flock};
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().to_owned();
+        let unmade = Arc::new(AtomicBool::new(false));
+        let (_stop, mut stopped) = watch::channel(false);
+        let waiting = tokio::spawn({
+            let (volume, unmade) = (volume.clone(), unmade.clone());
+            async move { made(&volume, &unmade, &mut stopped).await }
+        });
+        tokio::time::sleep(3 * LOOK).await;
+        assert!(unmade.load(Ordering::Relaxed));
+
+        let lock = std::fs::File::create(volume.join("lock")).unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        std::fs::write(volume.join("FORMAT"), "").unwrap();
+        let began = Instant::now();
+        assert_eq!(waiting.await.unwrap(), Ok(true));
+        let took = began.elapsed();
+        assert!(took >= LET_GO && took <= LET_GO + 2 * LOOK, "{took:?}");
+        assert!(!unmade.load(Ordering::Relaxed));
+        assert_eq!(backend::look(&volume).unwrap(), Found::Busy);
     }
 
     /// KEY.5. What `init` leaves on a volume is for the end-to-end tests.
