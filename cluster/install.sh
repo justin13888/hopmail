@@ -43,7 +43,7 @@ cp --reflink=auto "$run/ssh.pub" cluster/guest/setup.sh "$out/assets/k3s" "$out/
 # No root on the host, no privileges and no network: only the device that makes them fast.
 podman run -d --init --name "$name" --label org.hopmail.cluster=machines --network none --device /dev/kvm \
   -v "$run:/work:z" -v "$out/registry:/var/lib/registry:z" localhost/hopmail-cluster-machines >/dev/null
-podman exec "$name" sh -c 'truncate -s 400M /work/assets.raw && make2fs -q -t ext4 -L assets -d /work/pack /work/assets.raw'
+podman exec "$name" sh -c 'truncate -s 400M /work/assets.raw && mkfs.ext4 -q -L assets -d /work/pack /work/assets.raw'
 rm -r "$run/pack"
 for each in relay server drain; do
   machine make "$each"

@@ -52,7 +52,7 @@ case $do in
     xorriso -as mkisofs -quiet -volid cidata -rational-rock -output "$at/seed.iso" "$at/seed" 2>/dev/null
     # What hopmail keeps has a filesystem of its own, small enough to be filled.
     truncate -s 2G "$at/data.raw"
-    make2fs -q -t ext4 -L data -m 0 "$at/data.raw"
+    mkfs.ext4 -q -L data -m 0 "$at/data.raw"
     ;;
   start)
     smtp=
