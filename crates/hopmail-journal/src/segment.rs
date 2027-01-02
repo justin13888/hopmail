@@ -449,8 +449,9 @@ impl Found {
                 return Some(What::Interrupted);
             }
             // Of the last thing written, the first copy may be torn while the second has none of it,
-            // and then the second while the first has it all.
-            let torn = same >= last && bytes.len() <= truth.len();
+            // and then the second while the first has it all. Where a copy is checked, whoever asked
+            // hears of it: one that was only read earlier has the same bytes, and fewer.
+            let torn = same >= last && bytes.len() <= truth.len() && !copied;
             let behind = same == bytes.len() && (copied || live && i == 1);
             if torn && (i == 1 || second.len() == last) || behind {
                 return Some(What::Interrupted);
