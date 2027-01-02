@@ -70,13 +70,16 @@ trap 'exit 130' INT TERM
 
 cluster/install.sh "$run"
 status=0
-"$target/debug/cluster" "$run" --reader "$target/debug/hopmail-reader" "${arguments[@]}" 2>&1 | tee "$run/cluster.log" ||
+# By a path from here: the whole one can be longer than a socket's may be.
+"$target/debug/cluster" "${run#"$PWD/"}" --reader "$target/debug/hopmail-reader" "${arguments[@]}" 2>&1 | tee "$run/cluster.log" ||
   status=$?
 if [[ -z $plant ]]; then
   [[ $status == 0 ]] && passed=1
 elif [[ $status != 0 ]] && grep -Eq 'got 250 and isn.t in|the journal is damaged' "$run/cluster.log"; then
   say "the planted fault was found, as it should be"
   passed=1 status=0
+elif [[ $status != 0 ]]; then
+  say "the run failed, but not by the planted fault, so it says nothing about it" >&2
 else
   say "the server had an fsync taken out, and nothing came of it: this test doesn't find what it should" >&2
   status=1
