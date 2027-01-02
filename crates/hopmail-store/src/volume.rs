@@ -343,7 +343,11 @@ fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn sync_above(path: &Path) -> io::Result<()> {
-    let above = path.parent().unwrap_or(path);
+    let above = match path.parent() {
+        // A bare name is in the current directory, and "" can't be opened.
+        Some(above) if above.as_os_str().is_empty() => Path::new("."),
+        above => above.unwrap_or(path),
+    };
     File::open(above)?.sync_all()
 }
 

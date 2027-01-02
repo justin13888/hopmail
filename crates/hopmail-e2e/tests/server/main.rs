@@ -14,6 +14,8 @@ mod edge;
 mod harness;
 mod jmap;
 
+use std::path::Path;
+
 use serde_json::json;
 
 use harness::{ADA, Ca, EDGE, RELAY, Server, files, signal, wait_for};
@@ -300,16 +302,16 @@ fn a_root_key_made_beforehand_needs_no_writable_place() {
     let (keys, data) = (server.path("keys"), server.path("keys/..2027"));
     create_dir_all(&data).unwrap();
     let key = data.join("root.key");
-    let make = || {
+    let make = |out: &Path| {
         let mut command = server.command(&["root-key", "--out"]);
-        command.arg(&key).output().unwrap()
+        command.current_dir(&data).arg(out).output().unwrap()
     };
-    let made = make();
+    let made = make(Path::new("root.key"));
     assert!(made.status.success());
     let written = std::fs::read_to_string(&key).unwrap();
     let said = String::from_utf8([made.stdout, made.stderr].concat()).unwrap();
     assert!(!said.contains("HOPROOT1-"), "{said}");
-    assert!(!make().status.success(), "never over another");
+    assert!(!make(&key).status.success(), "never over another");
 
     symlink("..2027", keys.join("..data")).unwrap();
     symlink("..data/root.key", keys.join("root.key")).unwrap();
