@@ -57,7 +57,7 @@ Apple Mail has no push from servers like ours: it uses `IDLE` in front and polls
 
 Published, so clients adapt: JMAP's core limits, `MESSAGELIMIT`, `APPENDLIMIT`. Per account: requests at once, bytes in flight, results per page. Past one, a client is slowed, then told `LIMIT` or `429` with a time to return.
 
-An account may have 32 sessions open at each front end. On IMAP that's 32 connections signed in, and the next sign-in is told `LIMIT` at once.
+An account may have 32 sessions open at each front end. On IMAP and JMAP that's 32 connections signed in, and the next sign-in is told `LIMIT` or `429` at once.
 
 ---
 <small>Sign-in: [App passwords](../identity/app-passwords.md) · [Sign-in](../identity/sign-in.md) · Setup: [Clients](../clients/README.md)</small>
