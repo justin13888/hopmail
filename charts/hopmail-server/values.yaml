@@ -121,7 +121,8 @@ networkPolicy:
     # Prometheus. The kubelet's probes aren't affected.
     metrics: []
 
-# For the Prometheus Operator.
+# For the Prometheus Operator, whose CRDs the cluster must have. With `networkPolicy.enabled`, list
+# Prometheus in `networkPolicy.ingress.metrics` too, or HopmailServerDown fires while mail is served.
 serviceMonitor:
   enabled: false
   interval: 30s

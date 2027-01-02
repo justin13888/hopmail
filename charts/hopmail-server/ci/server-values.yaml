@@ -23,5 +23,8 @@ networkPolicy:
   ingress:
     lmtp:
       - podSelector: {matchLabels: {app.kubernetes.io/name: hopmail-drain}}
+    # Prometheus, wherever it runs. Without it, HopmailServerDown fires while mail is served.
+    metrics:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
 serviceMonitor: {enabled: true}
 prometheusRule: {enabled: true}

@@ -24,11 +24,12 @@
       "properties": {
         "rootKey": {
           "type": "string",
-          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$",
           "description": "The name of a Secret with the key `root.key`. Never the key itself"
         },
-        "tls": { "type": "string" },
-        "serviceCa": { "type": "string" }
+        "tls": { "type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$" },
+        "serviceCa": { "type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$" }
       }
     },
     "persistence": {
