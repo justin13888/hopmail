@@ -164,7 +164,7 @@ description = "Every crate depends only on crates in lower layers"
 run = ["scripts/layers.sh --self-test", "scripts/layers.sh"]
 
 [tasks.chart]
-description = "Lint both Helm charts and validate their rendered manifests"
+description = "Lint the Helm charts and validate their rendered manifests"
 run = "scripts/chart.sh check"
 
 [tasks.image]

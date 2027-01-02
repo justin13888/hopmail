@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels: {{- include "hopmail.labels" . | nindent 4 }}
+spec:
+  # Two stores never run on one volume. A StatefulSet ends the old pod before it starts the new one,
+  # also when a pod is deleted or evicted, which a Deployment doesn't promise.
+  replicas: 1
+  # With the default, OrderedReady, a pod that was never ready is never replaced: a config corrected
+  # before the first start wouldn't arrive. With one replica nothing else differs.
+  podManagementPolicy: Parallel
+  serviceName: {{ include "hopmail.name" . }}-internal
+  selector:
+    matchLabels: {{- include "hopmail.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hopmail.selector" . | nindent 8 }}
+        {{- with .Values.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      annotations:
+        checksum/config: {{ .Values.config | sha256sum }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Front ends get 20 seconds to finish what's in hand, and the store 5 after that.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: hopmail-server
+          image: {{ include "hopmail.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Never `init`: what this prints is kept in the node's log files, the recovery key too.
+          args: ["run"{{ range .Values.args }}, {{ . | quote }}{{ end }}]
+          env:
+            - name: HOPMAIL_CONFIG
+              value: /etc/hopmail/config/server.toml
+            {{- with .Values.env }}{{ toYaml . | nindent 12 }}{{ end }}
+          ports:
+            {{- range $name, $port := .Values.ports }}
+            - name: {{ $name }}
+              containerPort: {{ $port }}
+              protocol: TCP
+            {{- end }}
+          {{- if .Values.probes.enabled }}
+          startupProbe:
+            httpGet: {path: /healthz, port: {{ .Values.probes.port }}}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: {{ .Values.probes.port }}}
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: {{ .Values.probes.port }}}
+            periodSeconds: 10
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/hopmail/config
+              readOnly: true
+            # Apart from the certificates, whose directories the front ends may read.
+            - name: root-key
+              mountPath: /etc/hopmail/keys
+              readOnly: true
+            {{- if .Values.secrets.tls }}
+            - name: tls
+              mountPath: /etc/hopmail/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.secrets.serviceCa }}
+            - name: service-ca
+              mountPath: /etc/hopmail/service-ca
+              readOnly: true
+            {{- end }}
+            - name: data
+              mountPath: /var/lib/hopmail
+            # The socket that `kubectl exec … hopmail-server account add` and the like use.
+            - name: run
+              mountPath: /run/hopmail
+            {{- with .Values.volumeMounts }}{{ toYaml . | nindent 12 }}{{ end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "hopmail.name" . }}
+        - name: root-key
+          secret:
+            secretName: {{ .Values.secrets.rootKey }}
+            defaultMode: 0440
+            items: [{key: root.key, path: root.key}]
+        {{- with .Values.secrets.tls }}
+        - name: tls
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0440
+            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+        {{- end }}
+        {{- with .Values.secrets.serviceCa }}
+        - name: service-ca
+          secret:
+            secretName: {{ . }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "hopmail.claim" . }}
+        - name: run
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- with .Values.volumes }}{{ toYaml . | nindent 8 }}{{ end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

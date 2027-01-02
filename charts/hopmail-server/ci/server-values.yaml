@@ -1,0 +1,27 @@
+config: |
+  [telemetry]
+  listen = "[::]:9092"
+  [server]
+  hostname = "mail.example.org"
+  domains = ["example.org"]
+  volume = "/var/lib/hopmail"
+  root_key = "/etc/hopmail/keys/root.key"
+  tls = { cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+  service_ca = "/etc/hopmail/service-ca/ca.crt"
+  [server.imap]
+  listen = "[::]:10993"
+  [server.jmap]
+  listen = "[::]:10443"
+  [server.lmtp]
+  listen = "[::]:10024"
+  [[server.lmtp.peer]]
+  name = "mx.example.org"
+  role = "drain"
+secrets: {rootKey: hopmail-root-key, tls: hopmail-tls, serviceCa: hopmail-service-ca}
+networkPolicy:
+  enabled: true
+  ingress:
+    lmtp:
+      - podSelector: {matchLabels: {app.kubernetes.io/name: hopmail-drain}}
+serviceMonitor: {enabled: true}
+prometheusRule: {enabled: true}

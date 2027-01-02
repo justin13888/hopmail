@@ -1,0 +1,16 @@
+{{- $exec := printf "kubectl -n %s exec -it %s-0 -- hopmail-server" .Release.Namespace (include "hopmail.name" .) -}}
+hopmail-server is installed as {{ include "hopmail.name" . }}. An alpha: nobody's only copy of their mail belongs in it.
+
+On a new volume it runs but isn't ready until a person has made the volume. Have paper at hand:
+
+  {{ $exec }} init
+
+Run it just so, never as a Job or an init container: the recovery key would be in a log. If there was
+a volume before, don't run it: find out why that one isn't mounted.
+
+Then:
+  {{ $exec }} account add ada ada@example.org
+  {{ $exec }} password add ada laptop
+
+Logs:     kubectl -n {{ .Release.Namespace }} logs {{ include "hopmail.name" . }}-0
+The mail: claim {{ include "hopmail.claim" . }}, which stays when the release is uninstalled, but not when the namespace is deleted.

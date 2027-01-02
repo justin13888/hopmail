@@ -1,0 +1,41 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- $sel := printf "namespace=%q, pod=%q" .Release.Namespace (printf "%s-0" (include "hopmail.name" .)) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "hopmail.name" . }}
+  labels:
+    {{- include "hopmail.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  groups:
+    - name: hopmail-server
+      rules:
+        - alert: HopmailErrors
+          expr: sum by (kind) (increase(hopmail_errors_total{ {{- $sel -}} }[15m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "hopmail-server logged {{ "{{ $labels.kind }}" }} errors"
+            description: "Search the logs for kind={{ "{{ $labels.kind }}" }}."
+        - alert: HopmailServerRoleDown
+          expr: min by (role) (hopmail_server_role_up{ {{- $sel -}} }) == 0
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: "hopmail-server's {{ "{{ $labels.role }}" }} hasn't been ready for 5 minutes"
+            description: "It's started again each time it ends; the logs say why it does."
+        - alert: HopmailServerDown
+          expr: absent(hopmail_server_role_up{ {{- $sel -}} })
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: "No hopmail-server has served mail for 10 minutes"
+            description: "The pod isn't running, its volume isn't made yet (the log asks for `init`), or Prometheus can't reach its metrics."
+        - alert: HopmailServerCertificateExpires
+          expr: min by (role) (hopmail_server_certificate_expires_seconds{ {{- $sel -}} }) - time() < {{ .Values.prometheusRule.certificateDays }} * 86400
+          for: 1h
+          labels: {severity: critical}
+          annotations:
+            summary: "The certificate of hopmail-server's {{ "{{ $labels.role }}" }} expires within {{ .Values.prometheusRule.certificateDays }} days"
+            description: "A renewed Secret is picked up without a restart. This one wasn't renewed, or couldn't be loaded (kind=tls)."
+{{- end }}

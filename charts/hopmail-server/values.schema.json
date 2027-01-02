@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["config", "image", "ports", "secrets", "persistence"],
+  "additionalProperties": false,
+  "properties": {
+    "global": {},
+    "config": { "type": "string", "minLength": 1, "description": "server.toml, verbatim" },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string" },
+        "tag": { "type": "string" },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "args": { "type": "array", "items": { "type": "string" } },
+    "secrets": {
+      "type": "object",
+      "required": ["rootKey"],
+      "additionalProperties": false,
+      "properties": {
+        "rootKey": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The name of a Secret with the key `root.key`. Never the key itself"
+        },
+        "tls": { "type": "string" },
+        "serviceCa": { "type": "string" }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingClaim": { "type": "string" },
+        "size": { "type": "string" },
+        "storageClassName": { "type": "string" }
+      }
+    },
+    "ports": {
+      "type": "object",
+      "required": ["metrics"],
+      "additionalProperties": false,
+      "properties": {
+        "imap": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "jmap": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "lmtp": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "metrics": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+        "clusterIP": { "type": "string" },
+        "annotations": { "type": "object" },
+        "loadBalancerClass": { "type": "string" },
+        "externalTrafficPolicy": { "enum": ["Local", "Cluster"] }
+      }
+    },
+    "internalService": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "clusterIP": { "type": "string" }, "annotations": { "type": "object" } }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" }, "port": { "type": "string" } }
+    },
+    "volumes": { "type": "array" },
+    "volumeMounts": { "type": "array" },
+    "env": { "type": "array" },
+    "resources": { "type": "object" },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" },
+    "podAnnotations": { "type": "object" },
+    "podLabels": { "type": "object" },
+    "nodeSelector": { "type": "object" },
+    "tolerations": { "type": "array" },
+    "affinity": { "type": "object" },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "imap": { "type": "array" },
+            "jmap": { "type": "array" },
+            "lmtp": { "type": "array" },
+            "metrics": { "type": "array" }
+          }
+        }
+      }
+    },
+    "serviceMonitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "interval": { "type": "string" },
+        "labels": { "type": "object" }
+      }
+    },
+    "prometheusRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "labels": { "type": "object" },
+        "certificateDays": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}
