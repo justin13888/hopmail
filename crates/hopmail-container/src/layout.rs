@@ -16,7 +16,7 @@ const MIN_CONTENT: u64 = 3952;
 /// Most segments in a file, far below the 2³² that the nonce allows.
 const MAX_SEGMENTS: u64 = 1 << 20;
 
-/// What `len` bytes are padded to: Padmé, and never below the minimum.
+/// What `len` bytes are padded to: the least if they fit in it, otherwise Padmé.
 pub(crate) fn padded(len: u64) -> u64 {
     if len <= MIN_CONTENT {
         return MIN_CONTENT;
