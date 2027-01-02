@@ -1,6 +1,9 @@
 //! Journals that were copied while they were written to (BAK.1), each of the two copies at a moment
 //! of its own.
 
+use proptest::prelude::*;
+use proptest::sample::Index;
+
 use super::sim::{Left, Sim};
 use super::*;
 use crate::{Error, What};
@@ -75,18 +78,25 @@ impl Grown {
         self.ends.iter().filter(|end| **end <= length).count()
     }
 
+    /// Whether that many bytes have the whole tail, which says what the trailer has to be.
+    fn tail_is_whole(&self, length: usize) -> bool {
+        length >= self.bytes.len() - 32
+    }
+
+    /// Where each frame starts, from the head's end on, and where the last one ends.
+    fn frames(&self) -> Vec<usize> {
+        let mut at = vec![self.ends[0]];
+        while let Some(&start) = at.last().filter(|start| !self.tail_is_whole(**start)) {
+            let n = self.bytes[start..].first_chunk().unwrap();
+            at.push(start + 4 + u32::from_be_bytes(*n) as usize);
+        }
+        at
+    }
+
     /// Lengths worth a look: around each place where something ends, and in between.
     fn lengths(&self) -> Vec<usize> {
-        let mut at = Vec::new();
-        let mut frame = self.ends[0];
-        while let Some(n) = self.bytes[frame..].first_chunk() {
-            at.push(frame);
-            frame += 4 + u32::from_be_bytes(*n) as usize;
-            if frame + 32 >= self.bytes.len() {
-                break;
-            }
-        }
-        at.extend([self.bytes.len() - 32, self.bytes.len()]);
+        let mut at = self.frames();
+        at.push(self.bytes.len());
         let around = |at| {
             [
                 at - 20,
@@ -152,14 +162,16 @@ fn any_two_moments_of_a_growing_segment_open() {
             // As it is, a server mustn't open it unless a crash could have left it.
             let strict = open(&grown.copied([first, second]), &grown.keys);
             let (read, _) = read_as(&disk, &grown.keys, Writer::Copied).unwrap();
-            if let Some(cut) = read.cut {
-                assert!(matches!(strict, Err(Error::Lost { .. })), "{what}");
-                let bytes = longest - grown.ends[commit - 1];
-                assert_eq!(cut, bytes as u64, "{what}");
-                cuts += 1;
+            let bytes = if grown.tail_is_whole(longest) {
+                0
             } else {
-                assert!(strict.is_ok(), "{what}");
-            }
+                longest - grown.ends[commit - 1]
+            };
+            assert_eq!(read.cut, (bytes > 0).then_some(bytes as u64), "{what}");
+            // The first copy may have been torn by a crash, if the second ends where the chain does.
+            let torn = second == grown.ends[commit - 1];
+            assert_eq!(strict.is_ok(), bytes == 0 || torn, "{what}");
+            cuts += usize::from(bytes > 0);
             grown.assert_opens(&disk, commit, &what);
         }
     }
@@ -266,6 +278,111 @@ fn what_does_not_look_cut_short_stays_lost() {
         disk.put(&path(copy, "3.ckp"), b"not a checkpoint".to_vec());
     }
     lost(&disk, "a checkpoint after it");
+}
+
+/// A copy whose two files were read at these lengths, with one bit of `copy` flipped at `at`. Whatever
+/// comes after the chain in either is an error, or a cut that's reported (JRN.6).
+fn assert_nothing_is_silent(grown: &Grown, lengths: [usize; 2], copy: usize, at: usize, bit: u8) {
+    let what = format!("{lengths:?}, bit {bit} of byte {at} in copy {copy}");
+    let disk = grown.copied(lengths);
+    let name = path(copy, grown.name);
+    let mut bytes = disk.files()[&name].clone();
+    bytes[at] ^= 1 << bit;
+    disk.put(&name, bytes);
+
+    // The chain goes on as long as either copy has the next frame whole and as it was.
+    let frames = grown.frames();
+    let whole = |copy: usize, start: usize, end: usize| {
+        lengths[copy] >= end
+            && disk.files()[&path(copy, grown.name)][start..end] == grown.bytes[start..end]
+    };
+    let follows = frames.windows(2);
+    let chain = follows.take_while(|f| (0..2).any(|copy| whole(copy, f[0], f[1])));
+    let verified = chain.last().map_or(frames[0], |f| f[1]);
+    let closed = grown.tail_is_whole(verified);
+    let commit = grown.commit(verified);
+    let end = if closed {
+        grown.bytes.len()
+    } else {
+        grown.ends[commit - 1]
+    };
+
+    let (read, replayed) = read_as(&disk, &grown.keys, Writer::Copied).unwrap();
+    assert_eq!(read.position.commit, commit as u64, "{what}");
+    assert_eq!(replayed.contents, grown.states[commit], "{what}");
+    let after = lengths[0].max(lengths[1]).saturating_sub(end);
+    if after > 0 {
+        assert!(
+            read.lost != (read.cut == Some(after as u64)),
+            "{what}: {read:?}"
+        );
+    } else {
+        assert!(!read.lost && read.cut.is_none(), "{what}: {read:?}");
+        // Mended from the other copy, and said to be.
+        let damaged = |f: &crate::Finding| f.path == name && matches!(f.what, What::Damaged(_));
+        assert!(read.findings.iter().any(damaged), "{what}: {read:?}");
+    }
+    // A frame that's all there but for its length can't pass for one that was cut short.
+    let all_there = frames
+        .windows(2)
+        .any(|f| f[0] == verified && at >= f[0] + 4 && lengths[copy] >= f[1]);
+    assert!(read.lost || !all_there, "{what}: {read:?}");
+
+    let before = (disk.files(), disk.steps());
+    match open_as(&disk, &grown.keys, Writer::Copied) {
+        Ok((_, opened, _)) => {
+            assert!(!read.lost, "{what}");
+            assert_eq!(
+                (opened.position, opened.cut),
+                (read.position, read.cut),
+                "{what}"
+            );
+            assert_same(&disk);
+        }
+        Err(Error::Lost { .. }) => {
+            assert!(read.lost, "{what}");
+            assert!(before == (disk.files(), disk.steps()), "{what}: it wrote");
+        }
+        Err(e) => panic!("{what}: {e}"),
+    }
+}
+
+/// Each place where either copy may end, with a byte flipped in each part of each frame.
+#[test]
+fn a_flipped_byte_after_the_chain_is_never_cut_without_a_word() {
+    let grown = grown();
+    let frames = grown.frames();
+    let mut lengths: Vec<_> = frames.iter().flat_map(|&f| [f, f + 2, f + 30]).collect();
+    lengths.push(grown.bytes.len());
+    let mut places: Vec<_> = frames
+        .iter()
+        .flat_map(|&f| [f + 2, f + 3, f + 20])
+        .collect();
+    places.push(grown.bytes.len() - 1);
+    for &first in &lengths {
+        for &second in &lengths {
+            for copy in 0..2 {
+                let length = [first, second][copy];
+                for &at in places.iter().filter(|at| **at < length) {
+                    assert_nothing_is_silent(&grown, [first, second], copy, at, 0);
+                }
+            }
+        }
+    }
+}
+
+/// The same for any length, any byte and any bit.
+#[test]
+fn any_flipped_bit_after_the_head_is_an_error_or_reported() {
+    let grown = grown();
+    let (head, end) = (grown.ends[0], grown.bytes.len());
+    let any = (head..=end, head..=end, 0..2_usize, any::<Index>(), 0..8_u8);
+    proptest!(ProptestConfig::with_cases(4096), |((first, second, copy, at, bit) in any)| {
+        let length = [first, second][copy];
+        prop_assume!(length > head);
+        let at = head + at.index(length - head);
+        assert_nothing_is_silent(&grown, [first, second], copy, at, bit);
+    });
 }
 
 /// JRN.3: a segment that takes the place of one that wasn't copied has another salt, and so another

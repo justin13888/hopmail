@@ -422,7 +422,10 @@ impl Found {
         // A live writer can have got further with the first since the second was read.
         let behind = live && !second.is_empty() && truth.starts_with(second);
         let unsure = first.len() > truth.len() && second.len() < truth.len() && !behind;
-        let lost = !self.closed && !followed && (second.len() > truth.len() || unsure);
+        // Of files that were copied at two moments, the lengths tell nothing: whatever comes after
+        // the chain in either has to look cut short, or it's damage.
+        let after = second.len() > truth.len() || copied && first.len() > truth.len();
+        let lost = !self.closed && !followed && (after || unsure);
         let cut = (lost && copied).then(|| self.cut()).flatten();
         let lost = lost && cut.is_none();
         let copies = [0, 1].map(|i| {
