@@ -26,7 +26,7 @@ hopmail -d --name hopmail -p 993:993 -p 443:443 -p 24:24 $image
 ## In a cluster
 
 > [!NOTE]
-> Nobody has run these steps on a cluster yet. [Rehearse](../storage/backup.md#rehearse) them before you need them.
+> Nobody has run these steps on a cluster yet, only the two pods and what's run in them, with Podman. [Rehearse](../storage/backup.md#rehearse) them before you need them.
 
 The server's image has no shell, and the chart's pod only ever runs the server, so two pods of their own do this: [files.yaml](../../charts/hopmail-server/examples/files.yaml) has a shell beside the volume, and [restore.yaml](../../charts/hopmail-server/examples/restore.yaml) runs `restore`. Set the claim in both, and the version. The names are those of [the example for Flux](deploy-server.md#with-flux): namespace `mail`, release `hopmail`, claim `hopmail-mail`.
 
