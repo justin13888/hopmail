@@ -8,10 +8,11 @@ mod edge;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use hopmail_core::config::{Deliver, DrainFile};
 use hopmail_core::telemetry::kind;
+use hopmail_core::units::Span;
 use hopmail_drain::deliver::{Downstream, Outcome};
 use hopmail_e2e::harness::{lmtp_tls_sink, send, wait_until};
 use rcgen::{CertificateParams, Issuer, KeyPair};
@@ -242,6 +243,30 @@ async fn waits_unless_both_sides_know_each_other(how: &str) {
         );
         assert_eq!(server.mail.try_recv().is_ok(), fine, "{how}, {what}");
     }
+}
+
+/// The handshake may take `timeout`, as the greeting may, and not the whole attempt's four times that.
+#[tokio::test]
+async fn a_server_that_never_shakes_hands_is_given_up_after_the_timeout() {
+    let (dir, ca) = (tempfile::tempdir().unwrap(), Ca::new());
+    std::fs::write(dir.path().join("ca.pem"), ca.cert.pem()).unwrap();
+    ca.write(dir.path(), "mx.example.org", 90);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut config = config(&format!("deliver = {}", deliver(dir.path(), port, AT_ONCE)));
+    let timeout = Duration::from_secs(2);
+    config.timeout = Span(timeout);
+    let downstream = Downstream::new(&config).unwrap();
+    let start = Instant::now();
+    let attempt = downstream.deliver("a@shop.test", "me@mail.internal", b"", b"\r\nhi\r\n");
+    // The connection stays open, and nothing is ever said on it.
+    let (outcome, _silent) = tokio::join!(attempt, listener.accept());
+    let took = start.elapsed();
+    assert!(
+        matches!(&outcome, Outcome::TempFail(reply) if reply.unreached()),
+        "{outcome:?}"
+    );
+    assert!(took >= timeout && took < timeout * 3, "{took:?}");
 }
 
 /// `deliver` out of a drain's config that has nothing else of note.

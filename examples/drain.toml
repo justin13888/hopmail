@@ -19,7 +19,7 @@ seal_recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pu
 deliver = { lmtp = "mail.internal.example.org:24" }
 # For hopmail-server: TLS from the first byte, with a client certificate whose name is the relay's
 # `hostname`. It's reloaded when the files change:
-# deliver = { lmtp = "mail.internal.example.org:24", tls = true, ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+# deliver = { lmtp = "mail.example.org:24", tls = true, ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
 
 [drain.link]
 relay = "mx.example.org:4433"

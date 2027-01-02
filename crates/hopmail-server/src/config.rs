@@ -481,6 +481,8 @@ pub fn is_host_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use hopmail_core::config::{DrainFile, RelayFile};
+
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../examples/server.toml");
@@ -504,6 +506,31 @@ mod tests {
         let config = Config::parse(EXAMPLE).unwrap_or_else(|e| panic!("{e}"));
         assert!(config.lmtp.is_some() && config.imap.is_some() && config.jmap.is_some());
         assert_eq!(config.lmtp.unwrap().peers.len(), 3);
+    }
+
+    /// INB.31, and the drain finds the server by the name in its certificate.
+    #[test]
+    fn the_examples_fit_together() {
+        const RELAY: &str = include_str!("../../../examples/relay.toml");
+        const DRAIN: &str = include_str!("../../../examples/drain.toml");
+        let server = Config::parse(EXAMPLE).unwrap();
+        let lmtp = server.lmtp.unwrap();
+        let drains = lmtp.peers.iter().filter(|p| p.role == PeerRole::Drain);
+        let drains: Vec<_> = drains.map(|p| p.name.as_str()).collect();
+        let relay = RelayFile::parse(RELAY).unwrap().relay;
+        assert_eq!(drains, [relay.hostname]);
+
+        // With the line for hopmail-server in place of the other.
+        let lines = DRAIN.lines().filter(|l| !l.starts_with("deliver = "));
+        let lines = lines.map(|l| match l.strip_prefix("# deliver = ") {
+            Some(_) => &l[2..],
+            None => l,
+        });
+        let drain: Vec<_> = lines.collect();
+        let deliver = DrainFile::parse(&drain.join("\n")).unwrap().drain.deliver;
+        assert!(deliver.tls && deliver.cert.is_some());
+        let at = format!("{}:{}", server.hostname, lmtp.listener.listen.port());
+        assert_eq!(deliver.lmtp, Some(at));
     }
 
     /// CFG.3.

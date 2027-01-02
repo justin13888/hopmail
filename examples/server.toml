@@ -32,11 +32,12 @@ listen = "[::]:24"
 
 # Who may deliver, by the name in its certificate, and as what.
 [[server.lmtp.peer]]
-name = "mx.example.org"
+name = "edge.example.org"
 role = "edge"
 
+# The drain's certificate is for the `hostname` in relay.toml (INB.31).
 [[server.lmtp.peer]]
-name = "drain.example.org"
+name = "mx.example.org"
 role = "drain"
 
 [[server.lmtp.peer]]

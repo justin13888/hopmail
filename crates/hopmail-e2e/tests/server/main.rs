@@ -106,6 +106,17 @@ async fn mail_the_drain_delivers_is_read_by_imap() {
     assert!(sent.starts_with("250"), "{sent}");
     let read = wait_for("the message", || server.messages().pop());
     assert!(read.1.ends_with(&format!("{text}\r\n")), "{}", read.1);
+
+    // The drain's mark for a disabled alias, which counts from no other peer.
+    let sent = hopmail_e2e::harness::send(smtp, "old@example.org", text).await;
+    assert!(sent.starts_with("250"), "{sent}");
+    let junk = wait_for("the message in Junk", || {
+        let (mut imap, _) = server.inbox();
+        imap.ok("SELECT Junk");
+        imap.messages().pop()
+    });
+    assert!(junk.1.contains("\r\nX-Spam-Flag: YES\r\n"), "{}", junk.1);
+    assert_eq!(server.messages(), [read], "only the first is in the inbox");
 }
 
 /// PWD.8.

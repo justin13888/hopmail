@@ -7,11 +7,13 @@ use hopmail_core::config::{DrainFile, RelayFile};
 use hopmail_core::secret::ExposeSecret as _;
 use hopmail_drain::metrics::DrainMetrics;
 use hopmail_e2e::harness::{free_port, free_udp_port, link_key, wait_for_port};
+use hopmail_relay::model::AliasState;
 use tokio::sync::watch;
 
-/// Starts the two with their files in `dir`. Mail to `shop@example.org` goes to `target`, the way
-/// `deliver` says, which is the TOML of `drain.deliver`. Gives the relay's SMTP port, the drain's
-/// metrics, and what stops both once it's true or gone.
+/// Starts the two with their files in `dir`. Mail to `shop@example.org`, and to `old@example.org`,
+/// which is disabled, goes to `target`, the way `deliver` says, which is the TOML of
+/// `drain.deliver`. Gives the relay's SMTP port, the drain's metrics, and what stops both once it's
+/// true or gone.
 pub async fn start(
     dir: &Path,
     hostname: &str,
@@ -73,7 +75,7 @@ relay_key = "{relay_key}"
     let (stop, stopped) = watch::channel(false);
     let mut registry = prometheus_client::registry::Registry::default();
     let parts = hopmail_relay::run::open(&relay, &mut registry).unwrap();
-    add_alias(&parts).await;
+    add_aliases(&parts).await;
     let deps = hopmail_relay::run::Deps {
         verify: Arc::new(hopmail_relay::auth::Offline::default()),
     };
@@ -94,7 +96,7 @@ relay_key = "{relay_key}"
     (smtp, metrics, stop)
 }
 
-async fn add_alias(parts: &hopmail_relay::run::Parts) {
+async fn add_aliases(parts: &hopmail_relay::run::Parts) {
     let user = hopmail_relay::model::User {
         id: "local:me".into(),
         name: "me".into(),
@@ -105,10 +107,15 @@ async fn add_alias(parts: &hopmail_relay::run::Parts) {
         created_at: 0,
     };
     parts.aliases.ensure_user(user).await.unwrap();
-    let alias = hopmail_relay::aliases::NewAlias {
-        email: Some("shop@example.org".into()),
-        state: Some(hopmail_relay::model::AliasState::Enabled),
-        ..Default::default()
-    };
-    parts.aliases.create("local:me", alias).await.unwrap();
+    for (email, state) in [
+        ("shop@example.org", AliasState::Enabled),
+        ("old@example.org", AliasState::Disabled),
+    ] {
+        let alias = hopmail_relay::aliases::NewAlias {
+            email: Some(email.into()),
+            state: Some(state),
+            ..Default::default()
+        };
+        parts.aliases.create("local:me", alias).await.unwrap();
+    }
 }

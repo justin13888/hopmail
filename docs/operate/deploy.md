@@ -60,16 +60,16 @@ mkdir ~/hopmail-try && sed "s|/var/lib/hopmail|$HOME/hopmail-try/volume|; s|/etc
 cd ~/hopmail-try && mkdir tls && export HOPMAIL_CONFIG="$PWD/server.toml"
 openssl req -x509 -newkey ed25519 -nodes -subj /CN=try -keyout ca.key -out tls/service-ca.crt
 sign() { openssl req -x509 -CA tls/service-ca.crt -CAkey ca.key -newkey ed25519 -nodes -subj "/CN=$1" -addext "subjectAltName=DNS:$1" -addext basicConstraints=critical,CA:FALSE -keyout "$2.key" -out "$2.crt"; }
-sign mail.example.org tls/tls && sign mx.example.org mx
+sign mail.example.org tls/tls && sign edge.example.org edge
 hopmail-server config check && hopmail-server init
 ```
 
-Then run it, make an account and an app password, deliver a message as `mx.example.org`, and read it. The server runs on even once the terminal is closed: `kill %1` in the same one stops it.
+Then run it, make an account and an app password, deliver a message as `edge.example.org`, and read it. The server runs on even once the terminal is closed: `kill %1` in the same one stops it.
 
 ```sh
 hopmail-server run 2> server.log & sleep 2
 hopmail-server account add ada ada@example.org && password=$(hopmail-server password add ada laptop)
-printf '%s\r\n' 'LHLO mx.example.org' 'MAIL FROM:<bob@shop.example>' 'RCPT TO:<ada@example.org>' DATA 'Subject: It works' '' 'Hello, Ada.' . QUIT | openssl s_client -quiet -connect 127.0.0.1:1024 -cert mx.crt -key mx.key -CAfile tls/service-ca.crt
+printf '%s\r\n' 'LHLO edge.example.org' 'MAIL FROM:<bob@shop.example>' 'RCPT TO:<ada@example.org>' DATA 'Subject: It works' '' 'Hello, Ada.' . QUIT | openssl s_client -quiet -connect 127.0.0.1:1024 -cert edge.crt -key edge.key -CAfile tls/service-ca.crt
 curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1: --user "ada@example.org:$password" 'imaps://mail.example.org:10993/INBOX;MAILINDEX=1'
 ```
 
