@@ -15,6 +15,7 @@ use hopmail_model::{
 };
 use hopmail_parse::MessageReader;
 use serde_json::json;
+use tokio::sync::watch;
 
 use super::Setup;
 use crate::{Jmap, Limits};
@@ -37,6 +38,10 @@ struct Trouble {
     judge: Mutex<Option<Judge>>,
     /// What every upload is answered.
     no_upload: Mutex<Option<Error>>,
+    /// How often the store has started again, which ends every session before that.
+    restarts: watch::Sender<usize>,
+    /// Whether nobody has heard yet that it did.
+    unheard: watch::Sender<bool>,
 }
 
 impl Trouble {
@@ -70,6 +75,8 @@ impl Trouble {
 struct Troubled {
     session: Arc<dyn Session>,
     trouble: Arc<Trouble>,
+    /// The restarts before it.
+    since: usize,
 }
 
 struct Door(Arc<dyn SignIn>, Arc<Trouble>);
@@ -84,7 +91,12 @@ impl SignIn for Door {
     ) -> Result<Arc<dyn Session>> {
         let session = self.0.sign_in(who, what, from).await?;
         let trouble = self.1.clone();
-        Ok(Arc::new(Troubled { session, trouble }))
+        let since = *trouble.restarts.borrow();
+        Ok(Arc::new(Troubled {
+            session,
+            trouble,
+            since,
+        }))
     }
 }
 
@@ -94,10 +106,23 @@ impl Session for Troubled {
         self.session.protocol()
     }
     async fn profile(&self) -> Result<Profile> {
+        if *self.trouble.restarts.borrow() > self.since {
+            return Err(Error::SessionEnded(Ended::Closed));
+        }
         self.session.profile().await
     }
     async fn ended(&self) -> Ended {
-        self.session.ended().await
+        // Another process has to be asked, so it's never there at once.
+        tokio::task::yield_now().await;
+        let mut restarts = self.trouble.restarts.subscribe();
+        let mut unheard = self.trouble.unheard.subscribe();
+        tokio::select! {
+            ended = self.session.ended() => ended,
+            _ = async {
+                let _ = restarts.wait_for(|n| *n > self.since).await;
+                unheard.wait_for(|unheard| !unheard).await.is_ok()
+            } => Ended::Closed,
+        }
     }
     async fn state(&self) -> Result<State> {
         self.session.state().await
@@ -240,6 +265,46 @@ async fn a_lost_answer_is_asked_for_again() {
     trouble.lose.store(2, SeqCst);
     let args = json!({"create": {"a": {"name": "B"}}});
     assert_eq!(setup.fails("Mailbox/set", args).await, "serverUnavailable");
+}
+
+/// Who stays connected is signed in again, and never told that the password is wrong.
+#[tokio::test]
+async fn a_connection_outlives_the_sessions_of_a_store_that_starts_again() {
+    let (setup, trouble) = troubled().await;
+    let client = setup.connect();
+    let status = async || {
+        let sent = client.get("/.well-known/jmap");
+        let sent = sent.header("authorization", &setup.password()).send();
+        sent.await.status().as_u16()
+    };
+    for _ in 0..3 {
+        assert_eq!(status().await, 200);
+        trouble.restarts.send_modify(|n| *n += 1);
+    }
+}
+
+/// A request can meet the end of its session before anyone has heard of it. Nothing is wrong with
+/// the password then, so the client is only told to come back.
+#[tokio::test]
+async fn a_session_found_closed_before_its_end_is_heard_of_is_no_wrong_password() {
+    let (setup, trouble) = troubled().await;
+    let client = setup.connect();
+    let ask = async || {
+        let sent = client.get("/.well-known/jmap");
+        let sent = sent.header("authorization", &setup.password());
+        sent.send().await
+    };
+    assert_eq!(ask().await.status().as_u16(), 200);
+    trouble.unheard.send_replace(true);
+    trouble.restarts.send_modify(|n| *n += 1);
+    for _ in 0..2 {
+        let answer = ask().await;
+        assert_eq!(answer.status().as_u16(), 503);
+        assert_eq!(answer.header("retry-after"), Some("1"));
+        assert_eq!(answer.header("www-authenticate"), None);
+    }
+    trouble.unheard.send_replace(false);
+    assert_eq!(ask().await.status().as_u16(), 200);
 }
 
 /// FLO.6: the old state is the one right before, also if something else came in between.

@@ -69,6 +69,7 @@ hopmail-server run 2> server.log & sleep 2
 hopmail-server account add ada ada@example.org && password=$(hopmail-server password add ada laptop)
 printf '%s\r\n' 'LHLO edge.example.org' 'MAIL FROM:<bob@shop.example>' 'RCPT TO:<ada@example.org>' DATA 'Subject: It works' '' 'Hello, Ada.' . QUIT | openssl s_client -quiet -connect 127.0.0.1:1024 -cert edge.crt -key edge.key -CAfile tls/service-ca.crt
 curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1: --user "ada@example.org:$password" 'imaps://mail.example.org:10993/INBOX;MAILINDEX=1'
+curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1:10443 --user "ada@example.org:$password" https://mail.example.org/.well-known/jmap  # where a JMAP client begins
 ```
 
 ## Relay and drain

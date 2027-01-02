@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use hopmail_core::telemetry::kind;
 use hopmail_core::tls::{LOOK, REMIND};
 use hopmail_imap::Imap;
+use hopmail_jmap::Jmap;
 use hopmail_lmtp::Lmtp;
 use hopmail_model::{Client, Delivery, EdgeChecks, Parsers, SignIn};
-use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -94,9 +94,7 @@ pub fn protocol(role: Role, parts: &Parts) -> Option<Arc<dyn Protocol>> {
         Role::Store | Role::Parse => return None,
         Role::Lmtp => Arc::new(lmtp(parts)),
         Role::Imap => Arc::new(imap(parts)),
-        Role::Jmap => Arc::new(Goodbye(
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )),
+        Role::Jmap => Arc::new(jmap(parts)),
     })
 }
 
@@ -123,6 +121,14 @@ fn imap(parts: &Parts) -> Imap {
     Imap::new(settings, parts.sign_in.clone(), parts.parsers.clone())
 }
 
+fn jmap(parts: &Parts) -> Jmap {
+    // What clients are told to go on with. They find the server at the port of `https`, whichever
+    // one it's listening on behind that.
+    let origin = format!("https://{}", parts.settings.hostname);
+    let limits = hopmail_jmap::Limits::new(parts.max_message);
+    Jmap::new(origin, limits, parts.sign_in.clone(), parts.parsers.clone())
+}
+
 #[async_trait]
 impl Protocol for Lmtp {
     async fn serve(&self, connection: Connection) {
@@ -142,15 +148,10 @@ impl Protocol for Imap {
     }
 }
 
-/// Says that the protocol isn't there, and closes.
-struct Goodbye(&'static [u8]);
-
 #[async_trait]
-impl Protocol for Goodbye {
-    async fn serve(&self, mut connection: Connection) {
-        // Whether the client still listens doesn't matter.
-        let _ = connection.stream.write_all(self.0).await;
-        let _ = connection.stream.shutdown().await;
+impl Protocol for Jmap {
+    async fn serve(&self, connection: Connection) {
+        Self::serve(self, connection.stream, connection.stop).await;
     }
 }
 
@@ -361,12 +362,12 @@ pub async fn watch_files(tls: Arc<Tls>, reload: Arc<tokio::sync::Notify>) {
 mod tests {
     use hopmail_model::memory::{FakeParser, MemoryStore};
     use tempfile::TempDir;
-    use tokio::io::{AsyncReadExt as _, DuplexStream};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::tls::Clients;
-    use crate::tls::tests::{Ca, connect};
+    use crate::tls::tests::{Ca, connect, open};
 
     struct Pipes(mpsc::Receiver<DuplexStream>);
 
@@ -608,10 +609,14 @@ mod tests {
     #[tokio::test]
     async fn each_role_speaks_its_protocol() {
         let store = Arc::new(MemoryStore::new(Arc::new(FakeParser)));
-        for (role, says) in [
-            (Role::Lmtp, "220 "),
-            (Role::Imap, "* OK "),
-            (Role::Jmap, "HTTP/1.1 503 "),
+        let http = "GET /.well-known/jmap HTTP/1.1\r\nHost: x\r\n\r\n";
+        let http2 = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        for (role, asked, at, says) in [
+            (Role::Lmtp, "", 0, "220 "),
+            (Role::Imap, "", 0, "* OK "),
+            (Role::Jmap, http, 0, "HTTP/1.1 401 "),
+            // It begins with its settings. After a length, they're a frame of type 4.
+            (Role::Jmap, http2, 3, "\x04"),
         ] {
             let parts = Parts {
                 settings: FrontSettings {
@@ -632,10 +637,17 @@ mod tests {
                 parsers: Arc::new(FakeParser),
             };
             let server = server(protocol(role, &parts).unwrap(), 10);
-            let heard = server.as_peer("mta.example.org").await;
+            let client = server.ca.client(Some((&server.service, "mta.example.org")));
+            let mut stream = open(client, server.pipe().await).await.unwrap();
+            stream.write_all(asked.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut heard = [0; 100];
+            let n = stream.read(&mut heard).await.unwrap();
+            let heard = &heard[at..n];
             assert!(
-                heard.starts_with(says) && heard.ends_with("\r\n"),
-                "{heard}"
+                heard.starts_with(says.as_bytes()),
+                "{role}: {}",
+                heard.escape_ascii()
             );
         }
     }

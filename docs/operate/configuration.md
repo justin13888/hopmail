@@ -51,7 +51,7 @@ hopmail-server has no `sandbox` table: its roles are always [confined](../archit
 | `max_message_size` | `50MiB` | `1MiB` to `1GiB`, in and out |
 | `max_connections` | `1024` | Open at once, for each front end. One account may have [32 sessions](../mail/access.md#limits) of its own at each. A connection whose client vanished is closed within 7 minutes; behind an ingress, noticing that is the ingress's part |
 | `imap.listen` | `[::]:993` | |
-| `jmap.listen` | `[::]:443` | |
+| `jmap.listen` | `[::]:443` | JMAP sends its clients to `https://` and `hostname`, so whatever is in front has to be at port 443 |
 | `lmtp.listen` | `[::]:24` | |
 | `lmtp.tls.cert`, `lmtp.tls.key` | `server.tls` | A certificate of its own for LMTP, such as one from the service CA |
 | `[[lmtp.peer]]` `name`, `role` | at least one | Who may deliver, by the one name in its certificate that's listed here, as `edge`, `drain` or `mta` ([INB.30](../mail/inbound.md#bring-your-own-mta) to INB.32) |

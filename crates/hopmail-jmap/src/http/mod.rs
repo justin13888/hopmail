@@ -4,6 +4,7 @@ mod events;
 mod files;
 mod load;
 mod reply;
+mod sent;
 mod sign_in;
 mod stream;
 
@@ -29,7 +30,7 @@ use tokio::sync::{Mutex, watch};
 
 pub(crate) use self::load::Load;
 use self::reply::Reply;
-use self::sign_in::{SignedIn, Who};
+use self::sign_in::{People, SignedIn, Who};
 use self::stream::{Activity, Busy, Watched};
 use crate::call::{BadRequest, Request};
 use crate::table::Table;
@@ -49,7 +50,7 @@ pub(crate) struct Front {
 /// One connection, and everything kept for it.
 pub(crate) struct Connection {
     front: Arc<Front>,
-    signed_in: Mutex<Vec<Arc<SignedIn>>>,
+    people: Mutex<People>,
     stop: watch::Receiver<bool>,
     activity: Arc<Activity>,
 }
@@ -94,10 +95,12 @@ impl Jmap {
             stopped(stop).await;
             activity.done().await;
         };
+        let stalled = activity.outbox.stalled(self.0.limits.stalled);
         tokio::select! {
             // How a client leaves is its own business.
             _ = served => {}
             () = finished => {}
+            () = stalled => tracing::debug!("a client left its answers, so its connection is closed"),
         }
     }
 
@@ -115,11 +118,12 @@ impl Jmap {
                 files::download,
                 events::event_source,
             ])
+            .intercept(sent::InPieces)
             // A browser that was once given the password sends it along with any site's forms.
             .intercept(kynos::middleware::csrf::Csrf::new())
             .build(Connection {
                 front: self.0.clone(),
-                signed_in: Mutex::default(),
+                people: Mutex::default(),
                 stop,
                 activity,
             })
@@ -250,9 +254,10 @@ async fn run(who: &SignedIn, here: &Here, raw: Raw) -> Result<Reply, Reply> {
     if !is_json(&raw.headers) {
         return Err(Reply::refused("notJSON", "send it as application/json"));
     }
-    let turn = who.share.requests.take(1).await;
-    let _turn = turn.ok_or_else(|| Reply::busy("maxConcurrentRequests"))?;
-    let (bytes, _held) = files::collect(who, raw, limits.request_size, "maxSizeRequest").await?;
+    let busy = || Reply::busy("maxConcurrentRequests");
+    let turn = who.presence.request().await.ok_or_else(busy)?;
+    // The turn is what bounds it. Files that take all the room there is mustn't keep mail away.
+    let (bytes, _) = files::collect(None, raw, limits.request_size, "maxSizeRequest").await?;
     let request = json::read(&bytes, limits.request_weight()).map_err(|why| match why {
         json::Unread::Json => Reply::refused("notJSON", "this isn't the JSON that JMAP takes"),
         json::Unread::TooHeavy => Reply::over("maxSizeRequest"),
@@ -270,11 +275,16 @@ async fn run(who: &SignedIn, here: &Here, raw: Raw) -> Result<Reply, Reply> {
     let call = Call::new(
         profile.account,
         &*who.session,
-        &*who.parser,
+        &*who.presence.parser,
         limits,
         &front.table,
     );
     let mut answer = call.run(request).await;
     answer["sessionState"] = session_object(front, &profile)["state"].take();
-    Ok(Reply::json(StatusCode::OK, &answer))
+    let (size, body) = sent::answer(answer, turn).map_err(|error| {
+        tracing::error!(kind = kind::PANIC, %error, "an answer can't be written");
+        Reply::error(StatusCode::INTERNAL_SERVER_ERROR, "this didn't work")
+    })?;
+    Ok(Reply::new(StatusCode::OK, "application/json", body)
+        .header(header::CONTENT_LENGTH, size.into()))
 }
