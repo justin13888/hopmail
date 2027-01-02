@@ -12,7 +12,9 @@ umask 077
 export PODMAN_COMPOSE_WARNING_LOGS=false
 
 if [[ ${1-} == reset ]]; then
-  podman ps -aq --filter "label=com.docker.compose.project.working_dir=$(pwd -P)" | xargs -r podman rm -f >/dev/null
+  # Newest first and one by one, since podman removes none that another depends on.
+  podman ps -aq --sort created --filter "label=com.docker.compose.project.working_dir=$(pwd -P)" |
+    tac | xargs -rn1 podman rm -f >/dev/null
   rm -rf .dev
   echo "dev: removed the containers and .dev/"
   exit
@@ -40,7 +42,7 @@ if [[ ! -f .dev/tls/ca.crt ]]; then
   certificate() { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 "$@" 2>/dev/null; }
   ca=$(mktemp -d)
   trap 'rm -rf "$ca"' EXIT
-  certificate -subj "/CN=hopmail dev" -keyout "$ca/ca.key" -out "$ca/ca.crt"
+  certificate -subj "/CN=hopmail dev" -addext keyUsage=critical,keyCertSign -keyout "$ca/ca.key" -out "$ca/ca.crt"
   signed() {
     certificate -CA "$ca/ca.crt" -CAkey "$ca/ca.key" -subj "/CN=$1" -addext "subjectAltName=DNS:$1" \
       -addext basicConstraints=critical,CA:FALSE -keyout ".dev/tls/$2.key" -out ".dev/tls/$2.crt"
@@ -99,14 +101,14 @@ cat <<EOF
 
 hopmail is up.
 
-  IMAP       localhost, port 10993, SSL/TLS
+  IMAP       localhost, port 10993, SSL/TLS, normal password
   User       me@example.test
   Password   $(<.dev/server/password)
   Trust      $PWD/.dev/tls/ca.crt
 
 Mail to shop@example.test arrives $inbox. Send some:
 
-  printf 'From: bob@shop.example\nSubject: It works\n\nHello.\n' | curl --crlf -T - smtp://127.0.0.1:2525 --mail-from bob@shop.example --mail-rcpt shop@example.test
+  printf 'From: bob@shop.example\nSubject: It works\n\nHello.\n' | curl -sS --crlf -T - smtp://127.0.0.1:2525 --mail-from bob@shop.example --mail-rcpt shop@example.test
 
 Logs    podman compose -f compose.dev.yaml logs -f
 Stop    podman compose -f compose.dev.yaml stop
