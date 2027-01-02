@@ -202,10 +202,47 @@ enum Phase {
     Command,
     /// The rest of a command line that was refused before its end.
     SkipLine,
-    Data(DataReceiver),
+    Data(Incoming),
     Bdat(BdatReceiver),
     /// BDAT after a refused transaction: discard the chunk.
     BdatDiscard(BdatReceiver),
+}
+
+/// The content of a message sent with DATA, as it arrives: where it ends, and its dots taken out.
+struct Incoming {
+    receiver: DataReceiver,
+    /// The last read ended in a CR, which is passed on with what follows it.
+    held: bool,
+}
+
+impl Incoming {
+    fn new() -> Self {
+        let mut receiver = DataReceiver::new();
+        // It knows a line's beginning only by the end of the one before, and the first line has
+        // none. Without this, `.` alone wouldn't end an empty message.
+        receiver.ingest(&mut b"\r\n".iter(), &mut Vec::new());
+        Self {
+            receiver,
+            held: false,
+        }
+    }
+
+    /// Takes what belongs to the message off `it`. Returns its content, and whether it's all there.
+    fn take(&mut self, it: &mut std::slice::Iter<'_, u8>) -> (Zeroizing<Vec<u8>>, bool) {
+        // Unescaping only shrinks, so with room for the CR held back this never reallocates.
+        let mut chunk = Zeroizing::new(Vec::with_capacity(it.len() + 1));
+        if self.held {
+            chunk.push(b'\r');
+        }
+        let done = self.receiver.ingest(it, &mut chunk);
+        // The receiver takes the CR of the last line back out of `chunk` when it sees the LF, which
+        // may come with the next read.
+        self.held = !done && chunk.last() == Some(&b'\r');
+        if self.held {
+            chunk.pop();
+        }
+        (chunk, done)
+    }
 }
 
 /// The most sealed targets and notes one message carries, in bytes. The drain takes 1 `MiB` beyond
@@ -716,10 +753,8 @@ impl Session {
                         }
                         phase = Phase::Command;
                     }
-                    Phase::Data(dr) => {
-                        // Unescaping only shrinks, so this never reallocates.
-                        let mut chunk = Zeroizing::new(Vec::with_capacity(it.len()));
-                        let done = dr.ingest(&mut it, &mut chunk);
+                    Phase::Data(incoming) => {
+                        let (chunk, done) = incoming.take(&mut it);
                         self.consume(&chunk).await;
                         if done {
                             phase = Phase::Command;
@@ -1327,7 +1362,7 @@ impl Session {
                 "2.0.0",
                 "End data with <CR><LF>.<CR><LF>",
             );
-            Some(Phase::Data(DataReceiver::new()))
+            Some(Phase::Data(Incoming::new()))
         }
     }
 
@@ -1410,13 +1445,15 @@ impl Session {
             draft.abort().await;
             return fail(self, 552, "5.3.4", "Message too big", "size");
         }
-        if body.header_overflow {
-            draft.abort().await;
-            return fail(self, 552, "5.3.4", "Header section too big", "header_size");
-        }
+        // Before the size of the header section, which isn't counted on after a NUL: whether it was
+        // over the limit by then depends on where the reads ended.
         if body.nul {
             draft.abort().await;
             return fail(self, 550, "5.6.0", "NUL byte in message", "nul");
+        }
+        if body.header_overflow {
+            draft.abort().await;
+            return fail(self, 552, "5.3.4", "Header section too big", "header_size");
         }
         if body.section.malformed {
             draft.abort().await;
@@ -1688,11 +1725,9 @@ impl Session {
     }
 }
 
-/// Runs one SMTP session over `input`, with offline checks and no TLS or link: messages that pass
-/// are spooled. For `fuzz/`.
-#[cfg(feature = "fuzzing")]
-#[doc(hidden)]
-pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
+/// A session with offline checks and no TLS or link: messages that pass are spooled.
+#[cfg(any(test, feature = "fuzzing"))]
+fn offline_session(parts: &crate::run::Parts) -> Session {
     let ctx = Arc::new(Context {
         cfg: Arc::clone(&parts.cfg),
         spool: parts.spool.clone(),
@@ -1705,10 +1740,18 @@ pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
         tls: None,
         link: None,
     });
+    Session::new(ctx, IpAddr::from([192, 0, 2, 1]))
+}
+
+/// Runs one SMTP session over `input`, with offline checks and no TLS or link: messages that pass
+/// are spooled. For `fuzz/`.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(client);
     let (_stop, rx) = tokio::sync::watch::channel(false);
-    let mut session = Session::new(ctx, IpAddr::from([192, 0, 2, 1]));
+    let mut session = offline_session(parts);
     let feed = async {
         let _ = wr.write_all(input).await;
         let _ = wr.shutdown().await;
@@ -1774,7 +1817,9 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
 
     use super::*;
+    use std::pin::Pin;
     use std::sync::Mutex;
+    use std::task::{self, Poll};
 
     /// Runs `f` with JSON logging into a buffer at info, and returns the lines.
     fn logged(f: impl FnOnce()) -> Vec<String> {
@@ -1792,6 +1837,226 @@ mod tests {
         tracing::subscriber::with_default(subscriber, f);
         let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         out.lines().map(str::to_owned).collect()
+    }
+
+    /// A client whose every read is one of `reads`, and who then hangs up.
+    struct Scripted {
+        reads: std::collections::VecDeque<Vec<u8>>,
+        replies: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncRead for Scripted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(mut read) = self.reads.pop_front() {
+                let rest = read.split_off(read.len().min(buf.remaining()));
+                buf.put_slice(&read);
+                if !rest.is_empty() {
+                    self.reads.push_front(rest);
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.replies.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A relay that takes messages of up to `max` bytes.
+    fn relay(max: u64) -> (tempfile::TempDir, crate::run::Parts) {
+        use hopmail_core::link::LinkKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("dkey"), HashKey::generate().to_hex().as_str()).unwrap();
+        LinkKey::create(&at("link.key")).unwrap();
+        let toml = format!(
+            r#"
+[relay]
+hostname = "mx.example.org"
+domains = ["example.org"]
+listen = "127.0.0.1:1"
+data_dir = "{data}"
+directory_key_file = "{dkey}"
+default_target = "me@mail.internal"
+seal = {{ none = true }}
+link = {{ listen = "127.0.0.1:0", key = "{key}", drain_key = "{drain}" }}
+limits = {{ banner_delay = "0s" }}
+"#,
+            data = at("data").display(),
+            dkey = at("dkey").display(),
+            key = at("link.key").display(),
+            drain = LinkKey::create(&at("drain.key")).unwrap().0.public(),
+        );
+        let mut cfg = hopmail_core::config::RelayFile::parse(&toml).unwrap().relay;
+        cfg.limits.max_message_size = hopmail_core::units::ByteSize(max);
+        let parts = crate::run::open(&cfg, &mut prometheus_client::registry::Registry::default());
+        (dir, parts.unwrap())
+    }
+
+    const ENVELOPE: &str =
+        "MAIL FROM:<a@shop.test>\r\nRCPT TO:<postmaster@example.org>\r\nDATA\r\n";
+
+    /// Sends [`ENVELOPE`], then `reads`. Gives the replies after the first `354`, without message
+    /// ids, and the messages that were kept.
+    async fn converse(parts: &crate::run::Parts, reads: &[&[u8]]) -> (String, Vec<Vec<u8>>) {
+        let replies = Arc::default();
+        let hello = format!("EHLO client.test\r\n{ENVELOPE}").into_bytes();
+        let stream = Scripted {
+            reads: std::iter::once(hello)
+                .chain(reads.iter().map(|r| r.to_vec()))
+                .filter(|r| !r.is_empty())
+                .collect(),
+            replies: Arc::clone(&replies),
+        };
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let mut session = offline_session(parts);
+        session.run(Box::new(stream), stopped).await;
+        if let Some(draft) = session.draft.take() {
+            draft.abort().await;
+        }
+
+        let replies = String::from_utf8(replies.lock().unwrap().clone()).unwrap();
+        let (_, replies) = replies.split_once("\r\n354 ").unwrap();
+        let (_, replies) = replies.split_once("\r\n").unwrap();
+        let mut out = String::new();
+        let mut kept = Vec::new();
+        for line in replies.split_inclusive("\r\n") {
+            let Some((queued, id)) = line.split_once("Queued as ") else {
+                out.push_str(line);
+                continue;
+            };
+            out.push_str(queued);
+            out.push_str("Queued\r\n");
+            let id = id.trim_end().parse().unwrap();
+            let frame = std::fs::read(parts.spool.path_of(id)).unwrap();
+            let frame = hopmail_core::secret::SecretVec::from_vec(frame);
+            let opened = hopmail_core::seal::parse_frame(&frame).unwrap();
+            kept.push(opened.message.to_vec());
+            parts.spool.remove(id).await.unwrap();
+        }
+        assert_eq!(parts.spool.usage().messages, 0, "only what a reply said");
+        (out, kept)
+    }
+
+    /// Checks that `wire`, sent after DATA, is answered with `codes` and leaves `kept`: in one
+    /// read, in two that meet at any byte, and a byte at a time.
+    async fn however_it_is_cut(
+        parts: &crate::run::Parts,
+        wire: &str,
+        codes: &[&str],
+        kept: &[&str],
+    ) {
+        let whole = converse(parts, &[wire.as_bytes()]).await;
+        let got: Vec<_> = whole.0.lines().collect();
+        assert_eq!(got.len(), codes.len(), "{wire:?}: {got:?}");
+        for (line, code) in got.iter().zip(codes) {
+            assert!(line.starts_with(code), "{wire:?}: {got:?}");
+        }
+        let messages: Vec<_> = kept.iter().map(|m| m.as_bytes().to_vec()).collect();
+        assert_eq!(whole.1, messages, "{wire:?}");
+        for at in 1..wire.len() {
+            let (a, b) = wire.as_bytes().split_at(at);
+            assert_eq!(converse(parts, &[a, b]).await, whole, "{wire:?} at {at}");
+        }
+        let bytes: Vec<_> = wire.as_bytes().chunks(1).collect();
+        assert_eq!(converse(parts, &bytes).await, whole, "{wire:?} in bytes");
+    }
+
+    #[tokio::test]
+    async fn a_message_is_taken_the_same_however_it_is_cut() {
+        let (_dir, parts) = relay(1000);
+        let first = "From: a@shop.test\r\n\r\n.\r\n.a\r\n\r\n";
+        let second = "From: b@shop.test\r\n\r\ntwo\r\n";
+        let wire = format!(
+            "From: a@shop.test\r\n\r\n..\r\n..a\r\n\r\n.\r\n{ENVELOPE}{second}.\r\nQUIT\r\n"
+        );
+        let codes = ["250 2.0.0", "250", "250", "354", "250 2.0.0", "221"];
+        however_it_is_cut(&parts, &wire, &codes, &[first, second]).await;
+        // The first line has a dot taken out too.
+        let wire = "..X: 1\r\n.\r\nQUIT\r\n";
+        however_it_is_cut(&parts, wire, &["250 2.0.0", "221"], &[".X: 1\r\n"]).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_message_ends_and_is_refused() {
+        let (_dir, parts) = relay(1000);
+        let codes = ["550 5.6.0 Header section", "250", "221"];
+        however_it_is_cut(&parts, ".\r\nNOOP\r\nQUIT\r\n", &codes, &[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_bare_line_end_is_refused_however_it_is_cut() {
+        let (_dir, parts) = relay(1000);
+        for start in ["", "X: 1\r\n\r\nhi\r\n"] {
+            for end in [
+                ".\r\r\n",
+                ".\n",
+                ".\r",
+                ".\r\r\r\n",
+                "\r.\r\n",
+                "\n.\r\n",
+                "a\rb\r\n",
+                "a\nb\r\n",
+            ] {
+                let wire = format!("{start}{end}NOOP\r\n.\r\nNOOP\r\n");
+                // One reply: the session is closed.
+                however_it_is_cut(&parts, &wire, &["550 5.6.0 Bare CR or LF"], &[]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_size_limit_is_the_same_however_a_message_is_cut() {
+        let fits = "X: 1\r\n\r\nhello\r\n";
+        let (_dir, parts) = relay(fits.len() as u64);
+        let wire = format!("{fits}.\r\nQUIT\r\n");
+        however_it_is_cut(&parts, &wire, &["250 2.0.0", "221"], &[fits]).await;
+        let wire = "X: 1\r\n\r\nhello!\r\n.\r\nQUIT\r\n";
+        however_it_is_cut(&parts, wire, &["552 5.3.4", "221"], &[]).await;
+    }
+
+    /// A header section over its limit that also has a NUL gets one answer, whether or not the NUL
+    /// comes in the read that goes over.
+    #[tokio::test]
+    async fn a_nul_in_too_large_a_header_section_has_one_answer() {
+        let (_dir, parts) = relay(2 << 20);
+        let over = format!("X: {}", "a".repeat(MAX_HEADER_BYTES));
+        let wire = format!("{over}\0\r\n\r\n.\r\nQUIT\r\n");
+        for at in [over.len(), MAX_HEADER_BYTES - 1] {
+            let (a, b) = wire.as_bytes().split_at(at);
+            let (replies, kept) = converse(&parts, &[a, b]).await;
+            assert!(
+                replies.starts_with("550 5.6.0 NUL"),
+                "cut at {at}: {replies}"
+            );
+            assert_eq!(kept, Vec::<Vec<u8>>::new());
+        }
     }
 
     #[test]
