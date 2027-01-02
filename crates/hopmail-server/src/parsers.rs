@@ -383,9 +383,9 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
         tasks.last.lock().unwrap().take().unwrap().abort();
-        assert!(dying.await.unwrap() == crashed);
+        assert_eq!(dying.await.unwrap(), crashed);
 
         let empty = parser.header(HeaderForm::Text, Plaintext::from(&b" \r\n"[..]));
-        assert!(empty.await == HeaderValue::Text(String::new()));
+        assert_eq!(empty.await, HeaderValue::Text(String::new()));
     }
 }
