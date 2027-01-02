@@ -137,29 +137,35 @@ async fn only_an_app_password_for_mail_signs_in() {
     assert_eq!(sent.send().await.status(), StatusCode::OK);
 }
 
-/// PWD.9: the store slows guesses down, and the client is told for how long.
+/// PWD.9: the store slows guesses down, and the client is told for how long. Nor does it take any
+/// number of sessions.
 #[tokio::test]
-async fn guessing_is_answered_with_a_time_to_return() {
-    struct Slow;
+async fn a_sign_in_that_has_to_wait_is_answered_with_a_time_to_return() {
+    use hopmail_model::Error;
+    struct Refuses(Error);
     #[async_trait::async_trait]
-    impl SignIn for Slow {
+    impl SignIn for Refuses {
         async fn sign_in(
             &self,
             _: &hopmail_model::Credential,
             _: Protocol,
             _: &hopmail_model::Client,
         ) -> hopmail_model::Result<Arc<dyn hopmail_model::Session>> {
-            Err(hopmail_model::Error::SlowDown {
-                retry_after_ms: 2500,
-            })
+            Err(self.0.clone())
         }
     }
     let mut setup = Setup::new().await;
-    let parsers = Arc::new(hopmail_parse::MessageReader::new());
-    setup.jmap = Jmap::new("https://x", Limits::new(1), Arc::new(Slow), parsers);
-    let response = get(&setup, "/.well-known/jmap").await;
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(says(&response, "retry-after"), "3");
+    let slow = Error::SlowDown {
+        retry_after_ms: 2500,
+    };
+    for (error, seconds) in [(slow, "3"), (Error::TooLarge { max: 32 }, "1")] {
+        let parsers = Arc::new(hopmail_parse::MessageReader::new());
+        let door = Arc::new(Refuses(error));
+        setup.jmap = Jmap::new("https://x", Limits::new(1), door, parsers);
+        let response = get(&setup, "/.well-known/jmap").await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(says(&response, "retry-after"), seconds);
+    }
 }
 
 /// ACC.4.

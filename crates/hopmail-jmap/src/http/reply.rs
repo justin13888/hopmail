@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use hopmail_model::Error;
+use hopmail_model::{Ended, Error};
 use kynos::http::body::Body;
 use kynos::http::{HeaderName, HeaderValue, Response, StatusCode, header};
 use kynos::response::{IntoResponse, Responses};
@@ -109,7 +109,9 @@ impl From<Error> for Reply {
     fn from(error: Error) -> Self {
         tracing::debug!(%error, "the store refused a call");
         match error {
-            Error::Denied | Error::SessionEnded(_) => Self::sign_in(),
+            Error::Denied | Error::SessionEnded(Ended::Revoked | Ended::Suspended) => {
+                Self::sign_in()
+            }
             Error::SlowDown { retry_after_ms } => Self::error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many wrong passwords: try again later",
@@ -118,7 +120,8 @@ impl From<Error> for Reply {
             Error::NotFound => Self::error(StatusCode::NOT_FOUND, "not found"),
             Error::TooLarge { .. } => Self::over("maxSizeUpload"),
             Error::Full => Self::error(StatusCode::INSUFFICIENT_STORAGE, "no space left"),
-            Error::NotReady | Error::Unavailable => {
+            // The store closed it, as when it starts again. Nothing is wrong with the password.
+            Error::SessionEnded(Ended::Closed) | Error::NotReady | Error::Unavailable => {
                 Self::error(StatusCode::SERVICE_UNAVAILABLE, "try again later").retry_after(SOON)
             }
             _ => Self::error(StatusCode::INTERNAL_SERVER_ERROR, "this didn't work"),

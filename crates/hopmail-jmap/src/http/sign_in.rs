@@ -1,10 +1,11 @@
 //! Signing in by HTTP Basic (RFC 7617), once for each connection.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use data_encoding::BASE64;
 use futures_util::FutureExt as _;
-use hopmail_model::{AccountId, Client, Credential, Parser, Protocol, Session};
+use futures_util::future::BoxFuture;
+use hopmail_model::{AccountId, Client, Credential, Ended, Error, Parser, Protocol, Session};
 use kynos::extract::FromRequestParts;
 use kynos::http::{HeaderMap, Parts, header};
 use sha2::{Digest as _, Sha256};
@@ -22,10 +23,22 @@ pub(crate) struct SignedIn {
     key: [u8; 32],
     pub(crate) account: AccountId,
     pub(crate) session: Arc<dyn Session>,
+    /// Comes once the session is over. It's asked for only once, because the answer may be another
+    /// process's and take a moment: whoever asked anew each time would never hear it.
+    ended: Mutex<BoxFuture<'static, Ended>>,
     /// Their own (ARC.12).
     pub(crate) parser: Arc<dyn Parser>,
     pub(crate) share: Arc<Share>,
     _connection: Turn,
+}
+
+impl SignedIn {
+    /// Whether the session is known to be over. Not to be asked again after that.
+    fn is_over(&self) -> bool {
+        // Nothing here panics while holding it.
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        ended.as_mut().now_or_never().is_some()
+    }
 }
 
 /// Who a request is from.
@@ -59,7 +72,7 @@ impl FromRequestParts<Connection> for Who {
         let key = Sha256::digest(given.ok_or_else(Reply::sign_in)?).into();
         let mut all = here.signed_in.lock().await;
         // One that has ended must not be used again, whatever it was for (PWD.8).
-        all.retain(|one| one.session.ended().now_or_never().is_none());
+        all.retain(|one| !one.is_over());
         if let Some(one) = all.iter().find(|one| one.key == key) {
             return Ok(Self(one.clone()));
         }
@@ -68,14 +81,21 @@ impl FromRequestParts<Connection> for Who {
         let session = front
             .sign_in
             .sign_in(&credential, Protocol::Mail, &Client::default())
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // Nothing that was sent is too large.
+                Error::TooLarge { .. } => Reply::too_many("too many connections"),
+                error => error.into(),
+            })?;
         let account = session.profile().await?.account;
         let share = front.load.share(account, &front.limits);
         let connection = share.connections.take(1).await;
+        let over = session.clone();
         let one = Arc::new(SignedIn {
             key,
             account,
             session,
+            ended: Mutex::new(async move { over.ended().await }.boxed()),
             parser: front.parsers.parser(),
             _connection: connection.ok_or_else(|| Reply::too_many("too many connections"))?,
             share,
@@ -83,7 +103,10 @@ impl FromRequestParts<Connection> for Who {
         if all.len() >= PEOPLE {
             all.remove(0);
         }
-        all.push(one.clone());
+        // From now on, the end is waited for.
+        if !one.is_over() {
+            all.push(one.clone());
+        }
         Ok(Self(one))
     }
 }
