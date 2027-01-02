@@ -101,6 +101,8 @@ mod tests {
     fn padding_follows_the_page() {
         for (len, expected) in [
             (0, 3952),
+            (3840, 3952),
+            (3841, 3952),
             (3952, 3952),
             (3953, 3968),
             (4096, 4096),

@@ -252,6 +252,51 @@ async fn what_the_store_wrote_comes_out_byte_for_byte() {
 }
 
 #[tokio::test]
+async fn files_around_the_least_padding_are_sound() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, root) = (dir.path().join("live"), dir.path().join("root-key"));
+    fs::create_dir(&live).unwrap();
+    let store = VolumeStore::open(Settings::new(&live, &root), Arc::new(MessageReader::new()));
+    let store = Arc::new(store.await.unwrap());
+    let desk = Desk::new(store.clone()).await;
+    let objects = live
+        .join("accounts")
+        .join(hex(&desk.ada.account.to_bytes()))
+        .join("objects");
+    // Stores a body that doesn't compress, and gives the size of its file.
+    let stored = async |len: usize| {
+        let mut seed = 1_u32;
+        let noise = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed.to_be_bytes()[0]
+        });
+        let name = hex(&desk.upload(noise.take(len).collect()).await.to_bytes());
+        let file = objects.join(&name[..2]).join(name);
+        fs::metadata(file).unwrap().len()
+    };
+
+    // The first body that no longer fits in the smallest file. With what's before it, which is as
+    // long for every body tried here, it comes to 3953 bytes.
+    let (mut fits, mut first) = (3000, 3953);
+    while first - fits > 1 {
+        let len = usize::midpoint(fits, first);
+        if stored(len).await == 4096 {
+            fits = len;
+        } else {
+            first = len;
+        }
+    }
+    for (content, size) in [(3840, 4096), (3841, 4096), (3952, 4096), (3953, 4112)] {
+        assert_eq!(stored(first + content - 3953).await, size, "{content}");
+    }
+
+    drop(desk);
+    store.close().await.unwrap();
+    let root = Key::from_written(&fs::read_to_string(root).unwrap()).unwrap();
+    silent(&verify(&live, Some(&root)).unwrap());
+}
+
+#[tokio::test]
 async fn a_checkpoint_and_commits_of_many_frames_read_the_same() {
     let volume = Volume::write(true).await;
     let root = fs::read_to_string(volume.root_key()).unwrap();

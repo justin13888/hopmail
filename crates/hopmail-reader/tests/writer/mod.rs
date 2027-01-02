@@ -137,11 +137,15 @@ impl File {
             .to_vec();
         plain.extend_from_slice(&metadata);
         plain.extend_from_slice(stored);
-        // Padmé, as the page's formula has it.
-        let (e, mut s) = (plain.len().ilog2(), 1);
-        s += e.ilog2();
-        let padme = plain.len().next_multiple_of(1 << (e - s));
-        plain.resize(padme.max(3952) + self.more, 0);
+        // The least, or Padmé, as the page has it.
+        let padded = if plain.len() <= 3952 {
+            3952
+        } else {
+            let e = plain.len().ilog2();
+            let s = e.ilog2() + 1;
+            plain.len().next_multiple_of(1 << (e - s))
+        };
+        plain.resize(padded + self.more, 0);
         *plain.last_mut().unwrap() |= self.dirt;
 
         let salt = format!("{}{}{}", self.purpose, hex::encode(self.id), self.kind);
