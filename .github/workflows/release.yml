@@ -1,6 +1,6 @@
 # On a `v*` tag (pushed by release-plz.yml): the relay's and the drain's binaries for both
-# architectures, the three multi-arch images (hopmail-relay, hopmail-drain, hopmail-server), the two
-# charts, and the GitHub release. Each architecture builds natively on its own runner; Rust under QEMU emulation would take an hour.
+# architectures, the three multi-arch images (hopmail-relay, hopmail-drain, hopmail-server) and
+# their charts, and the GitHub release. Each architecture builds natively on its own runner; Rust under QEMU emulation would take an hour.
 
 name: release
 
@@ -174,7 +174,7 @@ jobs:
         run: |
           version=${TAG#v}
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
-          for chart in hopmail-relay hopmail-drain; do
+          for chart in hopmail-relay hopmail-drain hopmail-server; do
             helm package "charts/$chart" --version "$version" --app-version "$version" -d artifacts
             # GHCR may not find a manifest right after it was pushed, and helm tags it at once. The same package
             # pushed again has the same digest, which is there by then.
