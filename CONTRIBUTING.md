@@ -44,11 +44,11 @@ mise run test:cluster -- clean                          # removes what it keeps 
 
 It builds the images and charts of your checkout, starts three machines with k3s, and has Flux install the relay on one and the server and the drain on the other two, as the docs describe. Then, while mail flows, each round kills a program, replaces a pod, cuts a machine's power or the link, fills the server's disk, or upgrades. After each one, every message that got a `250` has to be there, unchanged, by IMAP and by JMAP, and `hopmail-reader` has to find the volume whole.
 
-- **Needs** Linux on x86_64 with a `/dev/kvm` you can write to, rootless Podman, OpenSSL, curl, jq and `ssh-keygen`; 8 GB of free memory, 20 GB of disk, and the internet for the first build. No root. The default run takes about 40 minutes after the builds.
+- **Needs** Linux on x86_64 with a `/dev/kvm` you can write to, rootless Podman, OpenSSL, curl, jq, `flock` and `ssh-keygen`; 8 GB of free memory, 20 GB of disk, and the internet for the first build. No root. The default run takes about 40 minutes after the builds.
 - **When it fails**, it prints the seed, the round and the fault, and keeps the ledger, logs, keys and disks in `target/cluster/runs/`. When it passes, it removes them. `--keep` leaves the machines running.
-- **`--plant`** takes an fsync out of the server first, and passes only if the test notices. Use it after changing the test.
+- **`--plant`** takes an fsync out of the server first, and passes only if the test notices in a round that cut the server's power. Use it after changing the test.
 - **What a power cut proves:** QEMU is killed, so what a machine hadn't written to its disk is gone. What it wrote without flushing may survive, which on real hardware it might not.
-- **For now**, a run can stop on files that `hopmail-reader` calls damaged for their padding: [#134](https://github.com/hopmail/hopmail/issues/134).
+- **One at a time:** a second run or `clean` of yours stops at once, in any checkout. `clean` removes this checkout's machines, files and Cargo's cache for the images, and the images of every checkout, unless another's machines are still there. It leaves what `mise run image` uses too: the images it builds on, and Cargo's downloads.
 
 ## Changes
 

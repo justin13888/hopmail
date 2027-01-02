@@ -27,7 +27,7 @@ helm install mx oci://ghcr.io/hopmail/charts/hopmail-relay --version <version> -
 helm install drain oci://ghcr.io/hopmail/charts/hopmail-drain --version <version> --set-file config=drain.toml -f drain-values.yaml
 ```
 
-With Flux, start from the [relay](../../cluster/manifests/relay.yaml) and the [drain](../../cluster/manifests/drain.yaml) that our own test installs. Put your registry, versions, names and keys in them, and drop `insecure`.
+With Flux, copy the [relay](../../cluster/manifests/relay.yaml) and the [drain](../../cluster/manifests/drain.yaml), which deliver to hopmail-server. Each says at its top which Secrets it takes. Make those and the namespaces first, then set the version, the other side's link key, and everything under `example.org`. Limits are left at their [defaults](relay-config.md#relaylimits), which suit a public relay, and nothing is rolled back by itself. Our [test](../../CONTRIBUTING.md#a-whole-install-on-virtual-machines) installs the same two, and keeps its own settings in a file apart.
 
 ## Beside hopmail-server
 

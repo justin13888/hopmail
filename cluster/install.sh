@@ -41,7 +41,8 @@ ssh-keygen -q -t ed25519 -N '' -C cluster -f "$run/ssh"
 openssl rand -hex 24 >"$run/pack/token"
 cp --reflink=auto "$run/ssh.pub" cluster/guest/setup.sh "$out/assets/k3s" "$out/assets/k3s-airgap-images-amd64.tar.zst" "$run/pack/"
 # No root on the host, no privileges and no network: only the device that makes them fast.
-podman run -d --init --name "$name" --label org.hopmail.cluster=machines --network none --device /dev/kvm \
+podman run -d --init --name "$name" --label org.hopmail.cluster=machines \
+  --label "org.hopmail.cluster.checkout=$PWD" --network none --device /dev/kvm \
   -v "$run:/work:z" -v "$out/registry:/var/lib/registry:z" localhost/hopmail-cluster-machines >/dev/null
 podman exec "$name" sh -c 'truncate -s 400M /work/assets.raw && mkfs.ext4 -q -L assets -d /work/pack /work/assets.raw'
 rm -r "$run/pack"
@@ -114,8 +115,12 @@ say "installing hopmail"
 sed "s|url: oci://ghcr.io/|insecure: true\n  url: oci://10.0.2.100:5000/|; s|<version>|$version|" \
   charts/hopmail-server/examples/flux.yaml >"$run/server.yaml"
 [[ $(diff charts/hopmail-server/examples/flux.yaml "$run/server.yaml" | grep -c '^>') == 3 ]] || fail "the example for Flux has changed"
-sed "s|@version@|$version|; s|@drain_key@|$drain_key|" cluster/manifests/relay.yaml >"$run/relay.yaml"
-sed "s|@version@|$version|; s|@relay_key@|$relay_key|" cluster/manifests/drain.yaml >"$run/drain.yaml"
+# The relay's and the drain's, with what only this test needs. Outside any repository, or git would leave
+# out what it thinks is ignored.
+cp cluster/manifests/{relay,drain}.yaml "$run/"
+GIT_CEILING_DIRECTORIES=$(dirname "$run") git -C "$run" apply "$PWD/cluster/manifests.patch"
+[[ $(cat "$run"/{relay,drain}.yaml | grep -c '^  insecure: true$') == 2 ]] || fail "the patch changed nothing"
+sed -i "s|<version>|$version|; s|<drain_key>|$drain_key|; s|<relay_key>|$relay_key|" "$run"/{relay,drain}.yaml
 apply() {
   # Flux's own types take a moment to be known.
   given ssh "$1" k3s kubectl apply -f - <"$run/$2.yaml" >/dev/null
@@ -173,10 +178,12 @@ podman exec -d "$name" machine forward jmap.sock server "$service" 443
 server edge check mx.example.org >"$run/edge-check.eml"
 
 no_keys() {
-  local root logs at pod
+  local root logs at pod pods
   root=$(<"$keys/offline/root.key")
   for at in server:mail relay:edge; do
-    for pod in $(machine ssh "${at%:*}" k3s kubectl -n "${at#*:}" get pods -o name); do
+    pods=$(machine ssh "${at%:*}" k3s kubectl -n "${at#*:}" get pods -o name)
+    [[ -n $pods ]] || fail "there are no pods in ${at#*:}"
+    for pod in $pods; do
       logs=$(machine ssh "${at%:*}" k3s kubectl -n "${at#*:}" logs "$pod" --all-containers)
       [[ -n $logs ]] || fail "$pod has no log"
       for secret in HOPRECOVERY1- HOPROOT1- "${recovery#*-}" "${root#*-}"; do

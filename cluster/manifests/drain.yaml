@@ -1,4 +1,12 @@
-# The drain beside the server, on a node of its own, by Flux. install.sh fills in what's in @at signs@.
+# hopmail-drain with Flux, beside hopmail-server and in its namespace. docs/operate/deploy-edge.md says how
+# to make the keys and the certificate. Set the version, `relay_key`, and everything under example.org.
+#
+# Two Secrets in the same namespace, encrypted in Git with SOPS or the like:
+#   hopmail-drain-keys  drain.key, link.key, drain.pub, recovery.pub
+#   hopmail-drain-tls   tls.crt, tls.key  the client certificate that hopmail-server asks for
+#                       ca.crt            the CA that signed the server's own certificate
+#
+# `mise run test:cluster` installs this file, with cluster/manifests.patch for what only the test needs.
 ---
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
@@ -7,10 +15,9 @@ metadata:
   namespace: mail
 spec:
   interval: 1h
-  url: oci://10.0.2.100:5000/hopmail/charts/hopmail-drain
-  insecure: true
+  url: oci://ghcr.io/hopmail/charts/hopmail-drain
   ref:
-    tag: "@version@"
+    tag: "<version>" # exact: these are pre-releases
   layerSelector:
     mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
     operation: copy
@@ -25,25 +32,32 @@ spec:
   chartRef:
     kind: OCIRepository
     name: hopmail-drain
-  # A fault may come while it upgrades. It's tried again, and never uninstalled.
+  # Nothing is rolled back by itself: an older version may refuse the database that a newer one has
+  # touched. docs/operate/edge-upgrade.md says how to go back.
   upgrade:
-    remediation: {retries: -1, strategy: rollback}
+    remediation:
+      retries: 0
+      remediateLastFailure: false
   values:
+    # Every key: docs/operate/drain.md. What isn't here has its default.
     config: |
       [telemetry]
       listen = "[::]:9091"
+
       [drain]
       data_dir = "/var/lib/hopmail"
       identities = ["/etc/hopmail/keys/drain.key"]
       expect_stanzas = 2
       seal_recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
-      # Doubles with each attempt that the server defers.
-      retry_interval = "2s"
+      # The server's `hostname`, which has to lead to its Service for LMTP inside the cluster. Leave out
+      # `ca` if its certificate is from a public CA.
       deliver = { lmtp = "mail.example.org:24", tls = true, ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+
       [drain.link]
       relay = "mx.example.org:4433"
       key = "/etc/hopmail/keys/link.key"
-      relay_key = "@relay_key@"
+      # What `hopmail-relay link-key` printed.
+      relay_key = "<relay_key>"
     volumes:
       - name: keys
         secret: {secretName: hopmail-drain-keys}
@@ -52,6 +66,3 @@ spec:
     volumeMounts:
       - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
       - {name: tls, mountPath: /etc/hopmail/tls, readOnly: true}
-    nodeSelector: {kubernetes.io/hostname: drain}
-    tolerations:
-      - {key: hopmail/drain, operator: Exists, effect: NoSchedule}

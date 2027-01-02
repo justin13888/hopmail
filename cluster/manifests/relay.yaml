@@ -1,5 +1,11 @@
-# The relay in its own cluster, as docs/operate/deploy-edge.md says, by Flux. install.sh fills in what's
-# in @at signs@.
+# hopmail-relay with Flux, in the relay's own cluster. docs/operate/deploy-edge.md says how to make the
+# keys, and what else a relay needs. Set the version, `drain_key`, and everything under example.org.
+#
+# The namespace, and two Secrets in it, encrypted in Git with SOPS or the like:
+#   hopmail-keys  drain.pub, recovery.pub, link.key, directory.key
+#   hopmail-tls   tls.crt, tls.key  a certificate that senders trust for `hostname`, such as cert-manager's
+#
+# `mise run test:cluster` installs this file, with cluster/manifests.patch for what only the test needs.
 ---
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
@@ -8,10 +14,9 @@ metadata:
   namespace: edge
 spec:
   interval: 1h
-  url: oci://10.0.2.100:5000/hopmail/charts/hopmail-relay
-  insecure: true
+  url: oci://ghcr.io/hopmail/charts/hopmail-relay
   ref:
-    tag: "@version@"
+    tag: "<version>" # exact: these are pre-releases
   layerSelector:
     mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
     operation: copy
@@ -26,13 +31,18 @@ spec:
   chartRef:
     kind: OCIRepository
     name: hopmail-relay
-  # A fault may come while it upgrades. It's tried again, and never uninstalled.
+  # Nothing is rolled back by itself: an older version may refuse the database that a newer one has
+  # touched. docs/operate/edge-upgrade.md says how to go back.
   upgrade:
-    remediation: {retries: -1, strategy: rollback}
+    remediation:
+      retries: 0
+      remediateLastFailure: false
   values:
+    # Every key: docs/operate/relay-config.md. What isn't here has its default, the limits included.
     config: |
       [telemetry]
       listen = "[::]:9090"
+
       [relay]
       hostname = "mx.example.org"
       domains = ["example.org"]
@@ -41,21 +51,14 @@ spec:
       data_dir = "/var/lib/hopmail"
       directory_key_file = "/etc/hopmail/keys/directory.key"
       seal = { recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"] }
-      [relay.limits]
-      # One machine sends everything here.
-      per_source = { connections = 32, rate = "60000/min" }
-      # The disk has 2 GiB.
-      max_bytes = "1GiB"
+
       [relay.link]
       listen = "[::]:4433"
       key = "/etc/hopmail/keys/link.key"
-      drain_key = "@drain_key@"
-      retry_interval = "10s"
-    # Not by k3s's load balancer, which now and then puts its own address in place of the sender's
-    # (docs/operate/deploy-edge.md).
-    smtpService: {type: ClusterIP}
-    hostPorts:
-      smtp: {hostPort: 25}
+      # What `hopmail-drain link-key` printed.
+      drain_key = "<drain_key>"
+    # Port 25 and the link each get a LoadBalancer. Without one, or on k3s, see the end of
+    # docs/operate/deploy-edge.md.
     volumes:
       - name: keys
         secret: {secretName: hopmail-keys}

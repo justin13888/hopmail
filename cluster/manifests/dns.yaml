@@ -1,5 +1,6 @@
-# All the DNS there is, in both clusters: k3s's CoreDNS reads this beside its own config. The zone is the
-# root, so a name that isn't here doesn't exist, rather than being asked for in the world outside.
+# For the test alone, never for a real cluster, which it would cut off from the world's DNS. In the
+# test's two clusters it's all the DNS there is: k3s's CoreDNS reads this beside its own config. The zone
+# is the root, so a name that isn't here doesn't exist, rather than being asked for in the world outside.
 apiVersion: v1
 kind: ConfigMap
 metadata:

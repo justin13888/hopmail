@@ -1,0 +1,90 @@
+What only the test needs, on top of manifests/relay.yaml and manifests/drain.yaml, which are for anyone to
+copy: the registry beside the machines, limits for one sender with a small disk, short waits, upgrades that
+are tried again when a fault hits them, k3s's way to port 25, and the drain on a node of its own. Nothing of
+this belongs on a real relay or drain. install.sh applies it, and stops if it doesn't fit any more.
+
+--- a/drain.yaml
++++ b/drain.yaml
+@@ -15,7 +15,8 @@ metadata:
+   namespace: mail
+ spec:
+   interval: 1h
+-  url: oci://ghcr.io/hopmail/charts/hopmail-drain
++  insecure: true
++  url: oci://10.0.2.100:5000/hopmail/charts/hopmail-drain
+   ref:
+     tag: "<version>" # exact: these are pre-releases
+   layerSelector:
+@@ -36,8 +37,8 @@ spec:
+   # touched. docs/operate/edge-upgrade.md says how to go back.
+   upgrade:
+     remediation:
+-      retries: 0
+-      remediateLastFailure: false
++      retries: -1
++      strategy: rollback
+   values:
+     # Every key: docs/operate/drain.md. What isn't here has its default.
+     config: |
+@@ -49,6 +50,7 @@ spec:
+       identities = ["/etc/hopmail/keys/drain.key"]
+       expect_stanzas = 2
+       seal_recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
++      retry_interval = "2s"
+       # The server's `hostname`, which has to lead to its Service for LMTP inside the cluster. Leave out
+       # `ca` if its certificate is from a public CA.
+       deliver = { lmtp = "mail.example.org:24", tls = true, ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+@@ -66,3 +68,6 @@ spec:
+     volumeMounts:
+       - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
+       - {name: tls, mountPath: /etc/hopmail/tls, readOnly: true}
++    nodeSelector: {kubernetes.io/hostname: drain}
++    tolerations:
++      - {key: hopmail/drain, operator: Exists, effect: NoSchedule}
+--- a/relay.yaml
++++ b/relay.yaml
+@@ -14,7 +14,8 @@ metadata:
+   namespace: edge
+ spec:
+   interval: 1h
+-  url: oci://ghcr.io/hopmail/charts/hopmail-relay
++  insecure: true
++  url: oci://10.0.2.100:5000/hopmail/charts/hopmail-relay
+   ref:
+     tag: "<version>" # exact: these are pre-releases
+   layerSelector:
+@@ -35,8 +36,8 @@ spec:
+   # touched. docs/operate/edge-upgrade.md says how to go back.
+   upgrade:
+     remediation:
+-      retries: 0
+-      remediateLastFailure: false
++      retries: -1
++      strategy: rollback
+   values:
+     # Every key: docs/operate/relay-config.md. What isn't here has its default, the limits included.
+     config: |
+@@ -52,13 +53,23 @@ spec:
+       directory_key_file = "/etc/hopmail/keys/directory.key"
+       seal = { recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"] }
+ 
++      [relay.limits]
++      # One machine sends everything here.
++      per_source = { connections = 32, rate = "60000/min" }
++      # The disk has 2 GiB.
++      max_bytes = "1GiB"
++
+       [relay.link]
+       listen = "[::]:4433"
+       key = "/etc/hopmail/keys/link.key"
+       # What `hopmail-drain link-key` printed.
+       drain_key = "<drain_key>"
++      retry_interval = "10s"
+     # Port 25 and the link each get a LoadBalancer. Without one, or on k3s, see the end of
+     # docs/operate/deploy-edge.md.
++    smtpService: {type: ClusterIP}
++    hostPorts:
++      smtp: {hostPort: 25}
+     volumes:
+       - name: keys
+         secret: {secretName: hopmail-keys}
