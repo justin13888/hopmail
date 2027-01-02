@@ -7,10 +7,11 @@ use futures_util::stream;
 use hopmail_model::contract::person;
 use hopmail_model::{AccountId, Accounts as _, NewAppPassword, Protocol, SignIn};
 use kynos::http::StatusCode;
-use kynos::test::TestResponse;
+use kynos::test::{TestClient, TestResponse};
 use serde_json::{Value, json};
 
 use super::{BLOB, CORE, MAIL, Setup, basic};
+use crate::http::Connection;
 use crate::{Jmap, Limits};
 
 pub(super) async fn get(setup: &Setup, path: &str) -> TestResponse {
@@ -288,15 +289,26 @@ async fn an_upload_may_be_as_large_as_published() {
     assert_eq!(not.json::<Value>()["limit"], "maxSizeUpload");
 }
 
-/// Takes every place with uploads or requests that don't end, and then one more.
+/// Takes `places` with uploads or requests that don't end, each by a connection of its own, and then
+/// one more.
 async fn one_too_many(setup: &Setup, path: &str, kind: &str, places: usize) -> TestResponse {
-    let clients: Vec<_> = (0..places).map(|_| setup.connect()).collect();
+    let clients: Vec<_> = (0..=places).map(|_| setup.connect()).collect();
+    one_more(setup, path, kind, &clients.iter().collect::<Vec<_>>()).await
+}
+
+/// The same by these connections, of which the last asks for the one more.
+async fn one_more(
+    setup: &Setup,
+    path: &str,
+    kind: &str,
+    clients: &[&TestClient<Connection>],
+) -> TestResponse {
+    let (client, clients) = clients.split_last().unwrap();
     let stuck = clients.iter().map(|client| {
         let sent = client.post(path).header("authorization", &setup.password());
         sent.body_stream(kind, stream::pending()).send()
     });
     let stuck = futures_util::future::join_all(stuck);
-    let client = setup.connect();
     tokio::select! {
         biased;
         response = async {
@@ -318,7 +330,8 @@ async fn only_so_much_runs_at_once() {
     let path = format!("/jmap/upload/{}/", setup.account());
     for (path, kind, places, limit) in [
         (path.as_str(), "text/plain", 2, "maxConcurrentUpload"),
-        ("/jmap/api/", "application/json", 3, "maxConcurrentRequests"),
+        // Two more than one connection may have.
+        ("/jmap/api/", "application/json", 5, "maxConcurrentRequests"),
     ] {
         let response = one_too_many(&setup, path, kind, places - 1).await;
         assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -327,6 +340,25 @@ async fn only_so_much_runs_at_once() {
         assert_eq!(says(&response, "retry-after"), "1");
         assert_eq!(response.json::<Value>()["limit"], limit);
     }
+    let (one, other) = (setup.connect(), setup.connect());
+    let request = async |clients: &[_]| {
+        let answer = one_more(&setup, "/jmap/api/", "application/json", clients);
+        answer.await.status()
+    };
+    let busy = StatusCode::TOO_MANY_REQUESTS;
+    assert_ne!(request(&[&one, &one, &one]).await, busy);
+    assert_eq!(request(&[&one, &one, &one, &one]).await, busy);
+    assert_ne!(request(&[&one, &one, &one, &other]).await, busy);
+}
+
+/// Files that take all the room there is don't keep mail away.
+#[tokio::test(start_paused = true)]
+async fn a_request_needs_no_room_among_files() {
+    let setup = Setup::new().await;
+    let front = &setup.jmap.0;
+    let share = front.load.share(setup.desk.ada.account, &front.limits);
+    let _all = share.held.room(u64::MAX).await.unwrap();
+    setup.call("Core/echo", json!({})).await;
 }
 
 #[tokio::test(start_paused = true)]

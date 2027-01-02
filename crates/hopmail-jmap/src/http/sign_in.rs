@@ -11,7 +11,7 @@ use kynos::http::{HeaderMap, Parts, header};
 use sha2::{Digest as _, Sha256};
 
 use super::Connection;
-use super::load::{Share, Turn};
+use super::load::{Share, Turn, Turns};
 use super::reply::Reply;
 
 /// How many people one connection may sign in. Behind a proxy it may be more than one.
@@ -29,6 +29,8 @@ pub(crate) struct SignedIn {
     /// Their own (ARC.12).
     pub(crate) parser: Arc<dyn Parser>,
     pub(crate) share: Arc<Share>,
+    /// Of the turns in `share`, those for this connection.
+    pub(crate) requests: Turns,
     _connection: Turn,
 }
 
@@ -98,6 +100,7 @@ impl FromRequestParts<Connection> for Who {
             ended: Mutex::new(async move { over.ended().await }.boxed()),
             parser: front.parsers.parser(),
             _connection: connection.ok_or_else(|| Reply::too_many("too many connections"))?,
+            requests: Turns::new(front.limits.requests, front.limits.patience),
             share,
         });
         if all.len() >= PEOPLE {

@@ -41,7 +41,13 @@ impl Reply {
     }
 
     pub(crate) fn json(status: StatusCode, value: &Value) -> Self {
-        Self::new(status, "application/json", value.to_string())
+        Self::text(status, "application/json", value.to_string())
+    }
+
+    /// One that's short, and says how long it is.
+    fn text(status: StatusCode, kind: &'static str, text: String) -> Self {
+        let size = text.len().into();
+        Self::new(status, kind, text).header(header::CONTENT_LENGTH, size)
     }
 
     pub(crate) fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
@@ -53,7 +59,7 @@ impl Reply {
     fn problem(status: StatusCode, mut problem: Value, detail: &str) -> Self {
         problem["status"] = json!(status.as_u16());
         problem["detail"] = json!(detail);
-        Self::new(status, "application/problem+json", problem.to_string())
+        Self::text(status, "application/problem+json", problem.to_string())
     }
 
     /// One of no special type.

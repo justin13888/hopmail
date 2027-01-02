@@ -13,6 +13,10 @@ use crate::Limits;
 /// A turn. Dropping it lets the next one go.
 pub(crate) type Turn = OwnedSemaphorePermit;
 
+/// Turns for requests that no connection can take alone. A connection that can't get rid of its
+/// answers, like a phone's on a bad link, must not keep the account's other devices waiting.
+const SPARE: usize = 2;
+
 /// Turns of one kind.
 #[derive(Clone)]
 pub(crate) struct Turns {
@@ -22,7 +26,7 @@ pub(crate) struct Turns {
 }
 
 impl Turns {
-    fn new(all: usize, patience: Duration) -> Self {
+    pub(crate) fn new(all: usize, patience: Duration) -> Self {
         let all = all.clamp(1, Semaphore::MAX_PERMITS).try_into();
         let all: u32 = all.unwrap_or(u32::MAX >> 4);
         Self {
@@ -43,6 +47,12 @@ impl Turns {
         let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
         self.take(kib).await
     }
+
+    /// The same if it's there at once. What needs more than all gets none.
+    pub(crate) fn room_now(&self, bytes: u64) -> Option<Turn> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).ok()?;
+        self.free.clone().try_acquire_many_owned(kib).ok()
+    }
 }
 
 /// One account's turns.
@@ -51,7 +61,9 @@ pub(crate) struct Share {
     pub(crate) requests: Turns,
     pub(crate) uploads: Turns,
     pub(crate) event_sources: Turns,
-    /// Bytes held, in kibibytes.
+    /// Bytes of answers that requests have left behind, in kibibytes.
+    pub(crate) unread: Turns,
+    /// Bytes of files held, in kibibytes.
     pub(crate) held: Turns,
 }
 
@@ -71,9 +83,10 @@ impl Load {
         let turns = |all| Turns::new(all, limits.patience);
         let share = Arc::new(Share {
             connections: turns(limits.connections),
-            requests: turns(limits.requests),
+            requests: turns(limits.requests.saturating_add(SPARE)),
             uploads: turns(limits.uploads),
             event_sources: turns(limits.event_sources),
+            unread: turns(limits.unread_kib as usize),
             held: turns(limits.held_kib as usize),
         });
         all.insert(account, Arc::downgrade(&share));
@@ -105,9 +118,13 @@ mod tests {
         let all = held.room(1 << 40).await.unwrap();
         assert!(held.room(1).await.is_none());
         drop(all);
-        let _some = held.room(1025).await.unwrap();
+        let some = held.room(1025).await.unwrap();
         assert!(held.room(2048).await.is_some());
         assert!(held.room(2049).await.is_none());
+        assert!(held.room_now(2048).is_some());
+        assert!(held.room_now(2049).is_none());
+        drop(some);
+        assert!(held.room_now(4097).is_none());
     }
 
     #[test]

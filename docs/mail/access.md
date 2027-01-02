@@ -59,6 +59,8 @@ Published, so clients adapt: JMAP's core limits, `MESSAGELIMIT`, `APPENDLIMIT`. 
 
 An account may have 32 sessions open at each front end. On IMAP and JMAP that's 32 connections signed in, and the next sign-in is told `LIMIT` or `429` at once.
 
+An answer counts until the client has it. One that takes nothing of what it was sent for 5 minutes is cut off; a slow one isn't.
+
 ---
 <small>Sign-in: [App passwords](../identity/app-passwords.md) · [Sign-in](../identity/sign-in.md) · Setup: [Clients](../clients/README.md)</small>
 
