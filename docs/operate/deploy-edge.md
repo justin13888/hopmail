@@ -27,6 +27,29 @@ helm install mx oci://ghcr.io/hopmail/charts/hopmail-relay --version <version> -
 helm install drain oci://ghcr.io/hopmail/charts/hopmail-drain --version <version> --set-file config=drain.toml -f drain-values.yaml
 ```
 
+With Flux, start from the [relay](../../cluster/manifests/relay.yaml) and the [drain](../../cluster/manifests/drain.yaml) that our own test installs. Put your registry, versions, names and keys in them, and drop `insecure`.
+
+## Beside hopmail-server
+
+It takes mail from the drain only over TLS with a [client certificate](drain.md#client-certificate):
+
+1. Get a certificate whose name is the relay's `hostname`, from the CA in the server's `hopmail-service-ca`. With the CA that signed the server's own certificate as `ca.crt`, unless that's a public one:
+
+   ```sh
+   kubectl -n mail create secret generic hopmail-drain-tls --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+   ```
+2. Mount it through the drain's `volumes`, at `/etc/hopmail/tls`, and deliver to a name that the server's certificate is for:
+
+   ```toml
+   deliver = { lmtp = "mail.example.org:24", tls = true, ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+   ```
+3. Inside the cluster that name has to lead to the Service `<release>-server-internal`. In CoreDNS: `rewrite name exact mail.example.org hopmail-server-internal.mail.svc.cluster.local`.
+4. Pass the deployment check (INB.25). Send what this prints to an address of yours, through the relay's port 25, and `edge status` says whether it passed:
+
+   ```sh
+   kubectl -n mail exec hopmail-server-0 -- hopmail-server edge check mx.example.org > check.eml
+   ```
+
 ## What you get, and what you add
 
 | | |
