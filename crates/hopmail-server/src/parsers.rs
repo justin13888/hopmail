@@ -23,7 +23,7 @@ use crate::wire::{self, CallError, Service, Speaks, Stream, WireError, encode};
 /// Raise the version with any change to `Request` or to a type in it or in an answer.
 pub const SPEAKS: Speaks = Speaks {
     service: b'P',
-    version: 1,
+    version: 2,
 };
 
 /// How long one call may take, starting a process included.
@@ -160,13 +160,7 @@ impl Parser for Remote {
 
     async fn header(&self, form: HeaderForm, raw: Plaintext) -> HeaderValue {
         let read = self.ask(Request::Header(form, raw)).await;
-        read.unwrap_or(match form {
-            HeaderForm::Text => HeaderValue::Text(String::new()),
-            HeaderForm::Addresses => HeaderValue::Addresses(Vec::new()),
-            HeaderForm::MessageIds => HeaderValue::MessageIds(None),
-            HeaderForm::Date => HeaderValue::Date(None),
-            HeaderForm::Urls => HeaderValue::Urls(None),
-        })
+        read.unwrap_or_else(HeaderValue::Failed)
     }
 
     async fn words(&self, text: &str) -> Vec<String> {
@@ -214,7 +208,7 @@ mod tests {
 
     use super::*;
 
-    /// Dies of a message that says so, and hangs on another.
+    /// Hangs on a message or a header field that says so.
     struct Fragile;
 
     #[async_trait]
@@ -229,7 +223,10 @@ mod tests {
             FakeParser.decode(part, body).await
         }
         async fn header(&self, form: HeaderForm, raw: Plaintext) -> HeaderValue {
-            FakeParser.header(form, raw).await
+            match &raw[..] {
+                b"hang" => std::future::pending().await,
+                _ => FakeParser.header(form, raw).await,
+            }
         }
         async fn words(&self, text: &str) -> Vec<String> {
             FakeParser.words(text).await
@@ -361,5 +358,34 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(parser.parse(hello()).await.outcome, crashed);
         assert_eq!(parser.words("hi").await, Vec::<String>::new());
+    }
+
+    /// FLO.4: nobody takes a field that wasn't read for one that says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_field_that_was_not_read_is_not_an_empty_one() {
+        let tasks = Arc::new(Tasks::default());
+        let parser = Processes::new(tasks.clone(), 1 << 20).parser();
+        let crashed = HeaderValue::Failed(Problem::Crashed);
+        let hang = || Plaintext::from(&b"hang"[..]);
+        for form in [
+            HeaderForm::Text,
+            HeaderForm::Addresses,
+            HeaderForm::MessageIds,
+            HeaderForm::Date,
+            HeaderForm::Urls,
+        ] {
+            assert!(parser.header(form, hang()).await == crashed, "{form:?}");
+        }
+
+        let dying = tokio::spawn({
+            let parser = parser.clone();
+            async move { parser.header(HeaderForm::Text, hang()).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tasks.last.lock().unwrap().take().unwrap().abort();
+        assert_eq!(dying.await.unwrap(), crashed);
+
+        let empty = parser.header(HeaderForm::Text, Plaintext::from(&b" \r\n"[..]));
+        assert_eq!(empty.await, HeaderValue::Text(String::new()));
     }
 }

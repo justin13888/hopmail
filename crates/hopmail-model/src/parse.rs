@@ -322,6 +322,8 @@ pub enum HeaderValue {
     Date(Option<SentDate>),
     /// As [`HeaderForm::Urls`].
     Urls(Option<Vec<String>>),
+    /// It wasn't read, in whatever form. A field that was and says nothing is never this.
+    Failed(Problem),
 }
 
 /// What decides which thread a message joins: one that shares an id and has the same subject (RFC
