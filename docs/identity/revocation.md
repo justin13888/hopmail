@@ -31,7 +31,7 @@ stateDiagram-v2
 
 | | | Because |
 | --- | --- | --- |
-| **REV.1** | Every app password hangs on one grant its owner gave at the provider, redeemed by hopmail at least every 15 minutes | No client is there to be refused |
+| **REV.1** | Every app password of an account with a provider hangs on one grant its owner gave there, redeemed by hopmail at least every 15 minutes. A [local account's](app-passwords.md#local-accounts) has none | No client is there to be refused |
 | **REV.2** | Only `invalid_grant` for that person's grant is a "no". Anything else, `invalid_client` and timeouts included, starts the grace and alerts | An outage, or our own expired credential, isn't a decision about a person |
 | **REV.3** | Grace runs from the last "yes", not from the last failure, and is at most 24 hours | Flapping can't extend it |
 | **REV.4** | A logout notice means **check now**. It ends the sessions it names; app passwords go only if that check fails | Signing out of a browser shouldn't disconnect a phone |
