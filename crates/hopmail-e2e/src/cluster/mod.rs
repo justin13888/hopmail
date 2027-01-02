@@ -96,8 +96,9 @@ pub fn run(plan: &Plan) -> Result<(), String> {
     let mut random = Random::new(seed, 2);
     let mut round = || -> Result<(), String> {
         test.deployment_check()?;
-        test.count(0)
-            .map_err(|e| format!("before any fault: {e}"))?;
+        let counted = test.count(0);
+        let counted = counted.map_err(|e| format!("before any fault: {e}"))?;
+        out(&format!("cluster:   {counted}, before any fault"));
         for (n, fault) in (1..).zip(&rounds) {
             out(&format!("cluster: round {n} of {}: {fault}", rounds.len()));
             let broken = test.round(n, *fault, &mut random);
@@ -110,6 +111,8 @@ pub fn run(plan: &Plan) -> Result<(), String> {
         test.lab.collect(&test.run);
         let run = test.run.display();
         out(&format!("cluster: FAILED with seed {seed}, {why}"));
+        let sent = test.load.ledger().sent();
+        out(&format!("cluster: {} until then", totals(&sent)));
         return Err(format!("the ledger, logs, keys and disks are in {run}"));
     }
     for fault in Fault::ALL {
