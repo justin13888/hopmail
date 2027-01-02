@@ -1,0 +1,16 @@
+Takes out the fsync after each commit to the journal, for `mise run test:cluster --plant`. What was just
+delivered is then only in the machine's memory when the server answers `250`, and after a power cut it's
+missing, or half written in both copies of the journal, which the server then refuses. Applied to a copy
+of the source, never to the product. If it no longer applies, make it again, for the sync that ends a
+delivery.
+
+--- a/crates/hopmail-journal/src/segment.rs
++++ b/crates/hopmail-journal/src/segment.rs
+@@ -105,7 +105,6 @@
+         for (copy, [written, synced]) in self.copies.iter_mut().zip(points) {
+             copy.append(bytes)?;
+             crash::point(written);
+-            copy.sync()?;
+             crash::point(synced);
+         }
+         Ok(())

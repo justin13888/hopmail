@@ -1,0 +1,14 @@
+# The container that runs the machines: QEMU, and what talks to them from outside. Nothing in it
+# has root on the host, and it has no network: the machines reach each other and the registry only
+# through what machine.sh gives them.
+FROM docker.io/library/registry:3@sha256:95c869e56b878d8b286aaac5ae39772c9ce0bb4fbfff740ab105ed4e3495f78e AS registry
+
+FROM docker.io/library/alpine:3.25@sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1
+LABEL org.hopmail.cluster="machines"
+# Alpine keeps only the newest build of each package, so these can't be pinned further than by the
+# release and its signatures.
+RUN apk add --no-cache bash e2fsprogs openssh-client-default qemu-img qemu-system-x86_64 socat xorriso
+COPY --from=registry /bin/registry /usr/local/bin/registry
+COPY registry.yaml /etc/registry.yaml
+COPY machine.sh /usr/local/bin/machine
+ENTRYPOINT ["registry", "serve", "/etc/registry.yaml"]

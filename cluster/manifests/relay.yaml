@@ -1,0 +1,61 @@
+# The relay in its own cluster, as docs/operate/deploy-edge.md says, by Flux. install.sh fills in what's
+# in @at signs@.
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: hopmail-relay
+  namespace: edge
+spec:
+  interval: 1h
+  url: oci://10.0.2.100:5000/hopmail/charts/hopmail-relay
+  insecure: true
+  ref:
+    tag: "@version@"
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: mx
+  namespace: edge
+spec:
+  interval: 1h
+  chartRef:
+    kind: OCIRepository
+    name: hopmail-relay
+  # A fault may come while it upgrades. It's tried again, and never uninstalled.
+  upgrade:
+    remediation: {retries: -1, strategy: rollback}
+  values:
+    config: |
+      [telemetry]
+      listen = "[::]:9090"
+      [relay]
+      hostname = "mx.example.org"
+      domains = ["example.org"]
+      listen = "[::]:2525"
+      tls = { cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+      data_dir = "/var/lib/hopmail"
+      directory_key_file = "/etc/hopmail/keys/directory.key"
+      seal = { recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"] }
+      [relay.limits]
+      # One machine sends everything here.
+      per_source = { connections = 32, rate = "60000/min" }
+      # The disk has 2 GiB.
+      max_bytes = "1GiB"
+      [relay.link]
+      listen = "[::]:4433"
+      key = "/etc/hopmail/keys/link.key"
+      drain_key = "@drain_key@"
+      retry_interval = "10s"
+    volumes:
+      - name: keys
+        secret: {secretName: hopmail-keys}
+      - name: tls
+        secret: {secretName: hopmail-tls}
+    volumeMounts:
+      - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
+      - {name: tls, mountPath: /etc/hopmail/tls, readOnly: true}

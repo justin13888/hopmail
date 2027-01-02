@@ -1,0 +1,57 @@
+# The drain beside the server, on a node of its own, by Flux. install.sh fills in what's in @at signs@.
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: hopmail-drain
+  namespace: mail
+spec:
+  interval: 1h
+  url: oci://10.0.2.100:5000/hopmail/charts/hopmail-drain
+  insecure: true
+  ref:
+    tag: "@version@"
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: drain
+  namespace: mail
+spec:
+  interval: 1h
+  chartRef:
+    kind: OCIRepository
+    name: hopmail-drain
+  # A fault may come while it upgrades. It's tried again, and never uninstalled.
+  upgrade:
+    remediation: {retries: -1, strategy: rollback}
+  values:
+    config: |
+      [telemetry]
+      listen = "[::]:9091"
+      [drain]
+      data_dir = "/var/lib/hopmail"
+      identities = ["/etc/hopmail/keys/drain.key"]
+      expect_stanzas = 2
+      seal_recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
+      # Doubles with each attempt that the server defers.
+      retry_interval = "2s"
+      deliver = { lmtp = "mail.example.org:24", tls = true, ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+      [drain.link]
+      relay = "mx.example.org:4433"
+      key = "/etc/hopmail/keys/link.key"
+      relay_key = "@relay_key@"
+    volumes:
+      - name: keys
+        secret: {secretName: hopmail-drain-keys}
+      - name: tls
+        secret: {secretName: hopmail-drain-tls}
+    volumeMounts:
+      - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
+      - {name: tls, mountPath: /etc/hopmail/tls, readOnly: true}
+    nodeSelector: {kubernetes.io/hostname: drain}
+    tolerations:
+      - {key: hopmail/drain, operator: Exists, effect: NoSchedule}

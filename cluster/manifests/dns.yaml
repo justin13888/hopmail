@@ -1,0 +1,25 @@
+# All the DNS there is, in both clusters: k3s's CoreDNS reads this beside its own config. The zone is the
+# root, so a name that isn't here doesn't exist, rather than being asked for in the world outside.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  hopmail.override: |
+    # The server's `hostname` leads to LMTP inside the cluster (docs/operate/deploy-server.md).
+    rewrite name exact mail.example.org hopmail-server-internal.mail.svc.cluster.local
+    file /etc/coredns/custom/zone.db .
+  zone.db: |
+    .                          60 IN SOA   ns.test. hostmaster.test. 1 3600 600 86400 60
+    .                          60 IN NS    ns.test.
+    ns.test.                   60 IN A     127.0.0.1
+    ; The relay, at its end of the link to the drain.
+    mx.example.org.            60 IN A     10.9.1.1
+    example.org.               60 IN MX    10 mx.example.org.
+    ; Who sends, from the address that the relay then sees.
+    shop.example.              60 IN MX    10 out.shop.example.
+    shop.example.              60 IN TXT   "v=spf1 ip4:10.0.2.2 -all"
+    _dmarc.shop.example.       60 IN TXT   "v=DMARC1; p=reject"
+    out.shop.example.          60 IN A     10.0.2.2
+    2.2.0.10.in-addr.arpa.     60 IN PTR   out.shop.example.
