@@ -69,6 +69,8 @@ Every value is documented in the charts: [relay](../../charts/hopmail-relay/valu
 A TCP proxy on a node can take port 25 and forward with PROXY v2. Set `smtpService.type: ClusterIP` with a fixed `smtpService.clusterIP`, `relay.proxy_protocol.trusted` to the proxy's source address as the pod sees it, and limit `networkPolicy.ingress.smtp` to that address.
 
 `hostPorts` binds a port on the node itself, with `hostIP` to keep the link on one interface, such as a private network that reaches the drain's site.
+
+**On k3s**, take port 25 that way, with `smtpService.type: ClusterIP`. Its own load balancer also keeps the sender's address, but not while the relay's pod is being replaced, nor at an address of the node that isn't the Service's: SPF then judges the load balancer's.
 </details>
 
 ---

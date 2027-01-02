@@ -56,9 +56,7 @@ case $do in
     ;;
   start)
     smtp=
-    # To the address that its cluster gives the load balancer. At any other, k3s would put an address of
-    # its own in place of the sender's.
-    [[ $name != relay ]] || smtp=,hostfwd=tcp:127.0.0.1:2525-10.9.1.1:25
+    [[ $name != relay ]] || smtp=,hostfwd=tcp:127.0.0.1:2525-:25
     args=(
       -name "$name" -machine "q35,accel=kvm" -cpu host -smp 2 -m "$memory" -nodefaults -display none
       -serial "file:$at/console.log" -qmp "unix:/run/$name.qmp,server=on,wait=off" -device virtio-rng-pci

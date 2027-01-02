@@ -51,6 +51,11 @@ spec:
       key = "/etc/hopmail/keys/link.key"
       drain_key = "@drain_key@"
       retry_interval = "10s"
+    # Not by k3s's load balancer, which now and then puts its own address in place of the sender's
+    # (docs/operate/deploy-edge.md).
+    smtpService: {type: ClusterIP}
+    hostPorts:
+      smtp: {hostPort: 25}
     volumes:
       - name: keys
         secret: {secretName: hopmail-keys}
