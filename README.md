@@ -23,7 +23,7 @@
 **[Design](docs/README.md)** · **[Decisions](docs/decisions.md)** · **[Run the relay and drain](docs/operate/deploy.md)** · **[Threat model](docs/security/threat-model.md)** · **[Contribute](CONTRIBUTING.md)** · **[Report a vulnerability](SECURITY.md)**
 
 ```sh
-mise install && mise run setup && mise run dev   # relay, drain, sign-in and a test mailbox on loopback
+mise install && mise run setup && mise run dev   # all of it on loopback, with a login for your mail client
 ```
 
 <small>[Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions are licensed the same way. Vendored standards keep [their own terms](references/NOTICE).</small>
