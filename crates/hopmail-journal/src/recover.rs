@@ -1,6 +1,6 @@
 //! Finding the longest valid chain across both copies, and what's wrong with each (JRN.5, JRN.6).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use hopmail_container::{Id, Keyring};
@@ -125,7 +125,9 @@ impl Source<'_> {
                     continue;
                 }
             };
-            let wrong = self.went_back(&found.stand, &segments, &checkpoints)?;
+            let heads = self.heads(segments.range(..found.stand.base.next))?;
+            let stands = self.stands(checkpoints.range(..commit))?;
+            let wrong = went_back(&found.stand, &heads, &stands);
             if wrong.is_some() {
                 findings.add(&checkpoint_name(commit), [wrong; 2]);
                 unsound.insert(commit);
@@ -228,31 +230,34 @@ impl Source<'_> {
         })
     }
 
-    /// What's wrong with a checkpoint, if a file it replaced is still there and has a higher term or
-    /// a newer key. One of those that can't be read says no more than one that was deleted.
-    fn went_back(
+    /// What the heads of those of these segments say that can be read.
+    pub fn heads<'n>(&self, numbers: impl Iterator<Item = &'n u64>) -> Result<BTreeMap<u64, Base>> {
+        let mut heads = BTreeMap::new();
+        for &number in numbers {
+            if let segment::Loaded::Found(found) = self.segment(number, segment::HEAD)? {
+                let base = Base {
+                    term: found.head.term,
+                    epoch: found.head.epoch,
+                    next: number,
+                };
+                heads.insert(number, base);
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Where those of these checkpoints stand that can be read.
+    pub fn stands<'n>(
         &self,
-        stand: &Stand,
-        segments: &BTreeSet<u64>,
-        checkpoints: &BTreeSet<u64>,
-    ) -> Result<Option<What>> {
-        for &number in segments.range(..stand.base.next) {
-            if let segment::Loaded::Found(found) = self.segment(number, segment::HEAD)?
-                && let Some(wrong) = stand.base.after(found.head.term, found.head.epoch)
-            {
-                return Ok(Some(wrong));
+        commits: impl Iterator<Item = &'n u64>,
+    ) -> Result<BTreeMap<u64, Stand>> {
+        let mut stands = BTreeMap::new();
+        for &commit in commits {
+            if let checkpoint::Loaded::Found(found) = self.checkpoint(commit)? {
+                stands.insert(commit, found.stand);
             }
         }
-        for &commit in checkpoints.range(..stand.position.commit) {
-            if let checkpoint::Loaded::Found(found) = self.checkpoint(commit)?
-                && let Some(wrong) = stand
-                    .base
-                    .after(found.stand.base.term, found.stand.base.epoch)
-            {
-                return Ok(Some(wrong));
-            }
-        }
-        Ok(None)
+        Ok(stands)
     }
 
     /// Makes both copies the same, and durable.
@@ -303,6 +308,20 @@ impl Source<'_> {
         }
         Ok(())
     }
+}
+
+/// What's wrong with a checkpoint, if a file it replaced is still there and has a higher term or a
+/// newer key. One of those that can't be read says no more than one that was deleted.
+pub(crate) fn went_back(
+    stand: &Stand,
+    heads: &BTreeMap<u64, Base>,
+    stands: &BTreeMap<u64, Stand>,
+) -> Option<What> {
+    let heads = heads.range(..stand.base.next).map(|(_, base)| base);
+    let stands = stands.range(..stand.position.commit);
+    heads
+        .chain(stands.map(|(_, before)| &before.base))
+        .find_map(|before| stand.base.after(before.term, before.epoch))
 }
 
 const CHANGED: Error = Error::Invalid("the journal changed while it was opened");
