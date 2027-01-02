@@ -324,13 +324,14 @@ fn segments(seal: &Seal, sealed: &[u8]) -> Result<Vec<u8>, Fault> {
     Ok(plain)
 }
 
-/// How many bytes `n` are padded to: Padmé, but never under the least.
+/// How many bytes `n` are padded to: the least if they fit in it, otherwise Padmé.
 fn padded(n: u64) -> u64 {
-    let Some(e) = n.checked_ilog2().filter(|e| *e > 0) else {
+    if n <= MIN_PLAIN {
         return MIN_PLAIN;
-    };
+    }
+    let e = n.ilog2();
     let s = e.ilog2() + 1;
-    n.next_multiple_of(1 << e.saturating_sub(s)).max(MIN_PLAIN)
+    n.next_multiple_of(1 << (e - s))
 }
 
 fn decompress(stored: &[u8], original: u64) -> Result<Vec<u8>, Fault> {
@@ -429,7 +430,8 @@ mod tests {
             (0, 3952),
             (1, 3952),
             (3840, 3952),
-            (3841, 3968),
+            (3841, 3952),
+            (3952, 3952),
             (3953, 3968),
             (4096, 4096),
             (4097, 4352),
