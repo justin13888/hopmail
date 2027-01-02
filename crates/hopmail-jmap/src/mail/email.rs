@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::future::{BoxFuture, FutureExt as _};
 use hopmail_model::{
-    AddressGroup, ByteRange, Error, Filter, Header, HeaderValue, Message, MessageId, Outcome,
-    Parsed, Part, PartBody, Plaintext, Query, SentDate, Summary, Time,
+    AddressGroup, ByteRange, Error, Filter, Header, HeaderForm, HeaderValue, Message, MessageId,
+    Outcome, Parsed, Part, PartBody, Plaintext, Query, SentDate, Summary, Time,
 };
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -502,11 +502,22 @@ async fn field_value(
             HeaderValue::Addresses(groups) => return addresses(call, &groups),
             HeaderValue::MessageIds(all) | HeaderValue::Urls(all) => json!(all),
             HeaderValue::Date(sent) => sent.map_or(Value::Null, date),
+            HeaderValue::Failed(_) => unread(parsed),
         },
     };
     let raw = usize::try_from(field.value.len).unwrap_or(usize::MAX);
     call.spend(weight(&value).saturating_sub(raw))?;
     Ok(value)
+}
+
+/// What a field is shown as if the parser failed: as one that says nothing, since JMAP has no way to
+/// say more.
+fn unread(form: HeaderForm) -> Value {
+    match form {
+        HeaderForm::Text => json!(""),
+        HeaderForm::Addresses => json!([]),
+        HeaderForm::MessageIds | HeaderForm::Date | HeaderForm::Urls => Value::Null,
+    }
 }
 
 fn headers(call: &mut Call<'_>, message: &Plaintext, all: &[Header]) -> Result<Value, Failure> {
@@ -694,6 +705,15 @@ mod tests {
             assert_eq!(sent(far, 0), Value::Null);
         }
         assert_eq!(sent(0, i16::MAX), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn a_field_that_was_not_read_is_shown_as_one_that_says_nothing() {
+        assert_eq!(unread(HeaderForm::Text), json!(""));
+        assert_eq!(unread(HeaderForm::Addresses), json!([]));
+        for form in [HeaderForm::MessageIds, HeaderForm::Date, HeaderForm::Urls] {
+            assert_eq!(unread(form), Value::Null, "{form:?}");
+        }
     }
 
     #[test]
