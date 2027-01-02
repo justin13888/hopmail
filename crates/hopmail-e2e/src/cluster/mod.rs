@@ -191,6 +191,7 @@ impl Test {
         let notes = self.lab.verify(&volume)?;
         std::fs::write(self.run.join(format!("reader-{round}.txt")), &notes)
             .map_err(|e| e.to_string())?;
+        out(&format!("cluster:   hopmail-reader: {}", summary(&notes)));
         self.lab.settle(RECOVERY)?;
         let copies: usize = by_imap.values().map(Vec::len).sum();
         Ok(format!(
@@ -213,6 +214,22 @@ impl Test {
         }
         Ok(all)
     }
+}
+
+/// What `hopmail-reader` said, in one line: its last, and how often it noted what. Only the output of a
+/// run that passes outlives it, and a cut write is worth knowing of.
+fn summary(said: &str) -> String {
+    let mut kinds = BTreeMap::<&str, usize>::new();
+    for line in said.lines() {
+        if let Some(note) = line.strip_prefix("note: ") {
+            let what = note.split_once(": ").map_or(note, |(_, what)| what);
+            *kinds.entry(what).or_default() += 1;
+        }
+    }
+    let notes: usize = kinds.values().sum();
+    let kinds = kinds.iter().map(|(what, n)| format!("; {n} x {what}"));
+    let last = said.lines().next_back().unwrap_or("nothing");
+    format!("{last}, {notes} notes{}", kinds.collect::<String>())
 }
 
 fn report(by: &str, verdict: &Verdict) -> Result<(), String> {
@@ -266,6 +283,16 @@ mod tests {
 
     fn planned(arguments: &[&str]) -> Result<Plan, String> {
         plan(arguments.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn a_summary_counts_the_notes_of_each_kind() {
+        let said = "note: a/1: a write was cut\nnote: b: odd\nnote: a/2: a write was cut\n\
+                    9 files read, 0 damaged places";
+        let counted = "9 files read, 0 damaged places, 3 notes; 2 x a write was cut; 1 x odd";
+        assert_eq!(summary(said), counted);
+        let none = "9 files read, 0 damaged places";
+        assert_eq!(summary(none), format!("{none}, 0 notes"));
     }
 
     #[test]

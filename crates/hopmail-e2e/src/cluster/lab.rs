@@ -278,16 +278,25 @@ impl Lab {
     }
 
     fn cut(&self, seconds: u64) -> Result<String, String> {
-        let ping = || self.shell(Machine::Drain, "ping -c 2 -W 1 10.9.1.1");
-        ping()?;
+        // `ping` fails without a reply, and so does ssh when it can't ask for one. Only what `ping` itself
+        // counted says which it was.
+        let replies = || {
+            let said = self.shell(Machine::Drain, "ping -c 2 -W 1 10.9.1.1 2>&1 || true")?;
+            replies(&said).ok_or_else(|| format!("ping said: {said}"))
+        };
+        let back = || match replies()? {
+            0 => Err("no reply".to_owned()),
+            _ => Ok(()),
+        };
+        back()?;
         self.ask(&["link", "down"])?;
-        let reached = ping().is_ok();
+        let through = replies();
         std::thread::sleep(Duration::from_secs(seconds));
         self.ask(&["link", "up"])?;
-        if reached {
+        if through? > 0 {
             return Err("the link was cut, and the drain still reached the relay".into());
         }
-        wait_for("the link", KUBERNETES, ping)?;
+        wait_for("the link", KUBERNETES, back)?;
         Ok(format!("nothing passed for {seconds} s"))
     }
 
@@ -301,13 +310,19 @@ impl Lab {
              sync -f /data; \
              if echo more 2>/dev/null >/data/more; then rm /data/more; exit 3; fi; free",
         );
-        // Full is only what the server noticed.
-        let until = Instant::now() + Duration::from_secs(seconds);
-        let mut held = 0;
-        while filled.is_ok() && (Instant::now() < until || held == 0) {
+        // Full is only what the server noticed, and it says so with each delivery that it puts off. Mail
+        // in the drain's custody alone could be on its way.
+        let begun = Instant::now();
+        let until = begun + Duration::from_secs(seconds);
+        let pod = place(Machine::Drain).pod;
+        let (mut held, mut refused) = (0, Ok(0));
+        while filled.is_ok() && (Instant::now() < until || !matches!(refused, Ok(1..))) {
             if let Ok(now) = self.held(Machine::Drain) {
                 held = held.max(now);
             }
+            let since = begun.elapsed().as_secs() + 1;
+            let log = self.kubectl(Machine::Drain, &format!("logs {pod} --since={since}s"));
+            refused = log.map(|log| refusals(&log));
             if Instant::now() > until + Duration::from_secs(60) {
                 break;
             }
@@ -317,12 +332,13 @@ impl Lab {
             Machine::Server,
             "rm -f /data/filler /data/more; sync -f /data",
         )?;
-        let free = filled?;
-        if held == 0 {
-            return Err("the disk was full, and the drain never had to keep a message".into());
+        let (free, refused) = (filled?, refused?);
+        if refused == 0 {
+            return Err("the disk was full, and the server never said so to the drain".into());
         }
         Ok(format!(
-            "{free} KiB free for {seconds} s, while the drain kept up to {held} messages"
+            "{free} KiB free for {seconds} s: {refused} deliveries put off for it, and up to {held} \
+             messages with the drain"
         ))
     }
 
@@ -428,6 +444,17 @@ impl Lab {
     }
 }
 
+/// How many replies `ping` counted. `None` if it didn't get as far as counting.
+fn replies(ping: &str) -> Option<u32> {
+    let (before, _) = ping.split_once(" packets received")?;
+    before.rsplit(' ').next()?.parse().ok()
+}
+
+/// How many deliveries the server put off for want of space, by the drain's log.
+fn refusals(log: &str) -> usize {
+    log.lines().filter(|l| l.contains("452 4.3.1 Ins")).count()
+}
+
 /// The sum of a metric's values in the text that Prometheus reads. `name` may end in the labels wanted.
 fn sum(all: &str, name: &str) -> Option<f64> {
     let values = all.lines().filter_map(|line| {
@@ -452,6 +479,29 @@ mod tests {
         assert_eq!(sum(all, "c_total"), Some(7.0));
         assert_eq!(sum(all, "c_total{x=\"lost\"}"), Some(2.0));
         assert_eq!(sum(all, "d"), None, "never taken for none");
+    }
+
+    #[test]
+    fn a_ping_that_never_ran_is_no_silence() {
+        let some = "2 packets transmitted, 2 packets received, 0% packet loss\nround-trip";
+        assert_eq!(replies(some), Some(2));
+        let none = "PING 10.9.1.1\n\n2 packets transmitted, 0 packets received, 100% packet loss";
+        assert_eq!(replies(none), Some(0));
+        assert_eq!(replies("ping: sendto: Network unreachable"), None);
+        assert_eq!(replies(""), None);
+    }
+
+    #[test]
+    fn only_a_full_disk_counts_as_one() {
+        let line = |reply| format!("{{\"level\":\"WARN\",\"reply\":\"{reply}\"}}\n");
+        let log = [
+            line("452 4.3.1 Insufficient storage, try again later"),
+            line("452 4.3.1 Too much mail at once, try again later"),
+            line("421 4.3.2 Not ready"),
+            line("452 4.3.1 Insufficient storage, try again later"),
+        ];
+        assert_eq!(refusals(&log.concat()), 2);
+        assert_eq!(refusals(""), 0);
     }
 
     #[test]
