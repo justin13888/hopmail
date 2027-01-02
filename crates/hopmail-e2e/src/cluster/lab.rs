@@ -137,6 +137,19 @@ impl Lab {
         sum(&all, name).ok_or_else(|| format!("{pod} has no metric {name}"))
     }
 
+    /// How many messages the relay or the drain has, by their files: what the metrics say may be 15
+    /// seconds old.
+    fn held(&self, holder: Machine) -> Result<u32, String> {
+        let directory = match holder {
+            Machine::Relay => "/data/*_data-mx-relay-0/spool",
+            _ => "/data/*_data-drain-drain-0/custody",
+        };
+        // Fails if the directory isn't there, rather than finding nothing in it.
+        let count = format!("cd {directory} && find . -type f ! -path './tmp/*' | wc -l");
+        let count = self.shell(holder, &count)?;
+        count.parse().map_err(|_| format!("`{count}` messages"))
+    }
+
     /// Whether every program is up and ready, as Kubernetes sees it.
     fn up(&self) -> Result<(), String> {
         for program in Machine::ALL {
@@ -161,13 +174,10 @@ impl Lab {
         let settled = wait_for("everything to settle", limit, || {
             self.up()?;
             // In the order that mail takes, or it could slip past.
-            for (program, metric) in [
-                (Machine::Relay, "hopmail_relay_spool_messages"),
-                (Machine::Drain, "hopmail_drain_custody_messages"),
-            ] {
-                let left = self.metric(program, metric)?;
-                if left > 0.0 {
-                    return Err(format!("{metric} is {left}"));
+            for holder in [Machine::Relay, Machine::Drain] {
+                let left = self.held(holder)?;
+                if left > 0 {
+                    return Err(format!("the {} has {left} messages", holder.name()));
                 }
             }
             Ok(())
@@ -293,9 +303,9 @@ impl Lab {
         );
         // Full is only what the server noticed.
         let until = Instant::now() + Duration::from_secs(seconds);
-        let mut held = 0.0_f64;
-        while filled.is_ok() && (Instant::now() < until || held == 0.0) {
-            if let Ok(now) = self.metric(Machine::Drain, "hopmail_drain_custody_messages") {
+        let mut held = 0;
+        while filled.is_ok() && (Instant::now() < until || held == 0) {
+            if let Ok(now) = self.held(Machine::Drain) {
                 held = held.max(now);
             }
             if Instant::now() > until + Duration::from_secs(60) {
@@ -308,7 +318,7 @@ impl Lab {
             "rm -f /data/filler /data/more; sync -f /data",
         )?;
         let free = filled?;
-        if held == 0.0 {
+        if held == 0 {
             return Err("the disk was full, and the drain never had to keep a message".into());
         }
         Ok(format!(
