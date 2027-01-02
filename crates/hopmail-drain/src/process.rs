@@ -821,6 +821,7 @@ mod tests {
         let deliver = hopmail_core::config::Deliver {
             lmtp: None,
             smtp: Some(addr),
+            tls: false,
             starttls: hopmail_core::config::StartTls::Off,
             ca: None,
             cert: None,

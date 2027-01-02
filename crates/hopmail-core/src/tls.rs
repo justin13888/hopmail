@@ -1,9 +1,10 @@
 //! TLS material from PEM files: certificates that reload when their files change, for the SMTP
-//! server config and for the drain's side of STARTTLS to downstream, and the CA roots for the
-//! latter. The link has its own (`crate::link`).
+//! server config and for the drain's side of TLS to downstream, and the CA roots for the latter. The
+//! link has its own (`crate::link`).
 //!
-//! Every config uses the aws-lc-rs provider, whose default key exchange prefers the post-quantum
-//! hybrid X25519MLKEM768.
+//! Every config uses the aws-lc-rs provider. As rustls is built here, its default key exchange
+//! supports the post-quantum hybrid X25519MLKEM768 but lists it last, after the classical groups. A
+//! config that has to prefer it says so itself, as the drain's for downstream does.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -22,7 +23,7 @@ pub const LOOK: Duration = Duration::from_secs(60);
 /// How often a certificate that expires soon is mentioned (NET.6).
 pub const REMIND: Duration = Duration::from_hours(24);
 
-/// The process-wide crypto provider. Installs it on first use.
+/// The process-wide crypto provider, classical groups first. Installs it on first use.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     let p = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let _ = rustls::crypto::CryptoProvider::install_default((*p).clone());

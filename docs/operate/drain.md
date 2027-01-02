@@ -26,7 +26,7 @@ flowchart LR
 
 Give the drain its own listener, reachable by nothing else: LMTP for hopmail-server, Stalwart, Dovecot or Cyrus; SMTP otherwise.
 
-- hopmail-server requires a client certificate: use the drain version that ships with it, and set `cert` and `key`. The name in the certificate must equal the relay's [`hostname`](relay-config.md), or hopmail-server won't trust the relay's results.
+- hopmail-server takes mail only over TLS from the first byte, from a client certificate: use the drain version that ships with it, and set `tls = true`, `cert` and `key`. The name in the certificate must equal the relay's [`hostname`](relay-config.md), or hopmail-server won't trust the relay's results. List that name in its [`lmtp.peer`](configuration.md) with the role `drain`.
 - Aliases needn't exist there. Mail goes to each alias's target, a real mailbox.
 - It sees the drain as the client, so its own SPF result is meaningless; ours is in `Authentication-Results`.
 - Spam scoring and Sieve still apply, and belong there.
@@ -68,11 +68,15 @@ Give the drain its own listener, reachable by nothing else: LMTP for hopmail-ser
 | Key | Default | |
 | --- | --- | --- |
 | `lmtp` or `smtp` | required | `host:port` |
-| `starttls`, `ca` | `off`, system roots | `require` insists on STARTTLS, and on a certificate for the host in `lmtp` or `smtp`, verified against `ca` |
-| `cert`, `key` | none | The client certificate to show, with its chain, and its key (PEM). Both or neither, and only with `starttls = "require"`. [More](#client-certificate) |
+| `tls` | `false` | `true` starts TLS with the first byte, as hopmail-server expects. Versions before 0.1.0-alpha.7 don't know this setting and won't start with it: remove it before going back to one |
+| `starttls` | `off` | `require` insists on STARTTLS, for a server that begins in the clear. Not together with `tls` |
+| `ca` | system roots | With `tls` or `starttls`, the server's certificate must be for the host in `lmtp` or `smtp`, and is verified against this CA (PEM) |
+| `cert`, `key` | none | The client certificate to show, with its chain, and its key (PEM). Both or neither, and only with `tls` or `starttls`. [More](#client-certificate) |
 | `timeout`, `helo` | `2m`, `hopmail-drain` | |
 | `fallback` | none | A mailbox for what the server refuses for good |
 | `add_headers` | `{}` | Extra `Name = "value"` headers on every message |
+
+With either kind of TLS, the drain offers the post-quantum hybrid X25519MLKEM768 first, the only one hopmail-server takes from it ([NET.2](../security/network.md#tls)), and the classical groups after it, for other servers.
 
 ## Client certificate
 

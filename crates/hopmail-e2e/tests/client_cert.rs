@@ -1,27 +1,32 @@
-//! The drain and a mail server that takes mail only from a client certificate, over STARTTLS.
+//! The drain and a mail server that takes mail only from a client certificate, over STARTTLS or
+//! TLS from the first byte, and only if the key is exchanged with the post-quantum hybrid.
 
 #![allow(clippy::unwrap_used, reason = "test code")]
 
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+mod edge;
 
-use hopmail_core::config::{Deliver, DrainFile, RelayFile};
-use hopmail_core::secret::ExposeSecret as _;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use hopmail_core::config::{Deliver, DrainFile};
 use hopmail_core::telemetry::kind;
+use hopmail_core::units::Span;
 use hopmail_drain::deliver::{Downstream, Outcome};
-use hopmail_e2e::harness::{
-    free_port, free_udp_port, link_key, lmtp_tls_sink, send, wait_for_port, wait_until,
-};
+use hopmail_e2e::harness::{lmtp_tls_sink, send, wait_until};
 use rcgen::{CertificateParams, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 const DAY: Duration = Duration::from_hours(24);
+
+/// The two ways into TLS, as in `drain.deliver`.
+const STARTTLS: &str = r#"starttls = "require""#;
+const AT_ONCE: &str = "tls = true";
 
 struct Ca {
     issuer: Issuer<'static, KeyPair>,
@@ -87,14 +92,16 @@ struct Server {
 }
 
 impl Server {
-    async fn start(tls: ServerConfig) -> Self {
+    /// One that begins TLS the way `how` says.
+    async fn start(tls: ServerConfig, how: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shown, peers) = mpsc::unbounded_channel();
         let (took, mail) = mpsc::unbounded_channel();
         let reply = Arc::new(Mutex::new("250 2.0.0 delivered"));
         let tls = Arc::new(tls).into();
-        tokio::spawn(lmtp_tls_sink(listener, tls, shown, reply, took));
+        let at_once = how == AT_ONCE;
+        tokio::spawn(lmtp_tls_sink(listener, tls, at_once, shown, reply, took));
         Self { addr, peers, mail }
     }
 
@@ -109,11 +116,11 @@ impl Server {
     }
 }
 
-/// `drain.deliver` for the server at `port`, with the files in `dir`.
-fn deliver(dir: &Path, port: u16) -> String {
+/// `drain.deliver` for the server at `port`, with TLS as `how` says and the files in `dir`.
+fn deliver(dir: &Path, port: u16, how: &str) -> String {
     let dir = dir.display();
     format!(
-        r#"{{ lmtp = "localhost:{port}", timeout = "5s", starttls = "require", ca = "{dir}/ca.pem", cert = "{dir}/cert.pem", key = "{dir}/key.pem" }}"#
+        r#"{{ lmtp = "localhost:{port}", timeout = "5s", {how}, ca = "{dir}/ca.pem", cert = "{dir}/cert.pem", key = "{dir}/key.pem" }}"#
     )
 }
 
@@ -121,85 +128,14 @@ fn deliver(dir: &Path, port: u16) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mail_goes_out_with_the_certificate_in_the_files() {
     let (dir, ca) = (tempfile::tempdir().unwrap(), Ca::new());
-    let p = |f: &str| -> PathBuf { dir.path().join(f) };
-    std::fs::write(p("ca.pem"), ca.cert.pem()).unwrap();
+    std::fs::write(dir.path().join("ca.pem"), ca.cert.pem()).unwrap();
     let first = ca.write(dir.path(), "mx.example.org", 90);
-    let mut server = Server::start(ca.server("localhost", &rustls::version::TLS13)).await;
+    let tls = ca.server("localhost", &rustls::version::TLS13);
+    let mut server = Server::start(tls, STARTTLS).await;
 
-    let keys = hopmail_core::seal::generate();
-    std::fs::write(p("drain.key"), keys.identity.expose_secret()).unwrap();
-    std::fs::write(
-        p("directory.key"),
-        hopmail_core::hash::HashKey::generate().to_hex().as_str(),
-    )
-    .unwrap();
-    let (smtp, link) = (free_port(), free_udp_port());
-    let (relay_key, drain_key) = (
-        link_key(&p("relay-link.key")),
-        link_key(&p("drain-link.key")),
-    );
-    let at = dir.path().display();
-    let relay = RelayFile::parse(&format!(
-        r#"
-[relay]
-hostname = "mx.example.org"
-domains = ["example.org"]
-listen = "127.0.0.1:{smtp}"
-data_dir = "{at}/relay"
-directory_key_file = "{at}/directory.key"
-default_target = "me@mail.internal"
-seal = {{ recipients = ["{}"] }}
-limits = {{ banner_delay = "0s" }}
-
-[relay.link]
-listen = "127.0.0.1:{link}"
-key = "{at}/relay-link.key"
-drain_key = "{drain_key}"
-"#,
-        keys.recipient
-    ))
-    .unwrap()
-    .relay;
-    let drain = DrainFile::parse(&format!(
-        r#"
-[drain]
-data_dir = "{at}/drain"
-retry_interval = "300ms"
-identities = ["{at}/drain.key"]
-expect_stanzas = 1
-deliver = {}
-
-[drain.link]
-relay = "127.0.0.1:{link}"
-key = "{at}/drain-link.key"
-relay_key = "{relay_key}"
-"#,
-        deliver(dir.path(), server.addr.port())
-    ))
-    .unwrap()
-    .drain;
-
-    let (stop, stopped) = watch::channel(false);
-    let mut registry = prometheus_client::registry::Registry::default();
-    let parts = hopmail_relay::run::open(&relay, &mut registry).unwrap();
-    add_alias(&parts).await;
-    let deps = hopmail_relay::run::Deps {
-        verify: Arc::new(hopmail_relay::auth::Offline::default()),
-    };
-    tokio::spawn(hopmail_relay::run::run(
-        parts,
-        deps,
-        registry,
-        None,
-        stopped.clone(),
-    ));
-    wait_for_port(smtp).await;
-    let mut registry = prometheus_client::registry::Registry::default();
-    let prepared = hopmail_drain::run::prepare(&drain, &mut registry).unwrap();
-    let metrics = prepared.metrics.clone();
-    tokio::spawn(hopmail_drain::run::run(
-        drain, prepared, registry, None, stopped,
-    ));
+    let deliver = deliver(dir.path(), server.addr.port(), STARTTLS);
+    let (smtp, metrics, stop) =
+        edge::start(dir.path(), "mx.example.org", "me@mail.internal", &deliver).await;
     let warned = || {
         let labels = vec![("kind", kind::CERTIFICATE.to_owned())];
         metrics.errors.get_or_create(&labels).get()
@@ -223,28 +159,15 @@ relay_key = "{relay_key}"
     stop.send(true).unwrap();
 }
 
-async fn add_alias(parts: &hopmail_relay::run::Parts) {
-    let user = hopmail_relay::model::User {
-        id: "local:me".into(),
-        name: "me".into(),
-        sealed_target: None,
-        account_public: None,
-        admin: true,
-        chosen_alias_limit: 10,
-        created_at: 0,
-    };
-    parts.aliases.ensure_user(user).await.unwrap();
-    let alias = hopmail_relay::aliases::NewAlias {
-        email: Some("shop@example.org".into()),
-        state: Some(hopmail_relay::model::AliasState::Enabled),
-        ..Default::default()
-    };
-    parts.aliases.create("local:me", alias).await.unwrap();
-}
-
 /// Whoever isn't the configured server, or doesn't want this client, gets no mail, and it waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_waits_unless_both_sides_know_each_other_over_tls_1_3() {
+    for how in [STARTTLS, AT_ONCE] {
+        waits_unless_both_sides_know_each_other(how).await;
+    }
+}
+
+async fn waits_unless_both_sides_know_each_other(how: &str) {
     let (ca, other) = (Ca::new(), Ca::new());
     let v13 = &rustls::version::TLS13;
     for (what, tls, client, with_cert, fine) in [
@@ -287,8 +210,8 @@ async fn mail_waits_unless_both_sides_know_each_other_over_tls_1_3() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ca.pem"), ca.cert.pem()).unwrap();
         client.write(dir.path(), "mx.example.org", 90);
-        let mut server = Server::start(tls).await;
-        let text = format!("deliver = {}", deliver(dir.path(), server.addr.port()));
+        let mut server = Server::start(tls, how).await;
+        let text = format!("deliver = {}", deliver(dir.path(), server.addr.port(), how));
         let mut config = config(&text);
         if !with_cert {
             (config.cert, config.key) = (None, None);
@@ -305,15 +228,45 @@ async fn mail_waits_unless_both_sides_know_each_other_over_tls_1_3() {
         assert_eq!(
             matches!(outcome, Outcome::Delivered(_)),
             fine,
-            "{what}: {outcome:?}"
+            "{how}, {what}: {outcome:?}"
         );
         assert_eq!(
             matches!(outcome, Outcome::TempFail(_)),
             !fine,
-            "{what}: {outcome:?}"
+            "{how}, {what}: {outcome:?}"
         );
-        assert_eq!(server.mail.try_recv().is_ok(), fine, "{what}");
+        // Without a greeting it says nothing about the message, so it never counts against it.
+        assert_eq!(
+            outcome.reply().unreached(),
+            !fine && how == AT_ONCE,
+            "{how}, {what}: {outcome:?}"
+        );
+        assert_eq!(server.mail.try_recv().is_ok(), fine, "{how}, {what}");
     }
+}
+
+/// The handshake may take `timeout`, as the greeting may, and not the whole attempt's four times that.
+#[tokio::test]
+async fn a_server_that_never_shakes_hands_is_given_up_after_the_timeout() {
+    let (dir, ca) = (tempfile::tempdir().unwrap(), Ca::new());
+    std::fs::write(dir.path().join("ca.pem"), ca.cert.pem()).unwrap();
+    ca.write(dir.path(), "mx.example.org", 90);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut config = config(&format!("deliver = {}", deliver(dir.path(), port, AT_ONCE)));
+    let timeout = Duration::from_secs(2);
+    config.timeout = Span(timeout);
+    let downstream = Downstream::new(&config).unwrap();
+    let start = Instant::now();
+    let attempt = downstream.deliver("a@shop.test", "me@mail.internal", b"", b"\r\nhi\r\n");
+    // The connection stays open, and nothing is ever said on it.
+    let (outcome, _silent) = tokio::join!(attempt, listener.accept());
+    let took = start.elapsed();
+    assert!(
+        matches!(&outcome, Outcome::TempFail(reply) if reply.unreached()),
+        "{outcome:?}"
+    );
+    assert!(took >= timeout && took < timeout * 3, "{took:?}");
 }
 
 /// `deliver` out of a drain's config that has nothing else of note.

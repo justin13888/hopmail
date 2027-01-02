@@ -23,6 +23,9 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// The edge that may deliver, as in its certificate.
 pub const EDGE: &str = "mx.example.org";
 
+/// The relay's host name, which is the one in its drain's certificate too.
+pub const RELAY: &str = "relay.example.org";
+
 /// The one account's address.
 pub const ADA: &str = "ada@example.org";
 
@@ -108,7 +111,7 @@ imap = {{ listen = "127.0.0.1:{imap}" }}
 
 [server.lmtp]
 listen = "127.0.0.1:{lmtp}"
-peer = [{{ name = "{EDGE}", role = "edge" }}]
+peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain" }}]
 "#
         );
         std::fs::write(dir.path().join("server.toml"), config).unwrap();
@@ -307,6 +310,22 @@ peer = [{{ name = "{EDGE}", role = "edge" }}]
             assert!(!answer.starts_with('5'), "{answer}");
             answer.starts_with("250 ").then_some(())
         });
+    }
+
+    /// What a drain's config says to deliver here, its certificate for [`RELAY`] included.
+    pub fn drain_deliver(&self) -> String {
+        let (cert, key) = self.service.sign(RELAY);
+        for (name, text) in [
+            ("ca.pem", self.ca.cert.pem()),
+            ("cert.pem", cert.pem()),
+            ("key.pem", key.serialize_pem()),
+        ] {
+            std::fs::write(self.path(name), text).unwrap();
+        }
+        let (port, dir) = (self.lmtp, self.dir.path().display());
+        format!(
+            r#"{{ lmtp = "localhost:{port}", tls = true, ca = "{dir}/ca.pem", cert = "{dir}/cert.pem", key = "{dir}/key.pem" }}"#
+        )
     }
 
     /// The command that signs Ada in.
