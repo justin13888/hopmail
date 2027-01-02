@@ -1,0 +1,40 @@
+# A shell beside the volume, for taking a backup and for putting one in place: the server's image has
+# none. docs/operate/restore.md has the steps. Set the claim. Never leave it running.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hopmail-files
+  namespace: mail
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  # As the server's, so that it can read what the server writes, and the other way round.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: {type: RuntimeDefault}
+  # A ReadWriteOnce claim is on one node, and so are all its pods: while the server runs, its node.
+  affinity:
+    podAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels: {app.kubernetes.io/name: hopmail-server}
+  containers:
+    - name: files
+      image: docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      command: [sleep, infinity]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        - {name: data, mountPath: /var/lib/hopmail}
+  volumes:
+    - name: data
+      persistentVolumeClaim: {claimName: hopmail-mail}

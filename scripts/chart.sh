@@ -54,6 +54,12 @@ for role in imap jmap lmtp; do
   if grep -Ex " *(- )?(name|port|targetPort): $role" <<<"$all"; then fail "still has the port of $role"; fi
 done
 
+# The pods that take a backup and restore one.
+for pod in files restore; do
+  echo "chart: $chart/examples/$pod.yaml"
+  validate <"$chart/examples/$pod.yaml"
+done
+
 # The example for Flux: its manifests, then its values, which Flux's schema doesn't look into. They're
 # the last key of the last document.
 flux=$chart/examples/flux.yaml

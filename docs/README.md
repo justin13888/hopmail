@@ -15,7 +15,7 @@
 | 👤 **Contacts** | [Model](contacts/model.md) | |
 | 📱 **Apps** | [Web](apps/web.md) | [Android](apps/android.md) |
 | 🔌 **Clients** | [Tested clients](clients/README.md) | [iOS](clients/ios.md) · [macOS](clients/macos.md) · [Linux](clients/linux.md) · [Android](clients/android.md) · [Moving in](clients/migrate.md) |
-| ⚙️ **Operating** | [Deploy](operate/deploy.md) | [Server](operate/deploy-server.md) · [DNS](operate/dns.md) · [Configuration](operate/configuration.md) · [Observing](operate/observe.md) · [Relay](operate/relay.md) · [Drain](operate/drain.md) · [Stabilization](operate/stabilization.md) |
+| ⚙️ **Operating** | [Deploy](operate/deploy.md) | [Server](operate/deploy-server.md) · [Backup and restore](operate/restore.md) · [DNS](operate/dns.md) · [Configuration](operate/configuration.md) · [Observing](operate/observe.md) · [Relay](operate/relay.md) · [Drain](operate/drain.md) · [Stabilization](operate/stabilization.md) |
 
 **[Decisions](decisions.md)** says why, and what would change our mind.
 

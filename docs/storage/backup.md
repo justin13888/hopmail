@@ -50,11 +50,12 @@ With the recovery key, those pages, and any AES, HKDF, CBOR and zstd library, ev
 
 ## Taking one
 
-As root or the server's user, with the server running, into a directory that isn't there yet:
+As root or the server's user, with the server running, into a directory that isn't there yet. [In a cluster](../operate/restore.md#taking-a-backup) it takes a pod:
 
 ```sh
+volume=/var/lib/hopmail
 to=/backup/hopmail-$(date +%F) server=accounts/00000000000000000000000000000000
-mkdir -p "$to" && cd /var/lib/hopmail
+mkdir -p "$to" && cd "$volume"
 cp -a --parents "$server" "$to"
 for a in accounts/*; do [ "$a" = "$server" ] || cp -a --parents "$a/journal" "$a/journal.2" "$to"; done
 for a in accounts/*/objects; do [ ! -d "$a" ] || cp -a --parents "$a" "$to"; done
@@ -67,17 +68,17 @@ cp -a keyring keyring.2 recovery recovery.2 FORMAT "$to"
 
 **One file:** put it back under its name. A closed file older than its damage is in some older backup.
 
-**Everything**, on this machine or another:
+**Everything**, on this machine or another. In containers, [with these commands](../operate/restore.md):
 
-1. Stop the server. Move the old volume out of the way: it may still have what the backup hasn't.
-2. Copy the backup to the empty place, and make it the server's user's: `cp -a /backup/hopmail-2027-01-02 /var/lib/hopmail`
-3. Put the root key at `server.root_key`, or have the recovery key at hand, and a place there that can be written to. Set the clock.
-4. `hopmail-server restore`, as the server's user. [In a container](../operate/deploy-server.md) it's that container's command, with the same mounts and a terminal.
+1. Stop the server, one that waits for a volume too: it would serve the copy as it is. Move the old volume out of the way: it may still have what the backup hasn't.
+2. Copy what's in the backup to the empty place, and make it the server's user's: `mkdir -p /var/lib/hopmail && cp -a /backup/hopmail-2027-01-02/. /var/lib/hopmail`
+3. Put the root key at `server.root_key`. Or have the recovery key at hand, and let the server's user write to that directory for now. Set the clock.
+4. `hopmail-server restore`, as the server's user. A recovery key that's typed doesn't show.
 5. Start the server.
 
 | The command | |
 | --- | --- |
-| **First** | Checks every key file, journal and object, and lists by file what's wrong. What has a good second copy is mended later. Nothing is changed yet, and nothing is until you type `yes` |
+| **First** | Checks every key file, journal and object, and lists by file what's wrong. What has a good second copy is mended later. Files in a journal that a checkpoint replaced aren't checked: nothing needs them. Nothing is changed until you type `yes` |
 | **Stops at** | A damaged journal; an account's journal that isn't the one the server's own knows; a clock behind the newest commit. Copy those files again, or take another backup |
 | **Stops, unless told `--accept-damage`** | A damaged or missing object, or `recovery` in both copies. Those stay lost, and the rest is restored |
 | **Says** | Each account, its messages, its last commit and when that was; what was cut off, and whether an account is older than the rest |
@@ -96,4 +97,4 @@ What arrived or changed after the backup is lost; a relay or MTA that still hold
 | Year | Recover the root key from the recovery key |
 
 ---
-<small>Related: [Keys](keys.md) · [Journal](journal.md) · [Observing](../operate/observe.md)</small>
+<small>Related: [Keys](keys.md) · [Journal](journal.md) · [In containers](../operate/restore.md) · [Observing](../operate/observe.md)</small>

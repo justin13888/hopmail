@@ -1,0 +1,52 @@
+# `hopmail-server restore` in a pod of its own. docs/operate/restore.md has the steps: the server is
+# scaled to 0, and the backup is on the claim. Set the version and the claim.
+#
+# This is a container's main process, and what its terminal shows is kept in the node's log files: the
+# accounts' names and what's wrong with the backup. A recovery key that's typed isn't shown.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hopmail-restore
+  namespace: mail
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: restore
+      image: ghcr.io/hopmail/hopmail-server:<version> # the one that will run on it
+      args: [restore] # and --accept-damage, once you've seen what's lost
+      stdin: true
+      tty: true
+      env:
+        - {name: HOPMAIL_CONFIG, value: /etc/hopmail/config/server.toml}
+      securityContext: &confined
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        - {name: config, mountPath: /etc/hopmail/config, readOnly: true}
+        - {name: keys, mountPath: /etc/hopmail/keys}
+        - {name: data, mountPath: /var/lib/hopmail}
+    # Hands out the root key that the recovery key yielded.
+    - name: keys
+      image: docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      command: [sleep, infinity]
+      securityContext: *confined
+      volumeMounts:
+        - {name: keys, mountPath: /etc/hopmail/keys, readOnly: true}
+  volumes:
+    - name: config
+      configMap: {name: hopmail-server} # <release>-server
+    - name: data
+      persistentVolumeClaim: {claimName: hopmail-mail}
+    # Empty and in memory, for a restore with only the recovery key. If the root key's Secret is there:
+    #   secret: {secretName: hopmail-root-key, defaultMode: 0440}
+    - name: keys
+      emptyDir: {medium: Memory, sizeLimit: 1Mi}
