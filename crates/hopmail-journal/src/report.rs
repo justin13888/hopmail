@@ -22,10 +22,18 @@ pub struct Opened {
     pub oldest: u64,
     /// The highest writer's term so far; 0 in a journal without a segment or checkpoint.
     pub term: u64,
+    /// When the last commit was made, or a later checkpoint, in milliseconds since 1970. `None` in a
+    /// journal without either.
+    pub time: Option<i64>,
     /// Whether commits after `position` that may have been acknowledged are gone. Only
-    /// [`read`](crate::read) gives this: a journal like that isn't opened for writing.
+    /// [`read`](crate::read) and [`read_copy`](crate::read_copy) give this: a journal like that isn't
+    /// opened for writing.
     pub lost: bool,
-    /// Everything that wasn't as a clean stop leaves it. Already logged.
+    /// How many bytes there are of a commit after `position` that was copied halfway. Only
+    /// [`read_copy`](crate::read_copy) and [`Journal::open_copy`](crate::Journal::open_copy) give
+    /// this; to others such a journal is `lost`.
+    pub cut: Option<u64>,
+    /// Everything that wasn't as a clean stop leaves it. Already logged, but for a copy's.
     pub findings: Vec<Finding>,
 }
 
@@ -42,7 +50,8 @@ pub struct Finding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum What {
-    /// A crash or a failed write cut it short. Nothing that was acknowledged is missing (JRN.6).
+    /// A crash or a failed write cut it short. Nothing that was acknowledged is missing (JRN.6). Or
+    /// it was copied while it was written to, and what's missing is in the other copy or was cut.
     Interrupted,
     /// Its bytes aren't those that were written.
     Damaged(&'static str),

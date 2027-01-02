@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
-use hopmail_container::{Header, Id, Key, Keyring, Opener, Purpose, Sealer, random_id};
+use hopmail_container::{Header, Id, Key, Keyring, Opener, Purpose, Sealer, TAG_LEN, random_id};
 use hopmail_core::crash;
 use hopmail_core::secret::SecretVec;
 
@@ -125,6 +125,10 @@ pub(crate) struct Found {
     pub closed: bool,
     /// The bytes that verify, up to the last whole commit, or with the tail, to the trailer.
     truth: Vec<u8>,
+    /// Those that verify after that: frames of a commit whose last isn't there.
+    unfinished: Vec<u8>,
+    /// Whether both copies are of one file, as far as that can be told.
+    together: bool,
     copies: [std::result::Result<Vec<u8>, &'static str>; 2],
 }
 
@@ -134,11 +138,25 @@ pub(crate) enum Loaded {
     Unreadable([&'static str; 2]),
 }
 
+/// Who may have been at work on a journal that's read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writer {
+    /// Nobody: it's as its writer left it.
+    Gone,
+    /// One may be at work now.
+    Busy,
+    /// One may have been at work while these files were copied, at different times, from others
+    /// (BAK.1).
+    Copied,
+}
+
 /// What's wrong with a copy, if anything, and whether that means commits are lost.
 #[derive(Debug, Default)]
 pub(crate) struct Verdict {
     pub copies: [Option<What>; 2],
     pub lost: bool,
+    /// Of files that were copied: how many bytes there are of a commit that was copied halfway.
+    pub cut: Option<u64>,
 }
 
 /// Reads the first `most` bytes of both copies of segment `number`, and takes each frame from either
@@ -222,6 +240,8 @@ pub(crate) fn load(
         head_end: walked.head_end,
         closed: walked.closed,
         truth: walked.truth,
+        unfinished: walked.unfinished,
+        together,
         copies: copies.each_mut().map(|c| std::mem::replace(c, Ok(vec![]))),
     })))
 }
@@ -245,6 +265,7 @@ struct Walked {
     head_end: usize,
     closed: bool,
     truth: Vec<u8>,
+    unfinished: Vec<u8>,
 }
 
 impl Walk<'_> {
@@ -282,6 +303,7 @@ impl Walk<'_> {
             head_end,
             closed: false,
             truth: Vec::new(),
+            unfinished: Vec::new(),
             head,
         };
         let mut position = walked.head.before();
@@ -332,7 +354,7 @@ impl Walk<'_> {
             walked.commits.push(commit);
             walked.ends.push((sound, position));
         }
-        truth.truncate(sound);
+        walked.unfinished = truth.split_off(sound);
         walked.truth = truth;
         Ok(walked)
     }
@@ -377,11 +399,11 @@ impl Found {
     /// Compares the copies with what they hold together (JRN.6).
     ///
     /// `followed`: a sound segment comes next, so everything acknowledged here is known to be here.
-    /// `live`: a writer may be at work.
-    pub fn judge(&self, followed: bool, live: bool) -> Verdict {
+    pub fn judge(&self, followed: bool, writer: Writer) -> Verdict {
         let truth = &self.truth[..];
         // Before the next segment was begun, this one was finished.
-        let live = live && !followed;
+        let live = writer == Writer::Busy && !followed;
+        let copied = writer == Writer::Copied && !followed;
         // What a crash may have kept from the second copy: the last thing written.
         let last = match &self.ends[..] {
             ends if self.closed => ends.last().map_or(self.head_end, |&(end, _)| end),
@@ -401,6 +423,8 @@ impl Found {
         let behind = live && !second.is_empty() && truth.starts_with(second);
         let unsure = first.len() > truth.len() && second.len() < truth.len() && !behind;
         let lost = !self.closed && !followed && (second.len() > truth.len() || unsure);
+        let cut = (lost && copied).then(|| self.cut()).flatten();
+        let lost = lost && cut.is_none();
         let copies = [0, 1].map(|i| {
             let bytes = match &self.copies[i] {
                 Ok(bytes) => &bytes[..],
@@ -408,6 +432,7 @@ impl Found {
                 Err(MISSING) if i == 1 && (live || !followed && self.commits.is_empty()) => {
                     return Some(What::Interrupted);
                 }
+                Err(MISSING) if copied => return Some(What::Interrupted),
                 Err(why) => return Some(What::Damaged(why)),
             };
             if bytes == truth {
@@ -426,11 +451,43 @@ impl Found {
             // Of the last thing written, the first copy may be torn while the second has none of it,
             // and then the second while the first has it all.
             let torn = same >= last && bytes.len() <= truth.len();
-            if torn && (i == 1 || second.len() == last) || live && i == 1 && same == bytes.len() {
+            let behind = same == bytes.len() && (copied || live && i == 1);
+            if torn && (i == 1 || second.len() == last) || behind {
                 return Some(What::Interrupted);
             }
             Some(What::Damaged("it differs from the other copy"))
         });
-        Verdict { copies, lost }
+        Verdict { copies, lost, cut }
     }
+
+    /// Whether all that comes after the chain is the start of one commit, or of the tail, as a copy
+    /// of a file that's being written to ends, and how many bytes that is. `None` if it's anything
+    /// else: what was whole and doesn't verify may have been acknowledged.
+    ///
+    /// Damage that cut the file short looks the same.
+    fn cut(&self) -> Option<u64> {
+        let after = self.copies.each_ref().map(|copy| {
+            let bytes = copy.as_deref().unwrap_or_default();
+            bytes.get(self.truth.len()..).unwrap_or_default()
+        });
+        let [short, long] = match after {
+            [a, b] if a.len() <= b.len() => [a, b],
+            [a, b] => [b, a],
+        };
+        let rest = long.strip_prefix(&self.unfinished[..])?;
+        let one = self.together && long.starts_with(short) && cut_short(rest);
+        one.then_some(long.len() as u64)
+    }
+}
+
+/// Whether `bytes` are the start of a frame, and not all of it. It says itself how long it is.
+fn cut_short(bytes: &[u8]) -> bool {
+    /// The most that a frame may say, and what its plaintext is a multiple of.
+    const MOST: usize = 16 << 20;
+    const BLOCK: usize = 256;
+    let Some((n, sealed)) = bytes.split_first_chunk() else {
+        return true;
+    };
+    let n = u32::from_be_bytes(*n) as usize;
+    n > sealed.len() && (BLOCK..=MOST).contains(&n) && n % BLOCK == TAG_LEN
 }

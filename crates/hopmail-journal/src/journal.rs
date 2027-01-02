@@ -14,7 +14,7 @@ use crate::format::{Base, Head, MAX_COMMIT, encode_commit, link};
 use crate::record::Record;
 use crate::recover::{Replay, Source, went_back};
 use crate::report::{Opened, Position};
-use crate::segment::Segment;
+use crate::segment::{Segment, Writer};
 
 /// How a journal is written. None of it matters to a reader.
 #[derive(Clone, Copy, Debug)]
@@ -133,7 +133,24 @@ impl Journal {
         options: Options,
         replay: impl FnMut(Replay),
     ) -> Result<(Self, Opened)> {
-        Self::open_on(Box::new(Filesystem), place, keys, term, options, replay)
+        let disk = Box::new(Filesystem);
+        Self::open_on(disk, place, keys, term, options, Writer::Gone, replay)
+    }
+
+    /// The same for a journal that was copied, perhaps while it was written to (BAK.1).
+    ///
+    /// The last commit may then have been copied halfway. It's cut off in both copies, and
+    /// [`Opened::cut`] says so: never use this on a journal that isn't such a copy, where the same
+    /// can mean that an acknowledged commit is damaged. Nothing that was found is logged.
+    pub fn open_copy(
+        place: &Place,
+        keys: &Keyring,
+        term: u64,
+        options: Options,
+        replay: impl FnMut(Replay),
+    ) -> Result<(Self, Opened)> {
+        let disk = Box::new(Filesystem);
+        Self::open_on(disk, place, keys, term, options, Writer::Copied, replay)
     }
 
     pub(crate) fn open_on(
@@ -142,6 +159,7 @@ impl Journal {
         keys: &Keyring,
         term: u64,
         options: Options,
+        writer: Writer,
         mut replay: impl FnMut(Replay),
     ) -> Result<(Self, Opened)> {
         let dirs = place.copies();
@@ -151,7 +169,7 @@ impl Journal {
             account: place.account,
             keys,
         };
-        let recovered = source.recover(false, &mut replay)?;
+        let recovered = source.recover(writer, &mut replay)?;
         if recovered.opened.lost {
             return Err(Error::Lost {
                 after: recovered.opened.position.commit,
@@ -395,13 +413,19 @@ fn make_dirs(disk: &dyn Disk, dirs: &[PathBuf; 2], place: &Place) -> Result<()> 
 /// This goes as far as the chain verifies. If commits that may have been acknowledged are gone,
 /// [`Opened::lost`] says so.
 pub fn read(place: &Place, keys: &Keyring, replay: impl FnMut(Replay)) -> Result<Opened> {
-    read_on(&Filesystem, place, keys, replay)
+    read_on(&Filesystem, place, keys, Writer::Busy, replay)
+}
+
+/// Reads a journal as [`Journal::open_copy`] would open it, without changing anything.
+pub fn read_copy(place: &Place, keys: &Keyring, replay: impl FnMut(Replay)) -> Result<Opened> {
+    read_on(&Filesystem, place, keys, Writer::Copied, replay)
 }
 
 pub(crate) fn read_on(
     disk: &dyn Disk,
     place: &Place,
     keys: &Keyring,
+    writer: Writer,
     mut replay: impl FnMut(Replay),
 ) -> Result<Opened> {
     let source = Source {
@@ -410,5 +434,5 @@ pub(crate) fn read_on(
         account: place.account,
         keys,
     };
-    Ok(source.recover(true, &mut replay)?.opened)
+    Ok(source.recover(writer, &mut replay)?.opened)
 }

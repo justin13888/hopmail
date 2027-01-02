@@ -1,5 +1,6 @@
 //! Whole journals: crashes, failing disks, damage, and the bytes of a segment.
 
+mod copied;
 mod crash;
 mod damage;
 mod files;
@@ -15,6 +16,7 @@ use hopmail_container::cbor::Document;
 
 use self::sim::Sim;
 use crate::disk::Disk;
+use crate::segment::Writer;
 use crate::{Journal, Opened, Options, Place, Record, Replay, Result};
 
 const ACCOUNT: [u8; 16] = *b"the account's id";
@@ -92,19 +94,27 @@ impl Replayed {
 }
 
 fn open(disk: &Sim, keys: &Keyring) -> Result<(Journal, Opened, Replayed)> {
+    open_as(disk, keys, Writer::Gone)
+}
+
+fn open_as(disk: &Sim, keys: &Keyring, writer: Writer) -> Result<(Journal, Opened, Replayed)> {
     let mut replayed = Replayed::default();
-    let (journal, opened) =
-        Journal::open_on(Box::new(disk.clone()), &place(), keys, TERM, SMALL, |r| {
-            replayed.take(r);
-        })?;
+    let (disk, take) = (Box::new(disk.clone()), |r| replayed.take(r));
+    let (journal, opened) = Journal::open_on(disk, &place(), keys, TERM, SMALL, writer, take)?;
     assert!(!opened.lost);
     Ok((journal, opened, replayed))
 }
 
 fn read(disk: &Sim, keys: &Keyring) -> Result<(Opened, Replayed)> {
+    read_as(disk, keys, Writer::Busy)
+}
+
+fn read_as(disk: &Sim, keys: &Keyring, writer: Writer) -> Result<(Opened, Replayed)> {
     let before = (disk.files(), disk.steps());
     let mut replayed = Replayed::default();
-    let opened = crate::journal::read_on(disk, &place(), keys, |r| replayed.take(r))?;
+    let opened = crate::journal::read_on(disk, &place(), keys, writer, |r| {
+        replayed.take(r);
+    })?;
     assert!(before == (disk.files(), disk.steps()), "reading wrote");
     Ok((opened, replayed))
 }

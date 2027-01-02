@@ -12,6 +12,7 @@ use crate::files::{Names, checkpoint_name, segment_name};
 use crate::format::{Base, Commit};
 use crate::record::Record;
 use crate::report::{Finding, Opened, Position, What};
+use crate::segment::Writer;
 use crate::{checkpoint, segment};
 
 /// The crash points of rewriting a copy.
@@ -60,9 +61,10 @@ pub(crate) struct Recovered {
     repairs: Vec<Repair>,
 }
 
-/// Collects what's found, and logs it.
+/// Collects what's found, and logs it unless the caller is to say it.
 struct Findings<'a> {
     dirs: &'a [PathBuf; 2],
+    log: bool,
     list: Vec<Finding>,
 }
 
@@ -74,7 +76,9 @@ impl Findings<'_> {
                     path: dir.join(name),
                     what,
                 };
-                finding.log();
+                if self.log {
+                    finding.log();
+                }
                 self.list.push(finding);
             }
         }
@@ -91,7 +95,7 @@ impl Source<'_> {
     }
 
     /// Reads the journal and passes on what it holds, as far as it verifies.
-    pub fn recover(&self, live: bool, replay: &mut dyn FnMut(Replay)) -> Result<Recovered> {
+    pub fn recover(&self, writer: Writer, replay: &mut dyn FnMut(Replay)) -> Result<Recovered> {
         let names = Names::of_both(self.disk, self.dirs)?;
         let union = |of: fn(&Names) -> &BTreeSet<u64>| of(&names[0]) | of(&names[1]);
         let segments = union(|n| &n.segments);
@@ -101,13 +105,14 @@ impl Source<'_> {
         }
         let mut findings = Findings {
             dirs: self.dirs,
+            log: writer != Writer::Copied,
             list: Vec::new(),
         };
         let mut repairs = Vec::new();
 
         let mut unsound = BTreeSet::new();
         let mut at = Position::default();
-        let (mut newest, mut oldest) = (0, 1);
+        let (mut newest, mut oldest, mut time) = (0, 1, None);
         let mut base = Base {
             term: 0,
             epoch: 0,
@@ -142,11 +147,11 @@ impl Source<'_> {
             }
             replay(Replay::State(found.records()?));
             (at, oldest, base) = (found.stand.position, found.stand.oldest, found.stand.base);
-            newest = commit;
+            (newest, time) = (commit, Some(found.stand.time));
             break;
         }
 
-        let mut lost = false;
+        let (mut lost, mut cut) = (false, None);
         // The segment before the one that's read: how it ends shows only then.
         let mut before: Option<Box<segment::Found>> = None;
         // Whether something unreadable came after it.
@@ -184,21 +189,28 @@ impl Source<'_> {
             (base.term, base.epoch) = (found.head.term, found.head.epoch);
             if let Some(before) = before.replace(found) {
                 at = before.end();
-                let verdict = before.judge(true, live);
+                let verdict = before.judge(true, writer);
                 findings.add(&segment_name(before.number), verdict.copies);
                 if verdict.copies.iter().any(Option::is_some) {
                     let copies = verdict.copies.map(|c| c.is_some());
                     repairs.push(Repair::Segment(before.number, at, copies));
                 }
+                time = before.commits.last().map(|c| c.time).or(time);
                 pass_on(before.commits, replay);
             }
         }
         lost |= hole;
+        // A checkpoint that can't be read still says how far the journal went.
+        let goes_on = |at: Position| unsound.last().is_some_and(|&commit| commit > at.commit);
         if let Some(last) = before {
             at = last.end();
-            let verdict = last.judge(false, live);
+            lost |= goes_on(at);
+            // Nothing is cut off a journal that's damaged elsewhere.
+            let writer = if lost { Writer::Gone } else { writer };
+            let verdict = last.judge(false, writer);
             findings.add(&segment_name(last.number), verdict.copies);
             lost |= verdict.lost;
+            cut = verdict.cut;
             // A process that was killed left writes that may not have been synced, and one whose
             // sync failed, pages that only look written. So the last segment is written again.
             repairs.push(
@@ -208,10 +220,10 @@ impl Source<'_> {
                     Repair::Segment(last.number, at, [true; 2])
                 },
             );
+            time = last.commits.last().map(|c| c.time).or(time);
             pass_on(last.commits, replay);
         }
-        // A checkpoint that can't be read still says how far the journal went.
-        lost |= unsound.last().is_some_and(|&commit| commit > at.commit);
+        lost |= goes_on(at);
 
         let last = segments.last().copied().unwrap_or(0);
         base.next = base.next.max(last.saturating_add(1));
@@ -220,7 +232,9 @@ impl Source<'_> {
                 position: at,
                 oldest,
                 term: base.term,
+                time,
                 lost,
+                cut,
                 findings: findings.list,
             },
             base,

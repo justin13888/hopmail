@@ -152,7 +152,7 @@ fn a_record_that_could_not_be_read_back_is_refused() {
     drop(journal);
     let reopen = || {
         let on = Box::new(disk.clone());
-        Journal::open_on(on, &place(), &keys, TERM, SMALL, |_| {}).unwrap()
+        Journal::open_on(on, &place(), &keys, TERM, SMALL, Writer::Gone, |_| {}).unwrap()
     };
     let (mut journal, opened) = reopen();
     assert_eq!((opened.position, opened.findings.len()), (position, 0));

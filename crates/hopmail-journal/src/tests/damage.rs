@@ -430,7 +430,7 @@ fn an_unreadable_checkpoint_at_the_end_can_be_written_again() {
 /// Opens it with this key and term, adds an empty commit, and stops without closing it.
 fn go_on(disk: &Sim, keys: &Keyring, term: u64) -> Result<()> {
     let on = Box::new(disk.clone());
-    let (mut journal, _) = Journal::open_on(on, &place(), keys, term, SMALL, |_| {})?;
+    let (mut journal, _) = Journal::open_on(on, &place(), keys, term, SMALL, Writer::Gone, |_| {})?;
     journal.commit(0, None, &[])?;
     Ok(())
 }
@@ -477,7 +477,8 @@ fn a_term_never_goes_down() {
 
     // The checkpoint keeps it, whatever segments are gone.
     let on = Box::new(disk.clone());
-    let (mut journal, _) = Journal::open_on(on, &place(), &keys, 7, SMALL, |_| {}).unwrap();
+    let (mut journal, _) =
+        Journal::open_on(on, &place(), &keys, 7, SMALL, Writer::Gone, |_| {}).unwrap();
     journal.checkpoint(0, 1, &state(2)).unwrap();
     for copy in 0..2 {
         disk.delete(&path(copy, "1.seg"));

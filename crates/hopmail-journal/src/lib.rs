@@ -10,6 +10,7 @@
 //! | Add a commit | [`Journal::commit`] |
 //! | Write down the whole state, and list what that replaced | [`Journal::checkpoint`], [`Journal::replaced`] |
 //! | Read one without changing anything | [`read`] |
+//! | Judge, and open, one that was copied while it was written to | [`read_copy`], [`Journal::open_copy`] |
 //! | Know what a crash or damage did | [`Opened`], [`Finding`] |
 //!
 //! Each module uses only those before it in this list: `report`, `error`, `record`, `format`,
@@ -39,7 +40,7 @@ mod tests;
 pub use error::{Error, Result};
 pub use files::Place;
 pub use format::Commit;
-pub use journal::{Journal, Options, Replaced, read};
+pub use journal::{Journal, Options, Replaced, read, read_copy};
 pub use record::Record;
 pub use recover::Replay;
 pub use report::{Finding, Opened, Position, What};
