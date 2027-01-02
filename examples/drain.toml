@@ -14,11 +14,12 @@ identities = ["/etc/hopmail/keys/drain.key"]
 expect_stanzas = 2
 # The relay's `seal.recipients`, for sealing its stored targets and notes again when they change.
 seal_recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
-# LMTP or SMTP. `starttls = "require"` verifies against `ca`, or the system roots; `timeout`
-# bounds each delivery (default 2m).
+# LMTP or SMTP. `tls = true` is TLS from the first byte, `starttls = "require"` is STARTTLS; either
+# verifies against `ca`, or the system roots. `timeout` bounds each delivery (default 2m).
 deliver = { lmtp = "mail.internal.example.org:24" }
-# With a client certificate, for a server that asks for one. It's reloaded when the files change:
-# deliver = { lmtp = "mail.internal.example.org:24", starttls = "require", ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+# For hopmail-server: TLS from the first byte, with a client certificate whose name is the relay's
+# `hostname`. It's reloaded when the files change:
+# deliver = { lmtp = "mail.internal.example.org:24", tls = true, ca = "/etc/hopmail/tls/ca.crt", cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
 
 [drain.link]
 relay = "mx.example.org:4433"

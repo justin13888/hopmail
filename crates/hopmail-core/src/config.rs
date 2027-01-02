@@ -254,8 +254,14 @@ impl DrainConfig {
         if d.deliver.cert.is_some() != d.deliver.key.is_some() {
             return bad("drain.deliver needs both `cert` and `key`, or neither".into());
         }
-        if d.deliver.cert.is_some() && d.deliver.starttls != StartTls::Require {
-            return bad("drain.deliver.cert needs `starttls = \"require\"`: a certificate is only shown inside TLS".into());
+        let starttls = d.deliver.starttls == StartTls::Require;
+        if d.deliver.tls && starttls {
+            return bad(
+                "drain.deliver takes `tls = true` or `starttls = \"require\"`, not both".into(),
+            );
+        }
+        if d.deliver.cert.is_some() && !d.deliver.tls && !starttls {
+            return bad("drain.deliver.cert needs `tls = true` or `starttls = \"require\"`: a certificate is only shown inside TLS".into());
         }
         if let Some(f) = &d.deliver.fallback
             && !is_address(f)
@@ -1032,13 +1038,18 @@ pub struct Deliver {
     pub lmtp: Option<String>,
     /// `host:port` of an SMTP server.
     pub smtp: Option<String>,
+    /// TLS from the first byte, before downstream's greeting. Verified against `ca`, or the system
+    /// roots. Not together with `starttls = "require"`.
+    #[serde(default)]
+    pub tls: bool,
     /// STARTTLS to downstream.
     #[serde(default)]
     pub starttls: StartTls,
     /// CA for downstream's certificate (PEM). The system roots if unset.
     pub ca: Option<PathBuf>,
     /// The certificate shown to a downstream that asks for one (PEM, leaf first), reloaded when it
-    /// changes. Needs `key` and `starttls = "require"`, and makes TLS 1.3 the only version.
+    /// changes. Needs `key`, and `tls` or `starttls = "require"`, and makes TLS 1.3 the only
+    /// version.
     pub cert: Option<PathBuf>,
     /// The private key for `cert` (PEM).
     pub key: Option<PathBuf>,
@@ -1108,21 +1119,25 @@ mod tests {
     }
 
     #[test]
-    fn a_client_certificate_has_its_key_and_starttls() {
+    fn a_client_certificate_has_its_key_and_tls() {
         let with = |more: &str| {
             DrainFile::parse(&DRAIN.replacen("deliver = { ", &format!("deliver = {{ {more}, "), 1))
         };
         let (cert, key) = (r#"cert = "/tls/c.pem""#, r#"key = "/tls/k.pem""#);
-        let tls = r#"starttls = "require""#;
-        let drain = with(&[tls, cert, key].join(", ")).unwrap().drain;
-        for file in ["/tls/c.pem", "/tls/k.pem"] {
-            assert!(drain.files().contains(&file.into()), "the sandbox needs it");
+        let (at_once, later) = ("tls = true", r#"starttls = "require""#);
+        for tls in [at_once, later] {
+            let drain = with(&[tls, cert, key].join(", ")).unwrap().drain;
+            assert_eq!(drain.deliver.tls, tls == at_once);
+            for file in ["/tls/c.pem", "/tls/k.pem"] {
+                assert!(drain.files().contains(&file.into()), "the sandbox needs it");
+            }
+            assert!(with(tls).is_ok());
         }
-        assert!(with(tls).is_ok());
         for (bad, why) in [
-            ([tls, cert].join(", "), "both"),
-            ([tls, key].join(", "), "both"),
-            ([cert, key].join(", "), "starttls"),
+            ([at_once, cert].join(", "), "both"),
+            ([later, key].join(", "), "both"),
+            ([cert, key].join(", "), "inside TLS"),
+            ([at_once, later].join(", "), "not both"),
         ] {
             let e = with(&bad).unwrap_err().to_string();
             assert!(e.contains(why), "{bad}: {e}");

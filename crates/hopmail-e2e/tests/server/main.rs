@@ -9,9 +9,11 @@
 )]
 
 mod crash;
+#[path = "../edge/mod.rs"]
+mod edge;
 mod harness;
 
-use harness::{ADA, Ca, EDGE, Server, files, signal, wait_for};
+use harness::{ADA, Ca, EDGE, RELAY, Server, files, signal, wait_for};
 
 /// A message with an edge's id, so that a repeat is known (INB.23).
 fn message(id: &str, subject: &str) -> String {
@@ -87,6 +89,23 @@ fn only_a_known_name_from_the_right_ca_delivers() {
     assert!(server.lmtp_as(Some((&stranger, EDGE))).is_none());
     assert!(server.lmtp_as(None).is_none());
     server.lmtp();
+}
+
+/// INB.31, NET.2: from the relay's port 25 through the drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_the_drain_delivers_is_read_by_imap() {
+    let server = Server::new();
+    server.lmtp();
+    // This client has the same certificate, but offers a classical key exchange first.
+    assert!(server.lmtp_as(Some((&server.service, RELAY))).is_none());
+
+    let (dir, deliver) = (tempfile::tempdir().unwrap(), server.drain_deliver());
+    let (smtp, _, _stop) = edge::start(dir.path(), RELAY, ADA, &deliver).await;
+    let text = "From: Bob <bob@shop.test>\r\nSubject: Parcel\r\n\r\nIt's at the quay.";
+    let sent = hopmail_e2e::harness::send(smtp, "shop@example.org", text).await;
+    assert!(sent.starts_with("250"), "{sent}");
+    let read = wait_for("the message", || server.messages().pop());
+    assert!(read.1.ends_with(&format!("{text}\r\n")), "{}", read.1);
 }
 
 /// PWD.8.
