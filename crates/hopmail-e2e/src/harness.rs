@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hopmail_core::link::{LinkKey, PublicKey};
+use rustls::NamedGroup;
+use rustls::crypto::SupportedKxGroup;
 use rustls::pki_types::CertificateDer;
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
@@ -62,11 +64,14 @@ pub async fn lmtp_sink(
     }
 }
 
-/// [`lmtp_sink`] for a server that takes mail only after STARTTLS. Each handshake that `tls` is
-/// content with puts the client's certificate into `peers`.
+/// [`lmtp_sink`] for a server that takes mail only inside TLS, which starts with the connection if
+/// it's `at_once`, or else by STARTTLS. Like hopmail-server with its drain, it takes the first key
+/// exchange group the client offers, and hangs up unless that's a post-quantum hybrid. Each
+/// handshake that it and `tls` are content with puts the client's certificate into `peers`.
 pub async fn lmtp_tls_sink(
     listener: TcpListener,
     tls: TlsAcceptor,
+    at_once: bool,
     peers: mpsc::UnboundedSender<CertificateDer<'static>>,
     reply: Arc<Mutex<&'static str>>,
     tx: mpsc::UnboundedSender<(String, String)>,
@@ -76,16 +81,25 @@ pub async fn lmtp_tls_sink(
         let (tls, peers) = (tls.clone(), peers.clone());
         let (tx, reply) = (tx.clone(), Arc::clone(&reply));
         tokio::spawn(async move {
-            let Some(stream) = lmtp_session(stream, Stage::BeforeTls, &reply, &tx).await else {
-                return;
+            let (stream, stage) = if at_once {
+                (stream, Stage::Plain)
+            } else {
+                let begun = lmtp_session(stream, Stage::BeforeTls, &reply, &tx).await;
+                let Some(stream) = begun else { return };
+                (stream, Stage::AfterTls)
             };
             let Ok(stream) = tls.accept(stream).await else {
                 return;
             };
-            if let Some(chain) = stream.get_ref().1.peer_certificates() {
+            let connection = stream.get_ref().1;
+            let group = connection.negotiated_key_exchange_group();
+            if group.map(SupportedKxGroup::name) != Some(NamedGroup::X25519MLKEM768) {
+                return;
+            }
+            if let Some(chain) = connection.peer_certificates() {
                 peers.send(chain[0].clone()).unwrap();
             }
-            lmtp_session(stream, Stage::AfterTls, &reply, &tx).await;
+            lmtp_session(stream, stage, &reply, &tx).await;
         });
     }
 }
@@ -93,7 +107,7 @@ pub async fn lmtp_tls_sink(
 /// Where a session stands with STARTTLS.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    /// It isn't offered.
+    /// It isn't offered: there's no TLS, or there was from the start.
     Plain,
     /// It's offered, and nothing else is taken.
     BeforeTls,

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use hopmail_core::config::{Deliver, StartTls};
 use hopmail_core::telemetry::kind;
 use hopmail_core::tls::{LOOK, REMIND, ReloadingCert, Validity};
+use rustls::NamedGroup;
+use rustls::crypto::CryptoProvider;
 use smtp_proto::Response;
 use smtp_proto::response::parser::ResponseReceiver;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -126,8 +128,16 @@ pub struct Downstream {
     lmtp: bool,
     helo: String,
     timeout: Duration,
-    tls: Option<Arc<rustls::ClientConfig>>,
+    tls: Option<Tls>,
     cert: Option<Arc<ReloadingCert>>,
+}
+
+/// TLS to downstream, and when it starts.
+#[derive(Clone)]
+struct Tls {
+    config: Arc<rustls::ClientConfig>,
+    /// With the connection, before the greeting. Otherwise by STARTTLS.
+    at_once: bool,
 }
 
 impl std::fmt::Debug for Downstream {
@@ -155,9 +165,13 @@ impl Downstream {
             ),
             _ => None,
         };
-        let tls = match cfg.starttls {
-            StartTls::Off => None,
-            StartTls::Require => Some(Arc::new(client_config(cfg.ca.as_deref(), cert.clone())?)),
+        let tls = if cfg.tls || cfg.starttls == StartTls::Require {
+            Some(Tls {
+                config: Arc::new(client_config(cfg.ca.as_deref(), cert.clone())?),
+                at_once: cfg.tls,
+            })
+        } else {
+            None
         };
         Ok(Self {
             addr,
@@ -250,6 +264,10 @@ impl Downstream {
             buf: Vec::new(),
             timeout: self.timeout,
         };
+        if let Some(tls) = self.tls.as_ref().filter(|tls| tls.at_once) {
+            // As long as the greeting may take.
+            tokio::time::timeout(self.timeout, self.shake_hands(&mut c, tls)).await??;
+        }
         let greet = c.read_reply().await?;
         *greeted = true;
         if greet.code != 220 {
@@ -260,7 +278,7 @@ impl Downstream {
         if caps.code != 250 {
             return Ok(self.unavailable(&caps));
         }
-        if let Some(tls) = &self.tls {
+        if let Some(tls) = self.tls.as_ref().filter(|tls| !tls.at_once) {
             if !has_cap(&caps, "STARTTLS") {
                 return Ok(Outcome::TempFail(Reply::local(
                     0,
@@ -272,23 +290,7 @@ impl Downstream {
             if r.code != 220 {
                 return Ok(self.unavailable(&r));
             }
-            let host = self
-                .addr
-                .rsplit_once(':')
-                .map_or(self.addr.as_str(), |(h, _)| h)
-                .trim_matches(['[', ']'])
-                .to_owned();
-            let name = rustls::pki_types::ServerName::try_from(host)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            let io = std::mem::replace(
-                &mut c.io,
-                Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink())),
-            );
-            let stream = tokio_rustls::TlsConnector::from(Arc::clone(tls))
-                .connect(name, io)
-                .await?;
-            c.io = Box::new(stream);
-            c.buf.clear();
+            self.shake_hands(&mut c, tls).await?;
             caps = c.command(&format!("{hello} {}\r\n", self.helo)).await?;
             if caps.code != 250 {
                 return Ok(self.unavailable(&caps));
@@ -348,6 +350,39 @@ impl Downstream {
         *answered = Some(c);
         Ok(r.classify())
     }
+
+    /// Goes on with `c` inside TLS. What was read before is dropped.
+    async fn shake_hands(&self, c: &mut Conn, tls: &Tls) -> std::io::Result<()> {
+        let host = self
+            .addr
+            .rsplit_once(':')
+            .map_or(self.addr.as_str(), |(h, _)| h)
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let name = rustls::pki_types::ServerName::try_from(host)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let io = std::mem::replace(
+            &mut c.io,
+            Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink())),
+        );
+        let stream = tokio_rustls::TlsConnector::from(Arc::clone(&tls.config))
+            .connect(name, io)
+            .await?;
+        c.io = Box::new(stream);
+        c.buf.clear();
+        Ok(())
+    }
+}
+
+/// The usual provider, with the post-quantum hybrid offered first (NET.2): a server may take the
+/// first group it knows, and hopmail-server takes no other from the drain. The classical ones stay
+/// for servers without it.
+fn provider() -> Arc<CryptoProvider> {
+    let mut provider = Arc::unwrap_or_clone(hopmail_core::tls::provider());
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() != NamedGroup::X25519MLKEM768);
+    Arc::new(provider)
 }
 
 /// TLS to downstream, whose certificate has to be for the name in `lmtp` or `smtp`. With a
@@ -361,7 +396,7 @@ fn client_config(
     } else {
         rustls::DEFAULT_VERSIONS
     };
-    let builder = rustls::ClientConfig::builder_with_provider(hopmail_core::tls::provider())
+    let builder = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(versions)
         .map_err(|e| e.to_string())?;
     let builder = if let Some(ca) = ca {
@@ -697,6 +732,22 @@ impl Conn {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
     use super::*;
+
+    #[test]
+    fn the_hybrid_group_is_offered_first_and_the_classical_ones_still_are() {
+        let config = client_config(None, None).unwrap();
+        let groups = &config.crypto_provider().kx_groups;
+        let names: Vec<_> = groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            names,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
+    }
 
     #[test]
     fn dot_stuffing() {
