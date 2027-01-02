@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 age.workspace = true
+base64.workspace = true
 chacha20poly1305.workspace = true
 hopmail-core.workspace = true
 hopmail-container.workspace = true
@@ -39,7 +40,6 @@ x509-parser.workspace = true
 [dev-dependencies]
 # A dev-dependency, so the feature reaches test builds only, never a `cargo build`.
 hopmail-core = { workspace = true, features = ["crash-points"] }
-base64.workspace = true
 hopmail-model = { workspace = true, features = ["contract"] }
 hopmail-reader.workspace = true
 prometheus-client.workspace = true
@@ -53,3 +53,8 @@ path = "src/bin/server-under-test.rs"
 [[bin]]
 name = "fixtures"
 path = "src/bin/fixtures.rs"
+
+[[bin]]
+# What `mise run test:cluster` does to its machines.
+name = "cluster"
+path = "src/bin/cluster.rs"
