@@ -845,6 +845,27 @@ async fn a_test_message_with_a_field_past_a_limit_passes_no_edge() {
     assert!(matches!(check, EdgeCheck::Failed { .. }), "{check:?}");
 }
 
+/// INB.25: nobody can tell whose token it is, and reading it again wouldn't help.
+#[tokio::test]
+async fn a_message_with_a_token_past_a_limit_leaves_the_check_waiting() {
+    let parser = Dying {
+        problem: Some(Problem::Limit),
+        ..Dying::default()
+    };
+    let office = Office::new(settings(), Arc::new(parser.clone())).await;
+    let edge = EdgeName(MX.to_owned());
+    let token = office.store.start_edge_check(&edge).await.unwrap();
+    let (_, rest) = test_message(MX, &token);
+    *parser.header.lock().unwrap() = Some(token.0.clone().leak());
+    office.deliver(MX, &rest).await;
+    let check = office.store.edge_check(&edge).await.unwrap();
+    assert!(matches!(check, EdgeCheck::Waiting { .. }), "{check:?}");
+    // With its token read, it does pass the edge.
+    *parser.header.lock().unwrap() = None;
+    office.deliver(MX, &format!("{rest}again\r\n")).await;
+    assert!(office.store.edge_check(&edge).await.unwrap().passed());
+}
+
 /// INB.25: what wasn't read may hold the planted result.
 #[tokio::test]
 async fn a_test_message_read_in_part_passes_no_edge() {
@@ -939,6 +960,18 @@ async fn a_message_with_an_empty_mark_is_stored() {
         let message = format!("{marked}{HELLO}");
         assert!(!office.is_junk(DRAIN, &message).await, "{empty:?}");
     }
+}
+
+/// INB.31: reading the mark again wouldn't help, so the message is stored without it.
+#[tokio::test]
+async fn a_message_with_a_mark_past_a_limit_is_stored_unmarked() {
+    let parser = Dying {
+        problem: Some(Problem::Limit),
+        ..Dying::default()
+    };
+    let office = Office::new(settings(), Arc::new(parser.clone())).await;
+    *parser.header.lock().unwrap() = Some("YES");
+    assert!(!office.is_junk(DRAIN, &format!("{MARKED}{HELLO}")).await);
 }
 
 /// INB.31: the mark isn't lost with the parser.
