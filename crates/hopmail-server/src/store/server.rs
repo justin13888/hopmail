@@ -9,7 +9,7 @@ use hopmail_core::secret::SecretVec;
 use hopmail_model::{AccountId, Ended, Error, Mail, Result, Session, SignIn, Store};
 use serde::Serialize;
 
-use super::{Access, Request, SPEAKS, SessionId, SessionRequest};
+use super::{Access, Request, Restores, SPEAKS, SessionId, SessionRequest};
 use crate::wire::{self, Service, Stream, WireError, encode};
 
 /// Sessions one peer may have open.
@@ -29,11 +29,26 @@ pub async fn serve<S: Stream>(
     access: Access,
     max: usize,
 ) -> Result<(), WireError> {
+    serve_restores(stream, store, None, access, max).await
+}
+
+/// [`serve`], where an administrator may also restore a backup, if there are `restores`.
+pub async fn serve_restores<S: Stream>(
+    stream: S,
+    store: Arc<dyn Store>,
+    restores: Option<Arc<dyn Restores>>,
+    access: Access,
+    max: usize,
+) -> Result<(), WireError> {
     let parts = Parts {
         sign_in: store.clone(),
         store,
     };
-    serve_parts(stream, parts, access, max).await
+    let peer = Peer {
+        restores,
+        ..Peer::new(parts, access)
+    };
+    wire::serve(stream, SPEAKS, max, Arc::new(peer)).await
 }
 
 /// The store, and who signs people in. They're apart only for a test.
@@ -42,23 +57,21 @@ pub(super) struct Parts {
     pub store: Arc<dyn Store>,
 }
 
+#[cfg(test)]
 pub(super) async fn serve_parts<S: Stream>(
     stream: S,
     parts: Parts,
     access: Access,
     max: usize,
 ) -> Result<(), WireError> {
-    let peer = Peer {
-        parts,
-        access,
-        sessions: Mutex::default(),
-        next: AtomicU64::new(1),
-    };
+    let peer = Peer::new(parts, access);
     wire::serve(stream, SPEAKS, max, Arc::new(peer)).await
 }
 
 struct Peer {
     parts: Parts,
+    /// What restores a backup, in a store that only does that or makes a volume.
+    restores: Option<Arc<dyn Restores>>,
     access: Access,
     sessions: Mutex<HashMap<SessionId, Open>>,
     next: AtomicU64,
@@ -76,6 +89,16 @@ fn refuse() -> SecretVec {
 }
 
 impl Peer {
+    fn new(parts: Parts, access: Access) -> Self {
+        Self {
+            parts,
+            restores: None,
+            access,
+            sessions: Mutex::default(),
+            next: AtomicU64::new(1),
+        }
+    }
+
     fn sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Open>> {
         // Nothing here panics while holding it.
         let sessions = self.sessions.lock();
@@ -100,6 +123,17 @@ impl Peer {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         sessions.insert(id, Open { account, session });
         Ok(id)
+    }
+
+    async fn restore(&self, request: Request) -> SecretVec {
+        let Some(restores) = &self.restores else {
+            return refuse();
+        };
+        match request {
+            Request::CheckBackup(typed) => encode(&restores.check_backup(typed.as_ref()).await),
+            Request::RestoreBackup(loss) => encode(&restores.restore_backup(loss).await),
+            _ => refuse(),
+        }
     }
 
     async fn administer(&self, request: Request) -> SecretVec {
@@ -158,6 +192,7 @@ impl Service for Peer {
             Request::Volume
             | Request::CreateVolume
             | Request::ConfirmRecoveryKey(_)
+            | Request::RestoreBackup(_)
             | Request::CreateAccount(_)
             | Request::SetAddresses(..)
             | Request::SetSuspended(..)
@@ -180,7 +215,8 @@ impl Service for Peer {
                 let length = info.size.saturating_sub(range.start).min(range.len);
                 usize::try_from(length.saturating_add(FORM)).unwrap_or(usize::MAX)
             }
-            Request::Accounts
+            Request::CheckBackup(_)
+            | Request::Accounts
             | Request::AppPasswords(_)
             | Request::Deliver(..)
             | Request::In(
@@ -217,6 +253,9 @@ impl Service for Peer {
                 if self.access.administer =>
             {
                 self.administer(request).await
+            }
+            Request::CheckBackup(_) | Request::RestoreBackup(_) if self.access.administer => {
+                self.restore(request).await
             }
             Request::EdgeCheck(edge) if self.access.administer || self.access.deliver => {
                 encode(&self.parts.store.edge_check(&edge).await)
@@ -298,15 +337,11 @@ mod tests {
     use super::*;
 
     fn peer(store: &Arc<dyn Store>) -> Peer {
-        Peer {
-            parts: Parts {
-                sign_in: store.clone(),
-                store: store.clone(),
-            },
-            access: Access::sign_in([Protocol::Mail]),
-            sessions: Mutex::default(),
-            next: AtomicU64::new(1),
-        }
+        let parts = Parts {
+            sign_in: store.clone(),
+            store: store.clone(),
+        };
+        Peer::new(parts, Access::sign_in([Protocol::Mail]))
     }
 
     #[tokio::test]

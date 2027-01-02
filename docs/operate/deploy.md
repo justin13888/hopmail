@@ -45,7 +45,7 @@ The commands are in [In a container](deploy-server.md#first-start), which also k
 1. Create the volume. Make the root key somewhere else, and keep a copy apart from the backups.
 2. Fill in the config and check it.
 3. Have hopmail make the volume. It shows the recovery key once: write it down and type it back. Nothing is served until you have (KEY.5). Take it offline.
-4. Sign in, send yourself a message, then [restore a backup](../storage/backup.md#restoring) elsewhere before moving anyone in.
+4. Sign in, send yourself a message, [take a backup](../storage/backup.md#taking-one), then [restore it](../storage/backup.md#restoring) elsewhere with only the recovery key, before moving anyone in.
 
 ### Try it
 

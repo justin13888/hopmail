@@ -1,10 +1,14 @@
-//! The conversation that makes a volume and its keys (KEY.5): the recovery key is shown once, and
-//! typed back before the volume can be used.
+//! The conversations before a server's first start on a volume: the one that makes it and its keys
+//! (KEY.5), where the recovery key is shown once, and typed back before the volume can be used; and the
+//! one that restores it from a backup (BAK.7).
 
 use std::io::{self, IsTerminal as _, Write as _};
 
 use hopmail_core::secret::Zeroizing;
-use hopmail_model::{Confirmation, SecretText, VolumeStatus, Volumes};
+use hopmail_model::{Confirmation, SecretText, Time, VolumeStatus, Volumes};
+use hopmail_store::{Backup, BackupCheck, Extent, Grade};
+
+use crate::store::Restores;
 
 /// The person at the other end.
 pub trait Terminal {
@@ -111,6 +115,181 @@ pub async fn converse(volumes: &dyn Volumes, terminal: &mut dyn Terminal) -> Res
     }
 }
 
+/// What the person said on the command line.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Restoring {
+    /// Restore without what's damaged or missing.
+    pub accept_damage: bool,
+    /// Don't ask before anything is changed.
+    pub yes: bool,
+}
+
+const AGAIN: &str = "if it had begun, no server opens the volume until `hopmail-server restore` has \
+     run to its end. Run it again: it starts over, and loses nothing";
+
+/// Restores the backup that was copied to the volume. Says what's wrong with it and what's in it
+/// before anything is changed.
+pub async fn restore(
+    store: &dyn Restores,
+    options: Restoring,
+    terminal: &mut dyn Terminal,
+) -> Result<(), String> {
+    let io = |e: io::Error| format!("the terminal: {e}");
+    terminal
+        .show("Checking everything, which reads every message and changes nothing.")
+        .map_err(io)?;
+    let backup = check(store, terminal).await?;
+    for line in described(&backup) {
+        terminal.show(&line).map_err(io)?;
+    }
+    match backup.worst() {
+        Some(Grade::Fatal) => {
+            return Err("this can't be restored, and nothing was changed".to_owned());
+        }
+        Some(Grade::Lost) if !options.accept_damage => {
+            return Err(
+                "files are damaged or missing that have no other copy, and nothing was \
+                 changed. Put them back from another backup and run this again. To restore the rest \
+                 without them: `hopmail-server restore --accept-damage`"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
+    if !options.yes {
+        for line in [
+            "",
+            "If this is a backup, go on. If it's the volume that a server used until now, don't:",
+            "it needs no restore, and every client would have to load its mail again.",
+        ] {
+            terminal.show(line).map_err(io)?;
+        }
+        let answer = terminal.ask("Type `yes` to restore it: ").map_err(io)?;
+        if answer.is_none_or(|answer| !answer.expose().eq_ignore_ascii_case("yes")) {
+            return Err("nothing was changed".to_owned());
+        }
+    }
+    let restored = store.restore_backup(options.accept_damage).await;
+    restored.map_err(|e| format!("the store: {e}. Its log says more; {AGAIN}"))?;
+    let (accounts, messages) = (
+        backup.accounts.len(),
+        backup.accounts.iter().map(|a| a.messages).sum::<u64>(),
+    );
+    for line in [
+        "",
+        &format!("Restored: {accounts} account(s), {messages} message(s). Start the server."),
+        "Whatever was revoked, suspended or changed after the backup is as it was before, app",
+        "passwords too: do it again. Mail that arrived since isn't here, unless someone sends it again.",
+    ] {
+        terminal.show(line).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Has the backup checked, and asks for the recovery key if that takes it.
+async fn check(store: &dyn Restores, terminal: &mut dyn Terminal) -> Result<Backup, String> {
+    let says = |e: hopmail_model::Error| format!("the store: {e}. Nothing was changed");
+    let io = |e: io::Error| format!("the terminal: {e}");
+    let mut answer = store.check_backup(None).await.map_err(says)?;
+    loop {
+        let said = match answer {
+            BackupCheck::Checked(backup) => return Ok(backup),
+            BackupCheck::KeyNeeded => {
+                "There's no root key at `server.root_key`. The recovery key yields it."
+            }
+            BackupCheck::Mistyped => "There's a typing error in it. Once more.",
+            BackupCheck::WrongKey => "That's a recovery key, but of another volume.",
+        };
+        terminal.show(said).map_err(io)?;
+        let typed = terminal.ask("Type the recovery key: ").map_err(io)?;
+        let typed = typed.ok_or("no recovery key was typed. Nothing was changed")?;
+        // Others may see it.
+        terminal.clear().map_err(io)?;
+        answer = store.check_backup(Some(&typed)).await.map_err(says)?;
+    }
+}
+
+/// What's wrong with a backup, and then what's in it.
+fn described(backup: &Backup) -> Vec<String> {
+    let mut lines = Vec::new();
+    if backup.resumed {
+        lines.push("A restore of this was begun before, and not finished. It starts over.".into());
+    }
+    let grades = [
+        (Grade::Harmless, "Nothing is lost by these. They're mended:"),
+        (Grade::Lost, "These are lost:"),
+        (Grade::Fatal, "These can't be restored:"),
+    ];
+    for (grade, title) in grades {
+        let mut flaws = backup.flaws.iter().filter(|f| f.grade == grade).peekable();
+        if flaws.peek().is_none() {
+            continue;
+        }
+        lines.extend([String::new(), title.to_owned()]);
+        lines.extend(flaws.map(|flaw| match &flaw.path {
+            Some(path) => format!(
+                "  {}: {}",
+                plain(&path.to_string_lossy()),
+                plain(&flaw.what)
+            ),
+            None => format!("  {}", plain(&flaw.what)),
+        }));
+        if grade == Grade::Lost && backup.unlisted > 0 {
+            lines.push(format!("  and {} more", backup.unlisted));
+        }
+    }
+    lines.extend([String::new(), "In this backup:".to_owned()]);
+    lines.push(format!("  the server itself, {}", until(&backup.server)));
+    let mut cut = backup.server.cut.is_some();
+    for account in &backup.accounts {
+        let (name, until) = (plain(&account.name), until(&account.journal));
+        lines.push(format!(
+            "  {name}: {} message(s), {until}",
+            account.messages
+        ));
+        if let Some(behind) = account.behind {
+            lines.push(format!(
+                "    OLDER than the rest of this backup, which knows it up to commit {behind}"
+            ));
+        }
+        cut |= account.journal.cut.is_some();
+    }
+    if cut {
+        lines.push(
+            "What was copied halfway was being written at that moment. Damage that cut a file short \
+             looks the same."
+                .to_owned(),
+        );
+    }
+    lines
+}
+
+/// How far a journal goes.
+fn until(journal: &Extent) -> String {
+    let commit = journal.commit;
+    let at = journal
+        .time
+        .map_or_else(|| "no time".to_owned(), written_time);
+    let cut = journal
+        .cut
+        .map(|cut| format!(". After it, {cut} bytes that were copied halfway are cut off"));
+    let cut = cut.unwrap_or_default();
+    format!("last changed {at} in commit {commit}{cut}")
+}
+
+fn written_time(at: Time) -> String {
+    use time::format_description::well_known::Rfc3339;
+    let at = time::OffsetDateTime::from_unix_timestamp(at.0.div_euclid(1000));
+    let at = at.ok().and_then(|at| at.format(&Rfc3339).ok());
+    at.unwrap_or_else(|| "?".to_owned())
+}
+
+/// Without what would move a terminal's cursor.
+fn plain(text: &str) -> String {
+    let safe = |c: char| if c.is_control() { '\u{fffd}' } else { c };
+    text.chars().map(safe).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::VecDeque;
@@ -206,5 +385,85 @@ pub(crate) mod tests {
             assert!(converse(&store, &mut person).await.is_err());
             assert_eq!(store.volume().await, Ok(VolumeStatus::Unconfirmed));
         }
+    }
+
+    /// A backup that's found to be like this, and whether it was restored without what's lost.
+    struct Found(Backup, std::sync::Mutex<Option<bool>>);
+
+    #[async_trait::async_trait]
+    impl Restores for Found {
+        async fn check_backup(&self, _: Option<&SecretText>) -> hopmail_model::Result<BackupCheck> {
+            Ok(BackupCheck::Checked(self.0.clone()))
+        }
+        async fn restore_backup(&self, accept_loss: bool) -> hopmail_model::Result<()> {
+            *self.1.lock().unwrap() = Some(accept_loss);
+            Ok(())
+        }
+    }
+
+    /// How a restore of `backup` ended, what the person read, and whether it was done.
+    async fn restoring(
+        backup: &Backup,
+        accept_damage: bool,
+        types: Option<&str>,
+    ) -> (Result<(), String>, String, Option<bool>) {
+        let found = Found(backup.clone(), std::sync::Mutex::default());
+        let yes = types.is_none();
+        let mut person = person(types.map(|text| Does::Types(text.to_owned())));
+        let options = Restoring { accept_damage, yes };
+        let ended = restore(&found, options, &mut person).await;
+        let done = *found.1.lock().unwrap();
+        (ended, person.screen.join("\n"), done)
+    }
+
+    /// BAK.7: a person hears what they'd lose before anything is changed.
+    #[tokio::test]
+    async fn a_restore_says_what_is_lost_first() {
+        let account = hopmail_store::BackupAccount {
+            id: hopmail_model::AccountId::from_bytes([1; 16]),
+            name: "ada\x1b[2J".into(),
+            messages: 12,
+            journal: Extent {
+                commit: 7,
+                time: Some(Time(0)),
+                cut: Some(300),
+            },
+            behind: Some(9),
+        };
+        let mut backup = Backup {
+            accounts: vec![account],
+            ..Backup::default()
+        };
+        let (ended, said, done) = restoring(&backup, false, Some("yes")).await;
+        assert_eq!((ended, done), (Ok(()), Some(false)));
+        for expected in [
+            "ada\u{fffd}[2J: 12 message(s), last changed 1970-01-01T00:00:00Z in commit 7",
+            "After it, 300 bytes that were copied halfway are cut off",
+            "OLDER than the rest of this backup, which knows it up to commit 9",
+            "Damage that cut a file short looks the same.",
+        ] {
+            assert!(said.contains(expected), "{expected}: {said}");
+        }
+        for types in ["", "no", "yes please"] {
+            let (ended, _, done) = restoring(&backup, true, Some(types)).await;
+            assert!(ended.is_err() && done.is_none(), "{types}");
+        }
+
+        backup.flaws.push(hopmail_store::Flaw {
+            path: Some("/volume/object".into()),
+            what: "it's missing".into(),
+            grade: Grade::Lost,
+        });
+        backup.unlisted = 5;
+        let (ended, said, done) = restoring(&backup, false, None).await;
+        assert!(ended.unwrap_err().contains("--accept-damage"));
+        assert!(said.contains("/volume/object: it's missing\n  and 5 more"));
+        assert_eq!(done, None);
+        let (ended, _, done) = restoring(&backup, true, None).await;
+        assert_eq!((ended, done), (Ok(()), Some(true)));
+
+        backup.flaws[0].grade = Grade::Fatal;
+        let (ended, _, done) = restoring(&backup, true, None).await;
+        assert!(ended.is_err() && done.is_none(), "nothing helps with that");
     }
 }

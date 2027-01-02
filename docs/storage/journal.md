@@ -60,6 +60,8 @@ A segment that isn't the newest can show a failed write too, as nothing makes it
 
 What's missing from the end of both copies can't be seen here. The position the server's journal holds shows it (JRN.11).
 
+**In a backup** of a running server (BAK.1) each copy was read at a moment of its own. So either may be behind, and both may end in half a commit, which here would be damage. Only [a restore](backup.md#restoring) cuts that off, and says from which account, after which commit and how many bytes. It has to be frames that verify, then at most one that's shorter than it says, and the same in both as far as both go. A whole frame that doesn't verify is damage there too. Damage that cut both copies short looks the same as a copy made too early.
+
 ## Resealing
 
 For a broken suite or a stolen key: write new object files, then a checkpoint **at the same commit number** with the old chain hash and the new commitments, then delete the old files as JRN.9 allows. Clients notice nothing.

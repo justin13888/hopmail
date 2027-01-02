@@ -8,23 +8,52 @@
 mod client;
 mod server;
 
+use async_trait::async_trait;
 use hopmail_model::{
     AccountId, Address, ByteRange, CheckToken, Commit, Credential, EdgeName, Filter, Inbound,
     MailWrite, MailboxId, MessageId, NewAccount, NewAppPassword, ObjectId, Plaintext, Protocol,
     Query, SecretText, State, ThreadId, Uid, WriteId,
 };
+use hopmail_store::{BackupCheck, VolumeStore};
 use serde::{Deserialize, Serialize};
 
 use crate::wire::Speaks;
 
 pub use client::{Link, StoreClient};
-pub use server::serve;
+pub use server::{serve, serve_restores};
 
 /// Raise the version with any change to `Request` or to a type in it or in an answer.
 pub const SPEAKS: Speaks = Speaks {
     service: b'S',
-    version: 1,
+    version: 2,
 };
+
+/// Putting a backup into use (BAK.7). It's no part of the store's contract: only a volume on a disk
+/// can be restored, and only by a store that serves nobody yet.
+#[async_trait]
+pub trait Restores: Send + Sync {
+    /// Checks everything, and changes nothing. Needs the recovery key if there's no root key.
+    async fn check_backup(
+        &self,
+        recovery_key: Option<&SecretText>,
+    ) -> hopmail_model::Result<BackupCheck>;
+    /// Restores what was last checked. If not all of it can be read, only with `accept_loss`.
+    async fn restore_backup(&self, accept_loss: bool) -> hopmail_model::Result<()>;
+}
+
+#[async_trait]
+impl Restores for VolumeStore {
+    async fn check_backup(
+        &self,
+        recovery_key: Option<&SecretText>,
+    ) -> hopmail_model::Result<BackupCheck> {
+        Self::check_backup(self, recovery_key).await
+    }
+
+    async fn restore_backup(&self, accept_loss: bool) -> hopmail_model::Result<()> {
+        Self::restore_backup(self, accept_loss).await
+    }
+}
 
 /// The longest request or answer, for messages of at most `message` bytes. An answer can be longer
 /// than the message it's about: what was read from it, or a list of everything.
@@ -90,6 +119,8 @@ enum Request {
     Volume,
     CreateVolume,
     ConfirmRecoveryKey(SecretText),
+    CheckBackup(Option<SecretText>),
+    RestoreBackup(bool),
     CreateAccount(NewAccount),
     Accounts,
     SetAddresses(AccountId, Vec<Address>),
@@ -208,6 +239,53 @@ mod tests {
         assert_eq!(admin.deliver(&mail, &to).await, [Err(no.clone())]);
         let session = admin.sign_in(&credential, Protocol::Mail, &client);
         assert_eq!(session.await.err(), Some(no));
+    }
+
+    /// BAK.7: only a store that serves nobody restores, and only for an administrator.
+    #[tokio::test]
+    async fn a_backup_is_restored_only_where_that_was_asked_for() {
+        struct Always;
+        #[async_trait]
+        impl Restores for Always {
+            async fn check_backup(
+                &self,
+                recovery_key: Option<&SecretText>,
+            ) -> Result<BackupCheck, Error> {
+                assert_eq!(recovery_key.unwrap().expose(), "typed");
+                Ok(BackupCheck::WrongKey)
+            }
+            async fn restore_backup(&self, accept_loss: bool) -> Result<(), Error> {
+                if accept_loss {
+                    Ok(())
+                } else {
+                    Err(Error::Damaged)
+                }
+            }
+        }
+        let typed = "typed".into();
+        for (access, restores, allowed) in [
+            (Access::administrator(), true, true),
+            (Access::administrator(), false, false),
+            (Access::delivery(), true, false),
+            (Access::sign_in([Protocol::Mail]), true, false),
+        ] {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let restores = restores.then(|| Arc::new(Always) as Arc<dyn Restores>);
+            tokio::spawn(serve_restores(theirs, memory(), restores, access, MAX));
+            let link = Link::default();
+            link.connect(ours, MAX).await.unwrap();
+            let client = StoreClient::new(link);
+            let checked = client.check_backup(Some(&typed)).await;
+            let restored = client.restore_backup(true).await;
+            if allowed {
+                assert!(matches!(checked, Ok(BackupCheck::WrongKey)));
+                assert_eq!(restored, Ok(()));
+                assert_eq!(client.restore_backup(false).await, Err(Error::Damaged));
+            } else {
+                assert_eq!(checked.err(), Some(Error::Unsupported));
+                assert_eq!(restored, Err(Error::Unsupported));
+            }
+        }
     }
 
     /// A session belongs to the socket it was opened on, whatever number another one tries.

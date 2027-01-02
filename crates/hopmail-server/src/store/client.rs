@@ -11,10 +11,11 @@ use hopmail_model::{
     Objects, Plaintext, Profile, Protocol, Query, QueryAnswer, Result, SecretText, Session, SignIn,
     Snippet, State, Summary, Thread, ThreadId, Uid, VolumeStatus, Volumes, WriteId, Written,
 };
+use hopmail_store::BackupCheck;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
-use super::{Request, SPEAKS, SessionId, SessionRequest};
+use super::{Request, Restores, SPEAKS, SessionId, SessionRequest};
 use crate::wire::{self, CallError, Stream, WireError};
 
 /// Where the store is reached now. It changes when the store starts again; clones see that.
@@ -69,6 +70,17 @@ impl StoreClient {
     async fn ask<A: DeserializeOwned>(&self, request: Request) -> Result<A> {
         let client = self.link.now()?;
         client.call(&request).await.map_err(refused)?
+    }
+}
+
+#[async_trait]
+impl Restores for StoreClient {
+    async fn check_backup(&self, recovery_key: Option<&SecretText>) -> Result<BackupCheck> {
+        self.ask(Request::CheckBackup(recovery_key.cloned())).await
+    }
+
+    async fn restore_backup(&self, accept_loss: bool) -> Result<()> {
+        self.ask(Request::RestoreBackup(accept_loss)).await
     }
 }
 

@@ -1,5 +1,5 @@
-//! The commands that need processes: running the server, making its volume, and reaching a server
-//! that runs.
+//! The commands that need processes: running the server, making or restoring its volume, and reaching
+//! a server that runs.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -234,6 +234,45 @@ pub async fn init(
     if UnixStream::connect(&config.control).await.is_ok() {
         return Err("the server is running, so its volume is ready".to_owned());
     }
+    // One that's half restored isn't new.
+    backend::look(&config.volume).map_err(|e| e.to_string())?;
+    with_store(config, verbosity, launch, async |store| {
+        first_start::converse(&store, terminal).await
+    })
+    .await
+}
+
+/// Restores the backup that was copied to the volume (BAK.7) with the person at `terminal`, in a
+/// store of its own, as confined as any.
+pub async fn restore(
+    config: &Config,
+    verbosity: i8,
+    launch: &dyn Launch,
+    options: first_start::Restoring,
+    terminal: &mut dyn Terminal,
+) -> Result<(), String> {
+    if UnixStream::connect(&config.control).await.is_ok() {
+        return Err("the server is running: stop it first. Nothing was changed".to_owned());
+    }
+    if !config.volume.is_dir() {
+        let volume = config.volume.display();
+        return Err(format!(
+            "there's nothing at {volume}: copy the backup there first"
+        ));
+    }
+    with_store(config, verbosity, launch, async |store| {
+        first_start::restore(&store, options, terminal).await
+    })
+    .await
+}
+
+/// Does `work` with a store of its own, which makes or restores the volume and serves nobody else.
+async fn with_store(
+    config: &Config,
+    verbosity: i8,
+    launch: &dyn Launch,
+    work: impl AsyncFnOnce(StoreClient) -> Result<(), String>,
+) -> Result<(), String> {
     let settings = Settings::first_start(config, verbosity).ok_or("no store")?;
     let gone = |e: io::Error| format!("the store's process: {e}");
     let (ours, theirs) = channel::pair().map_err(gone)?;
@@ -263,7 +302,7 @@ pub async fn init(
     link.connect(stream, max_frame(config.max_message_size.bytes()))
         .await
         .map_err(|e| format!("the store's process: {e}"))?;
-    let conversed = first_start::converse(&StoreClient::new(link), terminal).await;
+    let done = work(StoreClient::new(link)).await;
     let _ = channel.send(&Down::Stop, None).await;
     if tokio::time::timeout(Duration::from_secs(5), process.wait())
         .await
@@ -271,7 +310,7 @@ pub async fn init(
     {
         process.kill();
     }
-    conversed
+    done
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use hopmail_core::cli::out;
 
 use crate::config::Config;
-use crate::first_start::Console;
+use crate::first_start::{Console, Restoring};
 use crate::role::Role;
 use crate::supervisor::ThisBinary;
 use crate::{admin, backend, process, server};
@@ -45,6 +45,16 @@ enum Cmd {
     /// First start: make the volume, the root key and the recovery key, which is shown once and
     /// typed back.
     Init,
+    /// Put a backup into use that was copied to the volume's place, with the server stopped. Checks
+    /// everything first, and asks for the recovery key if there's no root key.
+    Restore {
+        /// Go on without the files that are damaged or missing. They're listed either way.
+        #[arg(long)]
+        accept_damage: bool,
+        /// Don't ask before anything is changed.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Make a root key and nothing else, for a place that `init` can't write to.
     RootKey {
         /// Where to write it. Nothing may be there yet.
@@ -100,6 +110,13 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
             let config = load_alone()?;
             let runtime = hopmail_core::cli::runtime()?;
             runtime.block_on(server::init(&config, verbosity, &ThisBinary, &mut Console))
+        }
+        Cmd::Restore { accept_damage, yes } => {
+            let config = load_alone()?;
+            let options = Restoring { accept_damage, yes };
+            let (launch, console) = (&ThisBinary, &mut Console);
+            let restored = server::restore(&config, verbosity, launch, options, console);
+            hopmail_core::cli::runtime()?.block_on(restored)
         }
         Cmd::RootKey { out: path } => {
             backend::make_root_key(&path).map_err(|e| e.to_string())?;

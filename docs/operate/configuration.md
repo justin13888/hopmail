@@ -64,6 +64,7 @@ Every path is written whole, from `/`. A front end may read all of the directory
 | --- | --- |
 | `init` | The [first start](deploy-server.md#first-start) |
 | `root-key --out <file>` | Makes a root key and nothing else, where `init` can't write one. Never over a file |
+| `restore` | [Puts a backup into use](../storage/backup.md#restoring) that was copied to `volume`, with the server stopped. `--accept-damage` goes on without files that are lost, `--yes` doesn't ask first |
 | `config check` | CFG.5. It can't see whether the root key fits the volume: only the store reads those |
 | `run` | SIGTERM finishes what's in hand, within 30 seconds. SIGHUP looks for new certificates at once rather than within a minute |
 | `account add`, `list`, `set-addresses`, `suspend`, `resume` | To the running server, as its user, like those below |
