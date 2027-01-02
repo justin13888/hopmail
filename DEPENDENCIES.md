@@ -35,7 +35,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | hex | Hash and id rendering | Small, no dependencies | audited |
 | hkdf | Tests and the standalone reader: deriving the keys aws-lc-rs derived | RustCrypto, for the same reason as aes-gcm | exempt |
 | hmac | Keyed hashes of addresses for logs and indexes | RustCrypto | exempt |
-| http-body-util | Collecting and limiting DAV request bodies | hyper's own | trusted |
+| http-body-util | Collecting and limiting DAV request bodies; handing JMAP answers over in pieces | hyper's own | trusted |
 | hyper | HTTP for CalDAV and CardDAV | kynos routes only the methods OpenAPI names, so never `PROPFIND` or `REPORT`; it's built on hyper, so nothing new | trusted |
 | hyper-util | hyper on tokio, HTTP/1 or 2 on a stream it's handed | hyper's own | trusted |
 | imap-codec | The IMAP grammar, both directions | Typed, fuzzed, doesn't own the connection. Has CONDSTORE and QRESYNC only in the 2.0 prereleases, so it's pinned exactly. No ESEARCH, SEARCHRES or LIST-STATUS, and `INTERNALDATE` is a chrono type: both are parsed and written in our crate | exempt |

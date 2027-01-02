@@ -19,7 +19,8 @@ pub struct Limits {
     pub uploads: usize,
     /// The largest request, in bytes.
     pub request_size: u64,
-    /// Requests at once.
+    /// Requests at once by one connection, however often it signs in to the account. The account
+    /// may have two more, over all of its own.
     pub requests: usize,
     /// Method calls in a request.
     pub calls: usize,
@@ -36,10 +37,16 @@ pub struct Limits {
     pub answer_size: usize,
     /// Event sources at once.
     pub event_sources: usize,
-    /// Connections at once.
+    /// Connections at once. One counts for as long as anything of the account is left on it, such as
+    /// an answer that nobody took.
     pub connections: usize,
-    /// Bytes of uploads, requests and downloads held at once, in kibibytes.
+    /// Bytes of uploads and downloads held at once, in kibibytes.
     pub held_kib: u32,
+    /// Bytes of answers to requests that the client hasn't taken yet, in kibibytes. An answer there
+    /// is no room for counts as a request that's still running.
+    pub unread_kib: u32,
+    /// How long a client may take nothing of what it was answered before its connection is closed.
+    pub stalled: Duration,
     /// How long a client waits for its turn.
     pub patience: Duration,
 }
@@ -64,6 +71,10 @@ impl Limits {
             event_sources: 16,
             connections: 64,
             held_kib: u32::try_from(held).unwrap_or(u32::MAX >> 4),
+            // All the answers a connection may wait for at once, unless they're over 4 MiB each.
+            unread_kib: 32 << 10,
+            // What IMAP allows, and TCP.
+            stalled: Duration::from_mins(5),
             patience: Duration::from_secs(5),
         }
     }

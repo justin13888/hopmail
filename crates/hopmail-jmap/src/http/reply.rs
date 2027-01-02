@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use hopmail_model::Error;
+use hopmail_model::{Ended, Error};
 use kynos::http::body::Body;
 use kynos::http::{HeaderName, HeaderValue, Response, StatusCode, header};
 use kynos::response::{IntoResponse, Responses};
@@ -41,7 +41,13 @@ impl Reply {
     }
 
     pub(crate) fn json(status: StatusCode, value: &Value) -> Self {
-        Self::new(status, "application/json", value.to_string())
+        Self::text(status, "application/json", value.to_string())
+    }
+
+    /// One that's short, and says how long it is.
+    fn text(status: StatusCode, kind: &'static str, text: String) -> Self {
+        let size = text.len().into();
+        Self::new(status, kind, text).header(header::CONTENT_LENGTH, size)
     }
 
     pub(crate) fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
@@ -53,7 +59,7 @@ impl Reply {
     fn problem(status: StatusCode, mut problem: Value, detail: &str) -> Self {
         problem["status"] = json!(status.as_u16());
         problem["detail"] = json!(detail);
-        Self::new(status, "application/problem+json", problem.to_string())
+        Self::text(status, "application/problem+json", problem.to_string())
     }
 
     /// One of no special type.
@@ -109,7 +115,9 @@ impl From<Error> for Reply {
     fn from(error: Error) -> Self {
         tracing::debug!(%error, "the store refused a call");
         match error {
-            Error::Denied | Error::SessionEnded(_) => Self::sign_in(),
+            Error::Denied | Error::SessionEnded(Ended::Revoked | Ended::Suspended) => {
+                Self::sign_in()
+            }
             Error::SlowDown { retry_after_ms } => Self::error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many wrong passwords: try again later",
@@ -118,7 +126,8 @@ impl From<Error> for Reply {
             Error::NotFound => Self::error(StatusCode::NOT_FOUND, "not found"),
             Error::TooLarge { .. } => Self::over("maxSizeUpload"),
             Error::Full => Self::error(StatusCode::INSUFFICIENT_STORAGE, "no space left"),
-            Error::NotReady | Error::Unavailable => {
+            // The store closed it, as when it starts again. Nothing is wrong with the password.
+            Error::SessionEnded(Ended::Closed) | Error::NotReady | Error::Unavailable => {
                 Self::error(StatusCode::SERVICE_UNAVAILABLE, "try again later").retry_after(SOON)
             }
             _ => Self::error(StatusCode::INTERNAL_SERVER_ERROR, "this didn't work"),

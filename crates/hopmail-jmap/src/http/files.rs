@@ -16,7 +16,7 @@ use kynos::response::stream::binary::BinaryStream;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::load::Turn;
+use super::load::{Share, Turn};
 use super::reply::Reply;
 use super::sign_in::SignedIn;
 use super::{Here, Raw, Who};
@@ -25,19 +25,24 @@ use crate::blob::{self, BlobId};
 /// How much of an object is read at a time.
 const PIECE: u64 = 1 << 20;
 
-/// Reads a body of at most `max` bytes, once the account may hold as many.
+/// Reads a body of at most `max` bytes, once there's as much in `room`, if that's what bounds it.
 pub(super) async fn collect(
-    who: &SignedIn,
+    room: Option<&Arc<Share>>,
     raw: Raw,
     max: u64,
     limit: &str,
-) -> Result<(Bytes, Turn), Reply> {
+) -> Result<(Bytes, Option<Turn>), Reply> {
     let length = declared_length(&raw.headers).unwrap_or(max);
     if length > max {
         return Err(Reply::over(limit));
     }
-    let held = who.share.held.room(length).await;
-    let held = held.ok_or_else(|| Reply::too_many("too much at once"))?;
+    let held = match room {
+        Some(room) => {
+            let held = room.hold(length).await;
+            Some(held.ok_or_else(|| Reply::too_many("too much at once"))?)
+        }
+        None => None,
+    };
     match collect_capped(raw.body, max).await {
         Capped::Whole(bytes) => Ok((bytes, held)),
         Capped::Exceeded { .. } => Err(Reply::over(limit)),
@@ -72,13 +77,13 @@ pub(super) async fn upload(who: Who, here: Here, Path(path): Path<UploadPath>, r
 
 async fn keep(who: &SignedIn, here: &Here, account: &str, raw: Raw) -> Result<Reply, Reply> {
     is_mine(who, account)?;
-    let turn = who.share.uploads.take(1).await;
+    let turn = who.presence.share().upload().await;
     let _turn = turn.ok_or_else(|| Reply::busy("maxConcurrentUpload"))?;
     let kind = raw.headers.get(header::CONTENT_TYPE);
     let kind = kind.and_then(|kind| kind.to_str().ok());
     let kind = kind.unwrap_or("application/octet-stream").to_owned();
     let max = here.front.limits.upload_size;
-    let (bytes, _held) = collect(who, raw, max, "maxSizeUpload").await?;
+    let (bytes, _held) = collect(Some(who.presence.share()), raw, max, "maxSizeUpload").await?;
     let info = blob::upload(who.session.objects(), Vec::from(bytes)).await?;
     Ok(Reply::json(
         StatusCode::CREATED,
@@ -171,7 +176,7 @@ impl Outgoing {
             return Ok(());
         };
         let len = PIECE.min(self.size - self.at);
-        let turn = self.who.share.held.room(len).await;
+        let turn = self.who.presence.share().hold(len).await;
         let turn = turn.ok_or(Error::SlowDown {
             retry_after_ms: 1000,
         })?;
@@ -206,7 +211,7 @@ async fn give(
         size: 0,
     };
     if blob.as_object().is_some() {
-        let size = blob.size(objects, &*who.parser).await?;
+        let size = blob.size(objects, &*who.presence.parser).await?;
         out.size = size.ok_or_else(lost)?;
         // What can't be read at all is better said than begun.
         out.read().await.map_err(|error| match error {
@@ -216,11 +221,15 @@ async fn give(
     } else {
         // The whole message is held while the part is found in it.
         let message = objects.info(blob.object).await?.size;
-        let held = who.share.held.room(message).await;
-        let held = held.ok_or_else(|| Reply::too_many("too much at once"))?;
-        let part = blob.read(objects, &*who.parser).await?.ok_or_else(lost)?;
+        let held = who.presence.share().hold(message).await;
+        let mut held = held.ok_or_else(|| Reply::too_many("too much at once"))?;
+        let part = blob
+            .read(objects, &*who.presence.parser)
+            .await?
+            .ok_or_else(lost)?;
         out.size = part.len() as u64;
-        out.ready = Some((part, Some(held)));
+        // From here on only the part is.
+        out.ready = Some((part, held.split(out.size)));
     }
     let size = out.size;
     let pieces = stream::try_unfold(out, |mut out| async move {

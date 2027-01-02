@@ -134,8 +134,8 @@ impl Settings {
                 max_connections: config.max_connections,
             })
         };
-        let anyone = |alpn: &str| Clients::Anyone {
-            alpn: vec![alpn.to_owned()],
+        let anyone = |alpn: &[&str]| Clients::Anyone {
+            alpn: alpn.iter().map(ToString::to_string).collect(),
         };
         let own = match role {
             Role::Store => Own::Store(StoreSettings {
@@ -144,8 +144,12 @@ impl Settings {
                 first_start: false,
             }),
             Role::Parse => Own::Parse,
-            Role::Imap => front(config.imap.as_ref()?, anyone("imap"), Vec::new()),
-            Role::Jmap => front(config.jmap.as_ref()?, anyone("http/1.1"), Vec::new()),
+            Role::Imap => front(config.imap.as_ref()?, anyone(&["imap"]), Vec::new()),
+            Role::Jmap => front(
+                config.jmap.as_ref()?,
+                anyone(&["h2", "http/1.1"]),
+                Vec::new(),
+            ),
             Role::Lmtp => {
                 let lmtp = config.lmtp.as_ref()?;
                 let ca = lmtp.service_ca.clone();

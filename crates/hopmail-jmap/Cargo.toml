@@ -24,6 +24,7 @@ data-encoding.workspace = true
 futures-util.workspace = true
 hopmail-core.workspace = true
 hopmail-model.workspace = true
+http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

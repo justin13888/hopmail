@@ -1640,6 +1640,7 @@ dependencies = [
  "hopmail-core",
  "hopmail-model",
  "hopmail-parse",
+ "http-body-util",
  "kynos",
  "proptest",
  "serde",

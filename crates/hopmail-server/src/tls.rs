@@ -406,14 +406,22 @@ pub(crate) mod tests {
         }
     }
 
-    pub async fn connect(
+    /// Shakes hands as `client`, and says nothing yet.
+    pub async fn open(
         client: rustls::ClientConfig,
         pipe: DuplexStream,
     ) -> std::io::Result<tokio_rustls::client::TlsStream<DuplexStream>> {
         let name = ServerName::try_from("mail.example.org").unwrap();
-        let mut stream = TlsConnector::from(Arc::new(client))
-            .connect(name, pipe)
-            .await?;
+        let connector = TlsConnector::from(Arc::new(client));
+        connector.connect(name, pipe).await
+    }
+
+    /// The same, and says an `x`.
+    pub async fn connect(
+        client: rustls::ClientConfig,
+        pipe: DuplexStream,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<DuplexStream>> {
+        let mut stream = open(client, pipe).await?;
         // In TLS 1.3 a refused client certificate shows only with the first read.
         stream.write_all(b"x").await?;
         stream.flush().await?;

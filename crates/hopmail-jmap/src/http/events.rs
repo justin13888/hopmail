@@ -99,7 +99,7 @@ async fn open(
         Some(Ok(n)) => Some(Duration::from_secs(n.clamp(PING.0, PING.1))),
         _ => return Err(bad("ping must be a number of seconds")),
     };
-    let turn = who.share.event_sources.take(1).await;
+    let turn = who.presence.share().event_source().await;
     let turn = turn.ok_or_else(|| Reply::too_many("too many event sources"))?;
     let now = who.session.state().await?;
     let events = Events {

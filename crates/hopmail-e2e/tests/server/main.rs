@@ -1,5 +1,5 @@
 //! hopmail-server as it runs: real processes in their sandboxes, a volume on disk, mail in by LMTP
-//! and out by IMAP.
+//! and out by IMAP and JMAP.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,8 +12,12 @@ mod crash;
 #[path = "../edge/mod.rs"]
 mod edge;
 mod harness;
+mod jmap;
+
+use serde_json::json;
 
 use harness::{ADA, Ca, EDGE, RELAY, Server, files, signal, wait_for};
+use jmap::Jmap;
 
 /// A message with an edge's id, so that a repeat is known (INB.23).
 fn message(id: &str, subject: &str) -> String {
@@ -133,6 +137,12 @@ fn a_revoked_app_password_closes_its_connections() {
     assert!(refused.contains("[AUTHENTICATIONFAILED]"), "{refused}");
 }
 
+/// The process of the role with this name.
+fn pid(roles: &[(String, u32)], name: &str) -> Option<u32> {
+    let role = roles.iter().find(|(role, _)| role == name);
+    role.map(|(_, pid)| *pid)
+}
+
 /// ARC.16.
 #[test]
 fn a_front_end_that_is_killed_comes_back_alone() {
@@ -140,10 +150,6 @@ fn a_front_end_that_is_killed_comes_back_alone() {
     let (imap, _) = server.inbox();
     let mut lmtp = server.lmtp();
     let before = server.roles();
-    let pid = |roles: &[(String, u32)], name: &str| {
-        let role = roles.iter().find(|(role, _)| role == name);
-        role.map(|(_, pid)| *pid)
-    };
     signal("KILL", pid(&before, "imap").unwrap());
     assert_eq!(imap.rest(), "", "nobody was left to say goodbye");
     let taken = lmtp.send(&message("one", "Parcel")).unwrap();
@@ -151,7 +157,7 @@ fn a_front_end_that_is_killed_comes_back_alone() {
     assert_eq!(server.messages().len(), 1);
     let after = server.roles();
     assert_ne!(pid(&after, "imap"), pid(&before, "imap"));
-    for other in ["store", "lmtp"] {
+    for other in ["store", "lmtp", "jmap"] {
         assert_eq!(pid(&after, other), pid(&before, other), "{other}");
     }
 }
@@ -164,6 +170,14 @@ fn nothing_readable_reaches_the_disk_or_the_log() {
     server.start(&[("RUST_LOG", "debug")]);
     server.deliver(&message("one", "Zanzibar"));
     assert_eq!(server.messages().len(), 1);
+    let mut client = Jmap::new(&server);
+    let found = client.call("Email/query", json!({"filter": {"text": "Zanzibar"}}));
+    let ids = json!({"ids": found["ids"], "fetchTextBodyValues": true});
+    let email = client.call("Email/get", ids)["list"][0].take();
+    assert_eq!(email["subject"], "Zanzibar");
+    client.upload(b"The quay is at Zanzibar.");
+    let basic = client.basic.clone();
+    drop(client);
     let log = server.stop();
     assert!(log.contains(r#""level":"DEBUG""#));
     // The secret half of the app password: its id may be shown.
@@ -175,6 +189,7 @@ fn nothing_readable_reaches_the_disk_or_the_log() {
         "bob@shop",
         "ada@example",
         secret,
+        &basic,
     ];
     for word in private {
         assert!(!log.contains(word), "`{word}` is in the log");
@@ -221,7 +236,7 @@ fn every_role_is_in_its_sandbox() {
     let server = Server::new();
     server.deliver(&message("one", "Parcel"));
     let (_imap, _) = server.inbox();
-    let expected = ["imap", "lmtp", "parse", "store"];
+    let expected = ["imap", "jmap", "lmtp", "parse", "store"];
     wait_for("every role to be confined", || {
         let roles = server.roles();
         let mut names: Vec<_> = roles.iter().map(|(role, _)| role.as_str()).collect();

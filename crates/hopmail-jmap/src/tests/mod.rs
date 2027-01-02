@@ -11,6 +11,7 @@ mod queries;
 mod requests;
 mod room;
 mod trouble;
+mod unread;
 mod writing;
 
 use std::sync::Arc;

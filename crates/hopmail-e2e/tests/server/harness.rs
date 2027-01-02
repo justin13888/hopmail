@@ -69,6 +69,7 @@ pub struct Server {
     ca: Ca,
     pub service: Ca,
     imap: u16,
+    pub jmap: u16,
     lmtp: u16,
     password: String,
     running: Option<Running>,
@@ -86,7 +87,7 @@ impl Server {
     pub fn without_volume() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (ca, service) = (Ca::new(), Ca::new());
-        let (imap, lmtp) = (free_port(), free_port());
+        let (imap, jmap, lmtp) = (free_port(), free_port(), free_port());
         let root = dir.path().display();
         std::fs::create_dir(dir.path().join("tls")).unwrap();
         let (cert, key) = ca.sign("localhost");
@@ -108,6 +109,7 @@ control = "{root}/run/server.sock"
 tls = {{ cert = "{root}/tls/tls.crt", key = "{root}/tls/tls.key" }}
 service_ca = "{root}/tls/service-ca.crt"
 imap = {{ listen = "127.0.0.1:{imap}" }}
+jmap = {{ listen = "127.0.0.1:{jmap}" }}
 
 [server.lmtp]
 listen = "127.0.0.1:{lmtp}"
@@ -120,6 +122,7 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
             ca,
             service,
             imap,
+            jmap,
             lmtp,
             password: String::new(),
             running: None,
@@ -293,7 +296,7 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
 
     /// An LMTP connection as `name` with a certificate of `ca`, if it gets as far as a greeting.
     pub fn lmtp_as(&self, client: Option<(&Ca, &str)>) -> Option<Lmtp> {
-        let mut line = Line(self.connect(self.lmtp, client)?);
+        let mut line = Line(self.connect(self.lmtp, client, &[]));
         line.reply()?.starts_with("220 ").then_some(Lmtp(line))
     }
 
@@ -336,7 +339,7 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
 
     /// An IMAP connection, before sign-in.
     pub fn imap(&self) -> Imap {
-        let mut imap = Imap(Line(self.connect(self.imap, None).unwrap()));
+        let mut imap = Imap(Line(self.connect(self.imap, None, &["imap"])));
         let greeting = imap.0.line().unwrap();
         assert!(greeting.starts_with("* OK "), "{greeting}");
         imap
@@ -365,14 +368,15 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
         imap.messages()
     }
 
-    fn connect(&self, port: u16, client: Option<(&Ca, &str)>) -> Option<Tls> {
+    /// A connection that names the protocols in `alpn`.
+    pub fn connect(&self, port: u16, client: Option<(&Ca, &str)>, alpn: &[&str]) -> Tls {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca.cert.der().clone()).unwrap();
         let config = ClientConfig::builder_with_provider(hopmail_core::tls::provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots);
-        let config = match client {
+        let mut config = match client {
             None => config.with_no_client_auth(),
             Some((ca, name)) => {
                 let (cert, key) = ca.sign(name);
@@ -381,12 +385,14 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
                 config.with_client_auth_cert(chain, key).unwrap()
             }
         };
+        config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
         let name = ServerName::try_from("localhost").unwrap();
         let tls = ClientConnection::new(Arc::new(config), name).unwrap();
-        let stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        // The ports open a moment after the control socket.
+        let stream = wait_for("the port", || TcpStream::connect(("127.0.0.1", port)).ok());
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream.set_write_timeout(Some(PATIENCE)).unwrap();
-        Some(BufReader::new(StreamOwned::new(tls, stream)))
+        BufReader::new(StreamOwned::new(tls, stream))
     }
 }
 
@@ -420,14 +426,14 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
     all
 }
 
-type Tls = BufReader<StreamOwned<ClientConnection, TcpStream>>;
+pub type Tls = BufReader<StreamOwned<ClientConnection, TcpStream>>;
 
 /// A connection that speaks in lines. What's read is `None` once the other side is gone; one that
 /// says nothing for too long fails the test.
-struct Line(Tls);
+pub struct Line(pub Tls);
 
 impl Line {
-    fn read<T>(read: std::io::Result<T>) -> Option<T> {
+    pub fn read<T>(read: std::io::Result<T>) -> Option<T> {
         use std::io::ErrorKind::{TimedOut, WouldBlock};
         if let Err(e) = &read {
             assert!(!matches!(e.kind(), TimedOut | WouldBlock), "no answer");
@@ -435,7 +441,7 @@ impl Line {
         read.ok()
     }
 
-    fn write(&mut self, text: &str) -> Option<()> {
+    pub fn write(&mut self, text: &str) -> Option<()> {
         let stream = self.0.get_mut();
         Self::read(
             stream
@@ -444,7 +450,7 @@ impl Line {
         )
     }
 
-    fn line(&mut self) -> Option<String> {
+    pub fn line(&mut self) -> Option<String> {
         let mut line = String::new();
         Self::read(self.0.read_line(&mut line)).filter(|n| *n > 0)?;
         Some(line)
