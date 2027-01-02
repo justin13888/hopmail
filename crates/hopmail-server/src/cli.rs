@@ -96,6 +96,10 @@ pub fn main() -> ExitCode {
     }
 }
 
+fn console() -> Result<Console, String> {
+    Console::take().map_err(|e| format!("the terminal: {e}"))
+}
+
 fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
     let load = || Config::load(&cli.config).map_err(|e| e.to_string());
     let load_alone = || Config::load_alone(&cli.config).map_err(|e| e.to_string());
@@ -108,13 +112,14 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
         }
         Cmd::Init => {
             let config = load_alone()?;
-            let runtime = hopmail_core::cli::runtime()?;
-            runtime.block_on(server::init(&config, verbosity, &ThisBinary, &mut Console))
+            let mut console = console()?;
+            let made = server::init(&config, verbosity, &ThisBinary, &mut console);
+            hopmail_core::cli::runtime()?.block_on(made)
         }
         Cmd::Restore { accept_damage, yes } => {
             let config = load_alone()?;
             let options = Restoring { accept_damage, yes };
-            let (launch, console) = (&ThisBinary, &mut Console);
+            let (launch, console) = (&ThisBinary, &mut console()?);
             let restored = server::restore(&config, verbosity, launch, options, console);
             hopmail_core::cli::runtime()?.block_on(restored)
         }

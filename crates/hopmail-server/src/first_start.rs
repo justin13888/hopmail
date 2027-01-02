@@ -3,10 +3,13 @@
 //! one that restores it from a backup (BAK.7).
 
 use std::io::{self, IsTerminal as _, Write as _};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hopmail_core::secret::Zeroizing;
 use hopmail_model::{Confirmation, SecretText, Time, VolumeStatus, Volumes};
 use hopmail_store::{Backup, BackupCheck, Extent, Grade};
+use rustix::termios::{LocalModes, OptionalActions, Termios};
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::store::Restores;
 
@@ -14,8 +17,10 @@ use crate::store::Restores;
 pub trait Terminal {
     /// Shows a line.
     fn show(&mut self, line: &str) -> io::Result<()>;
-    /// Asks for a line. `None` once there are no more.
+    /// Asks for a line that may be a key, so what's typed doesn't show. `None` once there are no more.
     fn ask(&mut self, prompt: &str) -> io::Result<Option<SecretText>>;
+    /// The same, but what's typed shows.
+    fn ask_openly(&mut self, prompt: &str) -> io::Result<Option<SecretText>>;
     /// Takes what was shown off the screen, where there is one.
     fn clear(&mut self) -> io::Result<()>;
 }
@@ -24,37 +29,142 @@ pub trait Terminal {
 const LINE: usize = 1024;
 
 /// This process's own terminal, or whatever stands in for it.
-pub struct Console;
+pub struct Console {
+    /// `None` if nobody types: lines come from a pipe or a file.
+    keyboard: Option<Arc<Keyboard>>,
+}
+
+impl Console {
+    /// Takes the terminal for a conversation. From here on, and not only once a key is asked for,
+    /// what's typed doesn't show: a container's log has all that its terminal shows, and a key may be
+    /// pasted early. It's as it was once this is dropped, or a signal ends the process.
+    pub fn take() -> io::Result<Self> {
+        let stdin = rustix::stdio::stdin();
+        if !rustix::termios::isatty(stdin) {
+            return Ok(Self { keyboard: None });
+        }
+        let keyboard = Arc::new(Keyboard {
+            as_found: rustix::termios::tcgetattr(stdin)?,
+            turn: Mutex::new(()),
+        });
+        keyboard.clone().put_back_on_signals()?;
+        keyboard.echo(false)?;
+        let keyboard = Some(keyboard);
+        Ok(Self { keyboard })
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        if let Some(keyboard) = &self.keyboard {
+            let _ = keyboard.echo(true);
+        }
+    }
+}
+
+/// The terminal that stdin is.
+struct Keyboard {
+    as_found: Termios,
+    /// Held while the terminal is changed, and for good by what ends the process.
+    turn: Mutex<()>,
+}
+
+impl Keyboard {
+    /// Whether what's typed shows, if it did before. That a line ended does in any case.
+    fn echo(&self, on: bool) -> io::Result<()> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.set(on)
+    }
+
+    fn set(&self, echo: bool) -> io::Result<()> {
+        let mut modes = self.as_found.clone();
+        if !echo {
+            modes.local_modes.remove(LocalModes::ECHO);
+            modes.local_modes.insert(LocalModes::ECHONL);
+        }
+        rustix::termios::tcsetattr(rustix::stdio::stdin(), OptionalActions::Now, &modes)?;
+        Ok(())
+    }
+
+    /// Has a signal end the process only once the terminal is as it was. Nothing helps against
+    /// `SIGKILL`. On a thread of its own, since whoever asks for a line blocks theirs.
+    fn put_back_on_signals(self: Arc<Self>) -> io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let signals = {
+            let _inside = runtime.enter();
+            [
+                SignalKind::hangup(),
+                SignalKind::interrupt(),
+                SignalKind::quit(),
+                SignalKind::terminate(),
+            ]
+            .map(|kind| signal(kind).map(|signal| (kind.as_raw_value(), signal)))
+        };
+        let mut waiting = Vec::new();
+        for signal in signals {
+            let (number, mut signal) = signal?;
+            waiting.push(Box::pin(async move {
+                signal.recv().await;
+                number
+            }));
+        }
+        let wait = move || {
+            let (number, ..) = runtime.block_on(futures_util::future::select_all(waiting));
+            let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = self.set(true);
+            // As a shell says that a signal ended something.
+            std::process::exit(128 + number)
+        };
+        std::thread::Builder::new().spawn(wait)?;
+        Ok(())
+    }
+}
+
+/// Reads a line byte by byte, since the standard library's buffer would keep the key.
+fn read_line(prompt: &str) -> io::Result<Option<SecretText>> {
+    let mut out = io::stdout();
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    let mut line = Zeroizing::new(Vec::with_capacity(LINE));
+    loop {
+        let mut byte = [0];
+        if rustix::io::read(rustix::stdio::stdin(), &mut byte)? == 0 {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() == LINE {
+            return Err(io::Error::other("the line is too long"));
+        }
+        line.push(byte[0]);
+    }
+    let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
+    Ok(Some(text.trim().into()))
+}
 
 impl Terminal for Console {
     fn show(&mut self, line: &str) -> io::Result<()> {
         writeln!(io::stdout(), "{line}")
     }
 
-    /// Byte by byte, since the standard library's buffer would keep the key.
     fn ask(&mut self, prompt: &str) -> io::Result<Option<SecretText>> {
-        let mut out = io::stdout();
-        write!(out, "{prompt}")?;
-        out.flush()?;
-        let mut line = Zeroizing::new(Vec::with_capacity(LINE));
-        loop {
-            let mut byte = [0];
-            if rustix::io::read(rustix::stdio::stdin(), &mut byte)? == 0 {
-                if line.is_empty() {
-                    return Ok(None);
-                }
-                break;
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-            if line.len() == LINE {
-                return Err(io::Error::other("the line is too long"));
-            }
-            line.push(byte[0]);
-        }
-        let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
-        Ok(Some(text.trim().into()))
+        read_line(prompt)
+    }
+
+    fn ask_openly(&mut self, prompt: &str) -> io::Result<Option<SecretText>> {
+        let Some(keyboard) = &self.keyboard else {
+            return read_line(prompt);
+        };
+        keyboard.echo(true)?;
+        let line = read_line(prompt);
+        keyboard.echo(false)?;
+        line
     }
 
     fn clear(&mut self) -> io::Result<()> {
@@ -95,10 +205,10 @@ pub async fn converse(volumes: &dyn Volumes, terminal: &mut dyn Terminal) -> Res
     }
     terminal.clear().map_err(io)?;
     loop {
-        let typed = terminal.ask("Type it back: ").map_err(io)?;
+        let typed = terminal.ask("Type it back (it won't show): ").map_err(io)?;
         let typed = typed.ok_or(GONE)?;
         let answer = volumes.confirm_recovery_key(&typed).await.map_err(store)?;
-        // It may have been typed where others can see.
+        // Where there's no terminal to silence, it may be one that shows it all the same.
         terminal.clear().map_err(io)?;
         let said = match answer {
             Confirmation::Confirmed => {
@@ -164,9 +274,15 @@ pub async fn restore(
         ] {
             terminal.show(line).map_err(io)?;
         }
-        let answer = terminal.ask("Type `yes` to restore it: ").map_err(io)?;
-        if answer.is_none_or(|answer| !answer.expose().eq_ignore_ascii_case("yes")) {
-            return Err("nothing was changed".to_owned());
+        loop {
+            let answer = terminal.ask_openly("Type `yes` to restore it: ");
+            let answer = answer.map_err(io)?;
+            match answer.as_ref().map(SecretText::expose) {
+                // Whoever attaches to a container sees no prompt, and presses Enter to get one.
+                Some("") => {}
+                Some(yes) if yes.eq_ignore_ascii_case("yes") => break,
+                _ => return Err("nothing was changed".to_owned()),
+            }
         }
     }
     let restored = store.restore_backup(options.accept_damage).await;
@@ -201,9 +317,11 @@ async fn check(store: &dyn Restores, terminal: &mut dyn Terminal) -> Result<Back
             BackupCheck::WrongKey => "That's a recovery key, but of another volume.",
         };
         terminal.show(said).map_err(io)?;
-        let typed = terminal.ask("Type the recovery key: ").map_err(io)?;
+        let typed = terminal
+            .ask("Type the recovery key (it won't show): ")
+            .map_err(io)?;
         let typed = typed.ok_or("no recovery key was typed. Nothing was changed")?;
-        // Others may see it.
+        // Where there's no terminal to silence, it may be one that shows it all the same.
         terminal.clear().map_err(io)?;
         answer = store.check_backup(Some(&typed)).await.map_err(says)?;
     }
@@ -313,6 +431,8 @@ pub(crate) mod tests {
         /// What was on the screen when it was cleared.
         before: Vec<String>,
         noted: String,
+        /// What was typed where it shows.
+        shown: Vec<String>,
     }
 
     impl Terminal for Person {
@@ -329,6 +449,12 @@ pub(crate) mod tests {
                 Does::TypesIt => self.noted.as_str().into(),
                 Does::Types(text) => text.into(),
             }))
+        }
+        fn ask_openly(&mut self, prompt: &str) -> io::Result<Option<SecretText>> {
+            let line = self.ask(prompt)?;
+            self.shown
+                .extend(line.iter().map(|line| line.expose().to_owned()));
+            Ok(line)
         }
         fn clear(&mut self) -> io::Result<()> {
             self.before.append(&mut self.screen);
@@ -353,6 +479,7 @@ pub(crate) mod tests {
         converse(&store, &mut person).await.unwrap();
         assert_eq!(store.volume().await, Ok(VolumeStatus::Ready));
         assert_ne!(person.noted, "");
+        assert_eq!(person.shown, [""; 0]);
         assert!(
             !person.screen.contains(&person.noted),
             "the key is off the screen"

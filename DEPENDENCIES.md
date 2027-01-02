@@ -55,7 +55,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | rcgen | Tests (dev): certificates, good and bad | The rustls project's; signs with aws-lc-rs | trusted |
 | redb | The relay's state: aliases, users, tokens, spool index | Pure Rust, ACID, single file, no C; one writer, which the relay is | exempt |
 | reqwest | OIDC discovery and token exchange | rustls-only; follows the platform verifier | trusted |
-| rustix | Turning off core dumps and making the process undumpable; in hopmail-server also the volume's lock, kernel randomness and passing sockets to roles (Linux) | Safe wrappers for the system calls, so `unsafe_code` stays forbidden; already in the graph | trusted |
+| rustix | Turning off core dumps and making the process undumpable; in hopmail-server also the volume's lock, kernel randomness, passing sockets to roles, and a terminal that doesn't show a typed key (Linux) | Safe wrappers for the system calls, so `unsafe_code` stays forbidden; already in the graph | trusted |
 | rustls | Every TLS connection | Memory-safe, aws-lc-rs provider with X25519MLKEM768 key exchange | trusted |
 | rustls-platform-verifier | Verifying public servers (OIDC, SMTP STARTTLS) against the system's roots | rustls's own; follows the OS trust store and its revocations | exempt |
 | rustls-webpki | Reading the certificate's public key for the DANE check | Already in the build under rustls, which maintains it; parses X.509 without a second parser | trusted |
