@@ -24,12 +24,31 @@ Hooks run on every commit, over the staged files only: rustfmt, taplo, typos, sh
 | `docs:check`, `references:check` | Pages are consistent; vendored specs match their hashes |
 | `openapi`, `web:build`, `diagrams` | Regenerate what's committed from source; each has a `:check` that CI runs |
 | `image`, `image:check` | Build the three images with Podman; go through a first start and a delivery with the server's. CI runs neither |
+| `test:cluster` | Break [a whole install](#a-whole-install-on-virtual-machines) and count the mail. CI doesn't run it |
 | `chart`, `msrv`, `semver` | Helm lint and kubeconform; the MSRV build; cargo-semver-checks |
 | `ci:light`, `ci:full` | What pull requests are checked for; nearly all that release pull requests and nightly are |
 | `fixtures` | Write this version's fixture set (relay and drain data, keys, sealed history) to `crates/hopmail-e2e/fixtures/<version>/`, once per release; a test opens every committed set with the current code |
 | `fuzz -- <target>` | cargo-fuzz on nightly: `smtp_session`, `proxy_header`, `seal_frame`, `link_frames`, `auth_verify`. `fuzz/` is a workspace of its own, so libfuzzer-sys stays out of the build and its supply-chain checks |
 
 Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` and `crates/hopmail-relay/web-dist/` (from `web/`, so the crate on crates.io embeds the UI), and `docs/diagrams/*.svg` (from the `.d2` sources). Don't edit them by hand.
+
+### A whole install on virtual machines
+
+```sh
+mise run test:cluster                                   # every fault once, and four more
+mise run test:cluster -- --rounds 100 --seed 7          # longer, in an order that can be repeated
+mise run test:cluster -- --rounds 2 --fault power-server
+mise run test:cluster -- --plant --rounds 2 --seed 1 --fault power-server
+mise run test:cluster -- clean                          # removes what it keeps between runs
+```
+
+It builds the images and charts of your checkout, starts three machines with k3s, and has Flux install the relay on one and the server and the drain on the other two, as the docs describe. Then, while mail flows, each round kills a program, replaces a pod, cuts a machine's power or the link, fills the server's disk, or upgrades. After each one, every message that got a `250` has to be there, unchanged, by IMAP and by JMAP, and `hopmail-reader` has to find the volume whole.
+
+- **Needs** Linux on x86_64 with a `/dev/kvm` you can write to, rootless Podman, OpenSSL, curl, jq and `ssh-keygen`; 8 GB of free memory, 20 GB of disk, and the internet for the first build. No root. The default run takes about 40 minutes after the builds.
+- **When it fails**, it prints the seed, the round and the fault, and keeps the ledger, logs, keys and disks in `target/cluster/runs/`. When it passes, it removes them. `--keep` leaves the machines running.
+- **`--plant`** takes an fsync out of the server first, and passes only if the test notices. Use it after changing the test.
+- **What a power cut proves:** QEMU is killed, so what a machine hadn't written to its disk is gone. What it wrote without flushing may survive, which on real hardware it might not.
+- **For now**, a run can stop on files that `hopmail-reader` calls damaged for their padding: [#134](https://github.com/hopmail/hopmail/issues/134).
 
 ## Changes
 

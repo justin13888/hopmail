@@ -179,6 +179,10 @@ run = [
 description = "Build the server's image, and go through its first start and a delivery as the docs describe"
 run = "scripts/image.sh"
 
+[tasks."test:cluster"]
+description = "Install all of hopmail on three virtual machines, break them again and again, and count the mail; needs KVM"
+run = "cluster/run.sh"
+
 [tasks.dev]
 description = "Run relay, drain, server, Dex and Mailpit locally, and print how to sign in"
 depends = ["image"]
