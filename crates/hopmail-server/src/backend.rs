@@ -5,6 +5,7 @@ use std::sync::Arc;
 use hopmail_model::{Parser, Parsers};
 use hopmail_parse::MessageReader;
 use hopmail_store::VolumeStore;
+pub use hopmail_store::{Found, look, make_root_key};
 
 use crate::role::StoreSettings;
 

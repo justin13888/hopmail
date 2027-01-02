@@ -4,7 +4,7 @@ use hopmail_model::contract::{person, ready};
 use hopmail_model::{Accounts as _, Confirmation, Error, VolumeStatus, Volumes as _};
 
 use super::{Bench, Place};
-use crate::OpenError;
+use crate::{Found, OpenError, look, make_root_key};
 
 /// UPG.1.
 #[tokio::test]
@@ -77,6 +77,44 @@ async fn an_unconfirmed_volume_starts_over() {
     person(&store, "ada").await;
 }
 
+/// KEY.5: what can be seen from outside at each step of making it.
+#[tokio::test]
+async fn looking_tells_whether_it_is_made_and_free() {
+    let place = Place::new();
+    let seen = || look(&place.volume()).unwrap();
+    assert_eq!(
+        look(&place.volume().join("not there")).unwrap(),
+        Found::Unmade
+    );
+    assert_eq!(seen(), Found::Unmade);
+    let store = place.open().await.unwrap();
+    assert_eq!(seen(), Found::Unmade);
+    let key = store.create_volume().await.unwrap();
+    assert_eq!(seen(), Found::Unmade);
+    store.confirm_recovery_key(&key).await.unwrap();
+    assert_eq!(seen(), Found::Busy);
+    drop(store);
+    assert_eq!(seen(), Found::Free);
+    // Looking left no lock behind.
+    place.open().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_root_key_made_beforehand_is_the_one_used() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = Place::new();
+    let path = place.root_key();
+    make_root_key(&path).unwrap();
+    let made = std::fs::read(&path).unwrap();
+    assert!(made.starts_with(b"HOPROOT1-"));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(matches!(make_root_key(&path), Err(OpenError::Io { .. })));
+    ready(&place.open().await.unwrap()).await;
+    assert_eq!(std::fs::read(&path).unwrap(), made);
+    place.open().await.unwrap();
+}
+
 /// It was cut short after the journal was made, and before `FORMAT`.
 #[tokio::test]
 async fn confirming_can_be_repeated() {
@@ -99,6 +137,7 @@ async fn a_volume_with_accounts_is_never_made_again() {
     let place = bench.place.copy();
     std::fs::remove_file(place.volume().join("FORMAT")).unwrap();
     let before = place.files();
+    assert!(matches!(look(&place.volume()), Err(OpenError::Accounts)));
     let store = place.open().await.unwrap();
     assert!(matches!(store.create_volume().await, Err(Error::Damaged)));
     drop(store);

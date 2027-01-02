@@ -192,6 +192,19 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
 
     /// Starts the server, and waits until it takes commands.
     pub fn start(&mut self, env: &[(&str, &str)]) {
+        self.launch(env);
+        self.up();
+    }
+
+    /// Starts the server without a volume, and waits until it says so.
+    pub fn start_unmade(&mut self) {
+        self.launch(&[]);
+        wait_for("it to miss its volume", || {
+            self.log().contains("there's no volume").then_some(())
+        });
+    }
+
+    fn launch(&mut self, env: &[(&str, &str)]) {
         assert!(self.running.is_none());
         let mut command = self.command(&["run"]);
         command.envs(env.iter().copied()).stdin(Stdio::null());
@@ -205,16 +218,25 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
                 *writes.lock().unwrap() += &(line + "\n");
             }
         });
-        let control = self.path("run/server.sock");
-        wait_for("the control socket", || {
-            assert!(child.try_wait().unwrap().is_none(), "it ended");
-            UnixStream::connect(&control).ok()
-        });
         self.running = Some(Running {
             child,
             log,
             reading,
         });
+    }
+
+    /// Waits until the server that was started takes commands.
+    pub fn up(&mut self) {
+        let control = self.path("run/server.sock");
+        let child = &mut self.running.as_mut().unwrap().child;
+        wait_for("the control socket", || {
+            assert!(child.try_wait().unwrap().is_none(), "it ended");
+            UnixStream::connect(&control).ok()
+        });
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.running.as_ref().unwrap().child.id()
     }
 
     pub fn log(&self) -> String {
@@ -223,8 +245,7 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
 
     /// Tells it to stop, and waits until all of it has. Gives the log.
     pub fn stop(&mut self) -> String {
-        let pid = self.running.as_ref().unwrap().child.id();
-        signal("TERM", pid);
+        signal("TERM", self.pid());
         let (status, log) = self.ended();
         assert!(status.success(), "{status}");
         log
@@ -270,7 +291,7 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
 
     /// The process of each role that's running, by name.
     pub fn roles(&self) -> Vec<(String, u32)> {
-        let supervisor = self.running.as_ref().unwrap().child.id().to_string();
+        let supervisor = self.pid().to_string();
         let mut roles = Vec::new();
         for entry in std::fs::read_dir("/proc").unwrap().flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {

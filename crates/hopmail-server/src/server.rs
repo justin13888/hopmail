@@ -7,12 +7,17 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hopmail_core::telemetry::kind;
 use prometheus_client::registry::Registry;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
+use crate::backend::{self, Found};
 use crate::channel::{self, Channel, Down, Up};
 use crate::config::Config;
 use crate::first_start::{self, Terminal};
@@ -23,9 +28,49 @@ use crate::supervisor::{Handle, Launch, Plan, Supervisor, ThisBinary};
 
 /// How long the store may take to say that it's up, when its volume is made.
 const UP: Duration = Duration::from_secs(60);
+/// How often to look whether the volume is made.
+const LOOK: Duration = Duration::from_secs(1);
+/// How long whoever made the volume may take to let go of it.
+const LET_GO: Duration = Duration::from_secs(60);
 
-/// Runs the server until it's told to stop.
+const UNMADE: &str = "there's no volume yet: mount it, or make it with `hopmail-server init`. \
+     Until then nothing is served (KEY.5)";
+
+/// Runs the server until it's told to stop. Until its volume is made it only answers health checks:
+/// it holds neither the volume nor the control socket, so `init` can run beside it.
 pub async fn run(config: Config, verbosity: i8) -> Result<(), String> {
+    let mut registry = Registry::default();
+    hopmail_core::ops::register_build_info(&mut registry);
+    let metrics = ServerMetrics::new(&mut registry);
+    let (readiness, unmade) = (Readiness::default(), Arc::new(AtomicBool::new(false)));
+    let mut stop = hopmail_core::cli::signals();
+    // Taken from here on, or a reload would end a server that waits.
+    let hangup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
+    if let Some(addr) = config.telemetry.listen {
+        let (readiness, unmade) = (readiness.clone(), unmade.clone());
+        let ready = Arc::new(move || {
+            if unmade.load(Ordering::Relaxed) {
+                return Err(UNMADE.to_owned());
+            }
+            readiness.check()
+        });
+        let mut stop = stop.clone();
+        let stopped = async move {
+            let _ = stop.wait_for(|stop| *stop).await;
+        };
+        let ops = hopmail_core::ops::serve(addr, Arc::new(registry), ready, stopped);
+        let ops = tokio::spawn(ops);
+        tokio::spawn(async move {
+            // It only ends early if it can't listen. Nobody would see that the server runs blind.
+            if let Err(e) = ops.await.map_err(|e| e.to_string()).flatten() {
+                tracing::error!(kind = kind::PANIC, error = e, "no metrics or health checks");
+            }
+        });
+    }
+    if !made(&config.volume, &unmade, &mut stop).await? {
+        return Ok(());
+    }
+
     // Everything that can fail for good does so before there's a process.
     let control = Control::bind(&config.control).await?;
     let plan = Plan {
@@ -35,44 +80,46 @@ pub async fn run(config: Config, verbosity: i8) -> Result<(), String> {
             .filter_map(|role| Some((role, Settings::new(&config, role, verbosity)?)))
             .collect(),
     };
-    let mut registry = Registry::default();
-    hopmail_core::ops::register_build_info(&mut registry);
-    let metrics = ServerMetrics::new(&mut registry);
-    let readiness = Readiness::default();
-    let (supervisor, handle) =
-        Supervisor::new(Arc::new(ThisBinary), plan, metrics, readiness.clone());
-
-    let stop = hopmail_core::cli::signals();
-    let ops = config.telemetry.listen.map(|addr| {
-        let mut stop = stop.clone();
-        let ready = Arc::new(move || readiness.check());
-        let stopped = async move {
-            let _ = stop.wait_for(|stop| *stop).await;
-        };
-        tokio::spawn(hopmail_core::ops::serve(
-            addr,
-            Arc::new(registry),
-            ready,
-            stopped,
-        ))
-    });
-    let hangups = tokio::spawn(reload_on_hangup(handle.clone()));
+    let (supervisor, handle) = Supervisor::new(Arc::new(ThisBinary), plan, metrics, readiness);
+    let hangups = tokio::spawn(reload_on_hangup(hangup, handle.clone()));
     let commands = tokio::spawn(control.serve(handle));
-    let mut running = tokio::spawn(supervisor.run(stop));
-    let ran = match ops {
-        None => running.await,
-        Some(ops) => tokio::select! {
-            ran = &mut running => ran,
-            // It only ends early if it can't listen. Nobody would see that the server runs blind.
-            Err(e) = async { ops.await.map_err(|e| e.to_string()).flatten() } => {
-                tracing::error!(kind = kind::PANIC, error = e, "no metrics or health checks");
-                running.await
-            }
-        },
-    };
+    let ran = tokio::spawn(supervisor.run(stop)).await;
     hangups.abort();
     commands.abort();
     ran.map_err(|e| e.to_string())?
+}
+
+/// Waits until the volume is made, and says in `unmade` that it isn't yet. `false` if it's told to
+/// stop first. One that's made already isn't looked at any closer: that's for the store.
+async fn made(
+    volume: &Path,
+    unmade: &AtomicBool,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<bool, String> {
+    let look = || backend::look(volume).map_err(|e| e.to_string());
+    if look()? != Found::Unmade {
+        return Ok(true);
+    }
+    unmade.store(true, Ordering::Relaxed);
+    tracing::error!(kind = kind::STATE_DB, volume = %volume.display(), "{UNMADE}");
+    let made = async {
+        while look()? == Found::Unmade {
+            tokio::time::sleep(LOOK).await;
+        }
+        // `init` has it until it ends.
+        let until = Instant::now() + LET_GO;
+        while look()? == Found::Busy && Instant::now() < until {
+            tokio::time::sleep(LOOK).await;
+        }
+        Ok::<(), String>(())
+    };
+    tokio::select! {
+        made = made => made?,
+        Ok(_) = stop.wait_for(|stop| *stop) => return Ok(false),
+    }
+    unmade.store(false, Ordering::Relaxed);
+    tracing::info!("the volume is made: starting");
+    Ok(true)
 }
 
 /// The listening socket of each front end.
@@ -93,11 +140,7 @@ fn listen(config: &Config) -> Result<BTreeMap<Role, OwnedFd>, String> {
     Ok(listeners)
 }
 
-async fn reload_on_hangup(handle: Handle) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let Ok(mut hangup) = signal(SignalKind::hangup()) else {
-        return;
-    };
+async fn reload_on_hangup(mut hangup: Signal, handle: Handle) {
     while hangup.recv().await.is_some() {
         handle.reload().await;
     }
@@ -353,6 +396,53 @@ mod tests {
             killed: launch.killed.load(SeqCst),
             took: began.elapsed(),
         }
+    }
+
+    /// KEY.5. What `init` leaves on a volume is for the end-to-end tests.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_waits_until_its_volume_is_made_and_let_go_of() {
+        use rustix::fs::{FlockOperation, flock};
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("volume");
+        let unmade = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = watch::channel(false);
+        let wait = || {
+            let (volume, unmade, mut stopped) = (volume.clone(), unmade.clone(), stopped.clone());
+            tokio::spawn(async move { made(&volume, &unmade, &mut stopped).await })
+        };
+        let some_time = || tokio::time::sleep(3 * LOOK);
+
+        let waiting = wait();
+        some_time().await;
+        assert!(unmade.load(Ordering::Relaxed));
+        assert!(!volume.exists(), "it only looks");
+        std::fs::create_dir(&volume).unwrap();
+        let lock = std::fs::File::create(volume.join("lock")).unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        std::fs::write(volume.join("FORMAT"), "").unwrap();
+        some_time().await;
+        assert!(!waiting.is_finished(), "`init` still has it");
+        drop(lock);
+        assert_eq!(waiting.await.unwrap(), Ok(true));
+        assert!(!unmade.load(Ordering::Relaxed));
+
+        // One that was there from the start is the store's to judge, whoever has it.
+        let lock = std::fs::File::open(volume.join("lock")).unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        let began = Instant::now();
+        assert_eq!(wait().await.unwrap(), Ok(true));
+        assert_eq!(began.elapsed(), Duration::ZERO);
+
+        // One that lost its FORMAT isn't new.
+        std::fs::remove_file(volume.join("FORMAT")).unwrap();
+        std::fs::create_dir_all(volume.join("accounts/someone")).unwrap();
+        assert!(wait().await.unwrap().unwrap_err().contains("FORMAT"));
+
+        std::fs::remove_dir_all(volume.join("accounts")).unwrap();
+        let waiting = wait();
+        some_time().await;
+        stop.send(true).unwrap();
+        assert_eq!(waiting.await.unwrap(), Ok(false));
     }
 
     /// KEY.5.
