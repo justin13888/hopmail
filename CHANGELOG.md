@@ -5,6 +5,31 @@ All notable changes to hopmail are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and hopmail adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.7](https://github.com/hopmail/hopmail/compare/v0.1.0-alpha.6...v0.1.0-alpha.7) - 2027-01-02
+
+### Added
+
+- *(drain)* Show the mail server a client certificate
+- *(server)* Run LMTP and IMAP on the volume store, end to end
+- *(server)* Count every logged warning and error by kind on /metrics
+- *(drain)* Deliver over TLS from the first byte, hybrid group first
+- Held mail goes out once downstream answers, and a From without exactly one author domain is refused ([#54](https://github.com/hopmail/hopmail/pull/54))
+- *(model)* Add hopmail-server's crates, layer check and store contract
+- *(relay)* Follow the inbound design for connections, messages and authentication
+- *(drain)* Carry the SMTPUTF8 mark from the relay to the mail server
+- *(relay)* Refuse a DMARC failure only if nothing authenticates
+- *(repo)* Have mise run dev start hopmail-server, ready to sign in to
+
+### Fixed
+
+- *(core)* Pass clippy without the crash-points feature
+- *(release)* Follow the repository to the hopmail organisation ([#59](https://github.com/hopmail/hopmail/pull/59))
+- *(relay)* Accept a message whose last line end arrives in two reads
+
+### Documentation
+
+- Design hopmail-server and vendor its standards ([#60](https://github.com/hopmail/hopmail/pull/60))
+
 ## [0.1.0-alpha.6](https://github.com/justin13888/hopmail/compare/v0.1.0-alpha.5...v0.1.0-alpha.6) - 2026-12-23
 
 ### Fixed
