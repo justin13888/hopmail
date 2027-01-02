@@ -38,14 +38,12 @@ If that node is gone, the pod waits: delete the node object, or let the storage 
 
 ### First start
 
-The image has no shell, so step 2 is a one-off interactive run of the server's own binary, with the same volume and secret mount.
+The commands are in [In a container](deploy-server.md#first-start), which also keeps the recovery key out of its log.
 
-1. Create the volume, and an empty place for the root key that isn't on it.
-2. Have hopmail make the root and recovery keys. It prints the recovery key once: write it down.
-3. Type the recovery key back. The server won't start until you have (KEY.5).
-4. Store the root key as a Secret, in the form [the schema](../storage/schema.md#keys) gives, and a copy apart from the backups. Take the recovery key offline.
-5. Fill in the config, check it, and start.
-6. Sign in, send yourself a message, then [restore a backup](../storage/backup.md#restoring) elsewhere before moving anyone in.
+1. Create the volume. Make the root key somewhere else, and keep a copy apart from the backups.
+2. Fill in the config and check it.
+3. Have hopmail make the volume. It shows the recovery key once: write it down and type it back. Nothing is served until you have (KEY.5). Take it offline.
+4. Sign in, send yourself a message, then [restore a backup](../storage/backup.md#restoring) elsewhere before moving anyone in.
 
 ### Try it
 
@@ -78,7 +76,7 @@ curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1: --user "ada@example.o
 | What | Where |
 | --- | --- |
 | Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/hopmail/hopmail/releases). Check one: `gh attestation verify <file> --repo hopmail/hopmail` |
-| Images, multi-arch | `ghcr.io/hopmail/hopmail-relay:<version>`, `ghcr.io/hopmail/hopmail-drain:<version>` |
+| Images, multi-arch | `ghcr.io/hopmail/hopmail-relay:<version>`, `ghcr.io/hopmail/hopmail-drain:<version>`. The server's is [on its own page](deploy-server.md) |
 | Charts | `oci://ghcr.io/hopmail/charts/hopmail-relay`, `…/hopmail-drain` |
 | Up to 0.1.0-alpha.6 | Images and charts are under `ghcr.io/justin13888` instead |
 | Source | `cargo install hopmail-relay --locked`, `cargo install hopmail-drain --locked` |

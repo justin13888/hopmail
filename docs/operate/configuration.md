@@ -62,7 +62,7 @@ Every path is written whole, from `/`. A front end may read all of the directory
 
 | Command | |
 | --- | --- |
-| `init` | The [first start](deploy.md#first-start) |
+| `init` | The [first start](deploy-server.md#first-start) |
 | `root-key --out <file>` | Makes a root key and nothing else, where `init` can't write one. Never over a file |
 | `config check` | CFG.5. It can't see whether the root key fits the volume: only the store reads those |
 | `run` | SIGTERM finishes what's in hand, within 30 seconds. SIGHUP looks for new certificates at once rather than within a minute |
