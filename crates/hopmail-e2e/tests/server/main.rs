@@ -13,6 +13,7 @@ mod crash;
 mod edge;
 mod harness;
 mod jmap;
+mod restore;
 
 use std::path::Path;
 

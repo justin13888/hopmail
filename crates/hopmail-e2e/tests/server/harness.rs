@@ -131,13 +131,34 @@ peer = [{{ name = "{EDGE}", role = "edge" }}, {{ name = "{RELAY}", role = "drain
 
     /// One that runs, with an account and an app password.
     pub fn new() -> Self {
-        let mut server = Self::without_volume();
-        let (made, _) = server.init(&[], |key| vec![String::new(), key.to_owned()]);
+        let (mut server, _) = Self::without_account();
+        server.sign_up();
+        server
+    }
+
+    /// Makes the account and its app password.
+    pub fn sign_up(&mut self) {
+        self.admin(&["account", "add", "ada", ADA]);
+        self.password = self.admin(&["password", "add", "ada", "laptop"]);
+    }
+
+    /// One that runs on a new volume, and the recovery key of that.
+    pub fn without_account() -> (Self, String) {
+        let (mut server, mut recovery) = (Self::without_volume(), String::new());
+        let (made, _) = server.init(&[], |key| {
+            key.clone_into(&mut recovery);
+            vec![String::new(), key.to_owned()]
+        });
         assert!(made.success());
         server.start(&[]);
-        server.admin(&["account", "add", "ada", ADA]);
-        server.password = server.admin(&["password", "add", "ada", "laptop"]);
-        server
+        (server, recovery)
+    }
+
+    /// The same config on another machine, with nothing on it yet. Ada's password is what it was.
+    pub fn elsewhere(&self) -> Self {
+        let mut other = Self::without_volume();
+        other.password.clone_from(&self.password);
+        other
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
