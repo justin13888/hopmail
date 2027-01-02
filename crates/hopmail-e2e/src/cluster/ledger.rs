@@ -15,11 +15,11 @@ use serde::Serialize;
 pub enum Answer {
     /// `250`. From here on the message is hopmail's to lose.
     Accepted,
-    /// `4xx`, perhaps before any of it was sent.
+    /// `4xx` to all of it, after the final dot. It may be there all the same.
     Later(String),
     /// `5xx`, somewhere.
     Refused(String),
-    /// There was no connection, or it ended before all of the message was sent.
+    /// Not all of it was sent: there was no connection, or it ended, or a `4xx` came first.
     NotSent(String),
     /// All of it was sent, and then nothing was heard. It may be there or not.
     Unknown(String),
@@ -119,6 +119,22 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_attempt_that_sent_all_of_it_may_have_left_a_copy() {
+        let why = String::new;
+        for (answer, unheard) in [
+            (Answer::Accepted, 0),
+            (Answer::Later(why()), 1),
+            (Answer::Unknown(why()), 1),
+            (Answer::NotSent(why()), 0),
+            (Answer::Refused(why()), 0),
+        ] {
+            let mut sent = Sent::default();
+            sent.add(&answer);
+            assert_eq!((sent.unheard, sent.attempts), (unheard, 1), "{answer:?}");
+        }
+    }
 
     #[test]
     fn each_line_is_there_before_the_call_returns() {

@@ -133,10 +133,6 @@ impl Smtp {
     }
 
     fn send_from(&mut self, from: &str, message: &Message) -> (Answer, bool) {
-        let judge = |reply: String| match reply.as_bytes().first() {
-            Some(b'4') => Answer::Later(reply),
-            _ => Answer::Refused(reply),
-        };
         for (command, good) in [
             (format!("MAIL FROM:<{from}> BODY=8BITMIME"), '2'),
             (format!("RCPT TO:<{}>", message.to), '2'),
@@ -144,7 +140,7 @@ impl Smtp {
         ] {
             match self.ask(&command) {
                 Ok(reply) if reply.starts_with(good) => {}
-                Ok(reply) => return (judge(reply), false),
+                Ok(reply) => return (judge(reply, false), false),
                 Err(e) => return (Answer::NotSent(text(e)), false),
             }
         }
@@ -154,9 +150,19 @@ impl Smtp {
         // From here on the relay may have all of it.
         match self.write(b".\r\n").and_then(|()| reply(&mut self.0)) {
             Ok(reply) if reply.starts_with('2') => (Answer::Accepted, true),
-            Ok(reply) => (judge(reply), false),
+            Ok(reply) => (judge(reply, true), false),
             Err(e) => (Answer::Unknown(text(e)), false),
         }
+    }
+}
+
+/// What a reply means that isn't the one hoped for. `whole` is whether all of the message was sent: only
+/// then can there be a copy of it.
+fn judge(reply: String, whole: bool) -> Answer {
+    match reply.as_bytes().first() {
+        Some(b'4') if whole => Answer::Later(reply),
+        Some(b'4') => Answer::NotSent(reply),
+        _ => Answer::Refused(reply),
     }
 }
 
@@ -320,6 +326,19 @@ mod tests {
             stuffed(b".\r\na.\r\n..b\r\n\r\n"),
             b"..\r\na.\r\n...b\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn a_4xx_before_all_was_sent_leaves_no_copy() {
+        let busy = || "451 busy\r\n".to_owned();
+        assert_eq!(judge(busy(), false), Answer::NotSent(busy()));
+        assert_eq!(judge(busy(), true), Answer::Later(busy()));
+        for whole in [false, true] {
+            assert_eq!(
+                judge("550 no".into(), whole),
+                Answer::Refused("550 no".into())
+            );
+        }
     }
 
     #[test]
