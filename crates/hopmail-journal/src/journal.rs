@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::files::{Names, Place, checkpoint_name, segment_name};
 use crate::format::{Base, Head, MAX_COMMIT, encode_commit, link};
 use crate::record::Record;
-use crate::recover::{Replay, Source};
+use crate::recover::{Replay, Source, went_back};
 use crate::report::{Opened, Position};
 use crate::segment::Segment;
 
@@ -265,24 +265,30 @@ impl Journal {
     }
 
     /// The segments, and then the checkpoints, that a later checkpoint has replaced, and when.
-    /// Reads every checkpoint there is.
+    /// Reads every checkpoint there is, and the heads of the segments they replaced.
     pub fn replaced(&self) -> Result<Vec<Replaced>> {
         let names = Names::of_both(&*self.disk, &self.dirs)?;
-        let mut stands = Vec::new();
-        for &commit in names[0]
-            .checkpoints
-            .intersection(&names[1].checkpoints)
-            .filter(|&&c| c <= self.checkpoint)
-        {
-            let loaded =
-                checkpoint::load(&*self.disk, &self.dirs, commit, self.account, &self.keys)?;
-            if let checkpoint::Loaded::Found(found) = loaded {
-                stands.push(found.stand);
-            }
-        }
-        // One that opening once passed over, for its term or epoch, may claim segments written since.
+        let source = Source {
+            disk: &*self.disk,
+            dirs: &self.dirs,
+            account: self.account,
+            keys: &self.keys,
+        };
+        let checkpoints = &names[0].checkpoints | &names[1].checkpoints;
+        let all = source.stands(checkpoints.range(..=self.checkpoint))?;
+        let mut stands: Vec<_> = all
+            .iter()
+            .filter(|(commit, _)| names.iter().all(|n| n.checkpoints.contains(commit)))
+            .map(|(_, stand)| stand)
+            .collect();
+        // One that opening passes over, for its term or epoch, replaced nothing. Once the files that
+        // show it are gone, it may still claim segments written since the newest.
         if let Some(next) = stands.last().map(|newest| newest.base.next) {
-            stands.retain(|stand| stand.base.next <= next);
+            let segments = &names[0].segments | &names[1].segments;
+            let heads = source.heads(segments.range(..next))?;
+            stands.retain(|stand| {
+                stand.base.next <= next && went_back(stand, &heads, &all).is_none()
+            });
         }
         let mut replaced = Vec::new();
         let mut add = |of: fn(&Names) -> &BTreeSet<u64>,
