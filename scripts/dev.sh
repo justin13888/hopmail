@@ -20,15 +20,18 @@ if [[ ${1-} == reset ]]; then
   exit
 fi
 
+by_hand="podman compose -f '$PWD/compose.dev.yaml'" # works from any directory
 compose() { podman compose -f compose.dev.yaml "$@"; }
 program() { podman run --rm --network=none --user 0:0 -v ./.dev:/state:z "localhost/hopmail-$1:dev" "${@:2}"; }
 ready() { curl -fsS --retry 60 --retry-delay 1 --retry-all-errors -o /dev/null "http://127.0.0.1:$1" 2>/dev/null; }
 fail() {
-  echo "dev: $1. The logs: podman compose -f compose.dev.yaml logs" >&2
+  echo "dev: $1. The logs: $by_hand logs" >&2
   exit 1
 }
 
 mkdir -p .dev/{relay,tls,server/keys,server/volume}
+# A run cut short can leave a key file that's there and empty.
+find .dev -name '*.key' -empty -delete
 printf 'dev-secret\n' >.dev/oidc-secret
 [[ -f .dev/relay-directory.key ]] || program relay directory-key --out /state/relay-directory.key
 if [[ ! -s .dev/drain.pub ]]; then
@@ -42,14 +45,14 @@ if [[ ! -f .dev/tls/ca.crt ]]; then
   certificate() { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 "$@" 2>/dev/null; }
   ca=$(mktemp -d)
   trap 'rm -rf "$ca"' EXIT
-  certificate -subj "/CN=hopmail dev" -addext keyUsage=critical,keyCertSign -keyout "$ca/ca.key" -out "$ca/ca.crt"
+  certificate -subj "/CN=hopmail dev" -addext keyUsage=critical,keyCertSign -keyout "$ca/ca.key" -out .dev/tls/ca.new
   signed() {
-    certificate -CA "$ca/ca.crt" -CAkey "$ca/ca.key" -subj "/CN=$1" -addext "subjectAltName=DNS:$1" \
+    certificate -CA .dev/tls/ca.new -CAkey "$ca/ca.key" -subj "/CN=$1" -addext "subjectAltName=DNS:$1" \
       -addext basicConstraints=critical,CA:FALSE -keyout ".dev/tls/$2.key" -out ".dev/tls/$2.crt"
   }
   signed localhost server
   signed mx.localhost drain
-  mv "$ca/ca.crt" .dev/tls/ca.crt
+  mv .dev/tls/ca.new .dev/tls/ca.crt
 fi
 
 # These print the public key of the one that's there already.
@@ -84,6 +87,7 @@ if [[ ! -f .dev/server/volume/FORMAT ]]; then
 fi
 ready 9092/readyz || fail "hopmail-server isn't ready"
 ready 9090/readyz || fail "hopmail-relay isn't ready"
+ready 9091/healthz || fail "hopmail-drain doesn't start"
 
 server() { compose exec -T server hopmail-server "$@"; }
 relay() { compose exec -T relay hopmail-relay "$@"; }
@@ -110,7 +114,7 @@ Mail to shop@example.test arrives $inbox. Send some:
 
   printf 'From: bob@shop.example\nSubject: It works\n\nHello.\n' | curl -sS --crlf -T - smtp://127.0.0.1:2525 --mail-from bob@shop.example --mail-rcpt shop@example.test
 
-Logs    podman compose -f compose.dev.yaml logs -f
-Stop    podman compose -f compose.dev.yaml stop
+Logs    $by_hand logs -f
+Stop    $by_hand stop
 Forget  mise run dev:reset   (deletes the mail too)
 EOF
