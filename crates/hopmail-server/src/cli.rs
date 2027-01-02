@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::first_start::Console;
 use crate::role::Role;
 use crate::supervisor::ThisBinary;
-use crate::{admin, process, server};
+use crate::{admin, backend, process, server};
 
 #[derive(Parser)]
 #[command(
@@ -45,6 +45,12 @@ enum Cmd {
     /// First start: make the volume, the root key and the recovery key, which is shown once and
     /// typed back.
     Init,
+    /// Make a root key and nothing else, for a place that `init` can't write to.
+    RootKey {
+        /// Where to write it. Nothing may be there yet.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Config commands.
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -94,6 +100,14 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
             let config = load_alone()?;
             let runtime = hopmail_core::cli::runtime()?;
             runtime.block_on(server::init(&config, verbosity, &ThisBinary, &mut Console))
+        }
+        Cmd::RootKey { out: path } => {
+            backend::make_root_key(&path).map_err(|e| e.to_string())?;
+            let path = path.display();
+            out(&format!(
+                "{path}: made. Keep a copy apart from the volume and its backups"
+            ));
+            Ok(())
         }
         Cmd::Run => {
             let config = load()?;

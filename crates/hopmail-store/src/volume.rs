@@ -111,14 +111,11 @@ impl Held {
     /// Makes the keys of a new volume, and gives the one to write down. What an earlier attempt left
     /// is thrown away; the caller has checked that the volume isn't ready.
     pub fn create(&self, now: Time) -> Result<SecretText> {
-        let accounts = self.dir.join("accounts");
-        // An unfinished volume has no one's account. Whatever this is, it's all there is of it.
-        let server = directory(&self.dir, SERVER_ACCOUNT);
-        for path in list(&accounts).map_err(OpenError::io(&accounts))? {
-            if path != server {
-                return Err(OpenError::Accounts);
-            }
+        if inhabited(&self.dir)? {
+            return Err(OpenError::Accounts);
         }
+        let accounts = self.dir.join("accounts");
+        let server = directory(&self.dir, SERVER_ACCOUNT);
         for name in RECOVERY.into_iter().rev().chain(KEYRING) {
             let path = self.dir.join(name);
             crate::object::remove(&path).map_err(OpenError::io(&path))?;
@@ -220,6 +217,61 @@ impl Held {
     }
 }
 
+/// What can be seen of a volume without taking it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// There's none, or one whose making wasn't finished (KEY.5).
+    Unmade,
+    /// It's made, and another process has it.
+    Busy,
+    /// It's made, and nobody has it.
+    Free,
+}
+
+/// Looks at the volume in `dir`, and changes nothing. One that has accounts but no `FORMAT` is an
+/// error: it was made, and isn't to be taken for a new one.
+pub fn look(dir: &Path) -> Result<Found> {
+    // Looked at first: `FORMAT` is there before any account is.
+    let inhabited = inhabited(dir)?;
+    let format = dir.join(FORMAT);
+    if !format.try_exists().map_err(OpenError::io(format))? {
+        return if inhabited {
+            Err(OpenError::Accounts)
+        } else {
+            Ok(Found::Unmade)
+        };
+    }
+    let path = dir.join(LOCK);
+    let file = match File::open(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Found::Free),
+        file => file.map_err(OpenError::io(&path))?,
+    };
+    // Shared, and let go of at once.
+    match flock(&file, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => Ok(Found::Free),
+        Err(Errno::WOULDBLOCK) => Ok(Found::Busy),
+        Err(e) => Err(OpenError::io(path)(e.into())),
+    }
+}
+
+/// Whether anyone has an account here. An unfinished volume has only the server's own, so whatever
+/// else there is counts as someone's.
+fn inhabited(dir: &Path) -> Result<bool> {
+    let accounts = dir.join("accounts");
+    let server = directory(dir, SERVER_ACCOUNT);
+    let all = list(&accounts).map_err(OpenError::io(accounts))?;
+    Ok(all.iter().any(|path| *path != server))
+}
+
+/// Makes a root key at `path`, for a volume that will be made later. Whatever is there stays.
+pub fn make_root_key(path: &Path) -> Result<()> {
+    let root = RootKey::generate().map_err(OpenError::Keyring)?;
+    let written = root.written();
+    hopmail_core::cli::write_private(path, written.expose_secret().as_bytes())
+        .and_then(|()| sync_above(path))
+        .map_err(OpenError::io(path))
+}
+
 const KEYRING: [&str; 2] = ["keyring", "keyring.2"];
 const RECOVERY: [&str; 2] = ["recovery", "recovery.2"];
 
@@ -291,7 +343,11 @@ fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn sync_above(path: &Path) -> io::Result<()> {
-    let above = path.parent().unwrap_or(path);
+    let above = match path.parent() {
+        // A bare name is in the current directory, and "" can't be opened.
+        Some(above) if above.as_os_str().is_empty() => Path::new("."),
+        above => above.unwrap_or(path),
+    };
     File::open(above)?.sync_all()
 }
 
