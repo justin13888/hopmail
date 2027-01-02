@@ -1,22 +1,26 @@
-# A whole hopmail on one machine: `mise run dev` (which runs scripts/dev.sh first).
+# A whole hopmail on one machine: `mise run dev`, which builds the images, runs scripts/dev.sh for
+# the keys, the account and this file, and prints how to sign in and send a message.
 #
-#   SMTP in     127.0.0.1:2525    swaks --server 127.0.0.1:2525 --to shop@example.test
+#   SMTP in     127.0.0.1:2525    (to shop@example.test)
 #   Web UI      http://localhost:8080   (sign in through Dex's mock connector)
-#   Mailpit     http://127.0.0.1:8025   (what the drain delivered)
-#   Metrics     http://127.0.0.1:9090/metrics (relay), :9091 (drain)
+#   IMAP        localhost:10993   (what the drain delivered)
+#   JMAP        https://localhost:10443/.well-known/jmap
+#   Mailpit     http://127.0.0.1:8025   (what it delivered with DEV_DRAIN=mailpit)
+#   Metrics     http://127.0.0.1:9090/metrics (relay), :9091 (drain), :9092 (server)
 #
-# Mail to an address with no alias is refused, so make one first:
+# Mail to an address with no alias is refused. To make another one:
 #
-#   podman compose -f compose.dev.yaml exec relay hopmail-relay user add me --admin
-#   podman compose -f compose.dev.yaml exec relay hopmail-relay alias add --user local:me shop@example.test
+#   podman compose -f compose.dev.yaml exec relay hopmail-relay alias add --user local:me news@example.test
 #
 # Host networking, so the browser, the relay and the drain all reach Dex at the same loopback
 # issuer URL. Linux only. Services run as container root, which rootless Podman maps to you, so
 # they can read the keys in .dev/.
 
+# With host networking a pod shares nothing, and without one only containers are left to remove.
+x-podman: {in_pod: false}
+
 services:
   relay:
-    build: {context: ., dockerfile: Containerfile, target: relay}
     image: localhost/hopmail-relay:dev
     network_mode: host
     user: "0:0"
@@ -26,20 +30,29 @@ services:
     depends_on: [dex]
 
   drain:
-    build: {context: ., dockerfile: Containerfile, target: drain}
     image: localhost/hopmail-drain:dev
     network_mode: host
     user: "0:0"
     volumes:
       - ./.dev/drain.toml:/etc/hopmail/drain.toml:ro,z
       - ./.dev:/state:z
-    depends_on: [relay, mailpit]
+    depends_on: [relay, server, mailpit]
+
+  server:
+    image: localhost/hopmail-server:dev
+    network_mode: host
+    user: "0:0"
+    tmpfs: [/run/hopmail]
+    volumes:
+      - ./.dev/server.toml:/etc/hopmail/server.toml:ro,z
+      - ./.dev:/state:z
 
   dex:
     image: docker.io/dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
     command: [dex, serve, /etc/dex/config.yaml]
     network_mode: host
-    volumes: [./dev/dex.yaml:/etc/dex/config.yaml:ro,z]
+    volumes:
+      - ./dev/dex.yaml:/etc/dex/config.yaml:ro,z
 
   mailpit:
     image: docker.io/axllent/mailpit:v1.33@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce

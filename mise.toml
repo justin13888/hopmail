@@ -180,8 +180,13 @@ description = "Build the server's image, and go through its first start and a de
 run = "scripts/image.sh"
 
 [tasks.dev]
-description = "Run relay, drain, Dex and Mailpit locally"
-run = ["scripts/dev.sh", "podman compose -f compose.dev.yaml up --build"]
+description = "Run relay, drain, server, Dex and Mailpit locally, and print how to sign in"
+depends = ["image"]
+run = "scripts/dev.sh"
+
+[tasks."dev:reset"]
+description = "Remove this checkout's dev containers and .dev/, with all the mail in it"
+run = "scripts/dev.sh reset"
 
 # The same checks as the `light` job in .github/workflows/ci.yml, which runs them with vibe-check.
 [tasks."ci:light"]

@@ -52,27 +52,15 @@ The commands are in [In a container](deploy-server.md#first-start), which also k
 > [!WARNING]
 > This is an alpha: [the format](../storage/schema.md) may still change, with no way to take mail along. Nobody's only copy belongs in it.
 
-From a clone of this repository, with [Rust](https://rustup.rs) and OpenSSL 3. The last command asks for the recovery key it shows.
+On Linux, from a clone of this repository, with [mise](https://mise.jdx.dev), Podman with a Compose provider such as `podman-compose`, and OpenSSL 3:
 
 ```sh
-cargo build --release -p hopmail-server && export PATH="$PWD/target/release:$PATH"
-mkdir ~/hopmail-try && sed "s|/var/lib/hopmail|$HOME/hopmail-try/volume|; s|/etc/hopmail|$HOME/hopmail-try|g; s|/run/hopmail|$HOME/hopmail-try/run|; s|\[::\]:\(...\?\)\"|127.0.0.1:10\1\"|; s|\[::\]|127.0.0.1|" examples/server.toml > ~/hopmail-try/server.toml
-cd ~/hopmail-try && mkdir tls && export HOPMAIL_CONFIG="$PWD/server.toml"
-openssl req -x509 -newkey ed25519 -nodes -subj /CN=try -keyout ca.key -out tls/service-ca.crt
-sign() { openssl req -x509 -CA tls/service-ca.crt -CAkey ca.key -newkey ed25519 -nodes -subj "/CN=$1" -addext "subjectAltName=DNS:$1" -addext basicConstraints=critical,CA:FALSE -keyout "$2.key" -out "$2.crt"; }
-sign mail.example.org tls/tls && sign edge.example.org edge
-hopmail-server config check && hopmail-server init
+mise install && mise run dev
 ```
 
-Then run it, make an account and an app password, deliver a message as `edge.example.org`, and read it. The server runs on even once the terminal is closed: `kill %1` in the same one stops it.
+This starts the relay, the drain and the server on loopback, with Dex for sign-in. It prints an IMAP login for any mail client, the CA to trust, and a command that sends a message in through the relay. Running it again keeps everything. `mise run dev:reset` deletes it, mail included.
 
-```sh
-hopmail-server run 2> server.log & sleep 2
-hopmail-server account add ada ada@example.org && password=$(hopmail-server password add ada laptop)
-printf '%s\r\n' 'LHLO edge.example.org' 'MAIL FROM:<bob@shop.example>' 'RCPT TO:<ada@example.org>' DATA 'Subject: It works' '' 'Hello, Ada.' . QUIT | openssl s_client -quiet -connect 127.0.0.1:1024 -cert edge.crt -key edge.key -CAfile tls/service-ca.crt
-curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1: --user "ada@example.org:$password" 'imaps://mail.example.org:10993/INBOX;MAILINDEX=1'
-curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1:10443 --user "ada@example.org:$password" https://mail.example.org/.well-known/jmap  # where a JMAP client begins
-```
+With `DEV_DRAIN=mailpit` before the command, the drain delivers to Mailpit instead. The recovery key is typed back for you and stays in `.dev/server/`, where a real one never belongs: see [First start](#first-start).
 
 ## Relay and drain
 
@@ -112,7 +100,7 @@ hopmail-relay token create --user local:me --scope create bitwarden   # optional
 
 Send a test straight to the relay and see it arrive. Only then point the [MX](dns.md) at it: mail for an address that doesn't exist yet is refused for good.
 
-`mise run dev` runs it all on loopback, with Dex for sign-in and Mailpit as the mail server.
+[`mise run dev`](#try-it) runs it all on loopback.
 
 [On Kubernetes →](deploy-edge.md)
 

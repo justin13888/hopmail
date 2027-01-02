@@ -53,17 +53,54 @@ fn whole(encoding: &Encoding, bytes: &[u8]) -> usize {
             let fourths = symbols.skip(3).step_by(4);
             fourths.last().map(|(at, _)| at + 1)
         }
-        // A line, or if it has no end, up to where no escape and no space is cut off.
+        // A line, or what there is of one that is too long.
         Encoding::QuotedPrintable => {
             let line = bytes.iter().rposition(|b| *b == b'\n').map(|at| at + 1);
-            line.or_else(|| {
-                let apart = |w: &[u8]| !w.contains(&b'=') && !w[2].is_ascii_whitespace();
-                bytes.windows(3).rposition(apart).map(|at| at + 3)
-            })
+            line.or_else(|| Some(within_line(bytes)).filter(|end| *end > 0))
         }
         _ => None,
     };
     end.unwrap_or(bytes.len())
+}
+
+/// How much of a quoted-printable line, whose end isn't in `bytes`, means the same whatever follows.
+/// This goes from the start, as the parser does: only so is it known which `=` begins an escape.
+///
+/// It's 0 if `bytes` is only these, whose meaning depends on what follows:
+/// - spaces and tabs, each maybe right after a `=`, and CRs, but no CR first, unless it's alone;
+/// - then maybe a last `=`, alone or with one more byte of any kind, such as `=4` or `=\r`.
+///
+/// [`whole`] then takes all of `bytes`, so spaces can be lost, and that last `=` cut from its escape
+/// or line end.
+fn within_line(bytes: &[u8]) -> usize {
+    let (mut at, mut end) = (0, 0);
+    loop {
+        at += match &bytes[at..] {
+            // An escape or a line end may be cut off here.
+            [] | [b'\r' | b'='] | [b'=', _] => return end,
+            [b'=', a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => 3,
+            [b'=', after @ ..] => {
+                let spaces = after.iter().take_while(|b| b" \t".contains(b)).count();
+                if matches!(after[spaces..], [] | [b'\r']) {
+                    return end;
+                }
+                // It's no escape, and stands for itself and the byte after it. With nothing after
+                // the space, it would be a line that goes on.
+                if spaces > 0 {
+                    at += 2;
+                    continue;
+                }
+                2
+            }
+            // Spaces that end a line are left out, even with a CR among them.
+            [b, ..] if b" \t".contains(b) || (*b == b'\r' && end < at) => {
+                at += 1;
+                continue;
+            }
+            _ => 1,
+        };
+        end = at;
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
@@ -271,6 +308,44 @@ mod tests {
         ) {
             let (pieces, at_once) = in_pieces(&Encoding::QuotedPrintable, body.as_bytes(), most);
             prop_assert_eq!(pieces, at_once);
+        }
+
+        #[test]
+        fn broken_quoted_printable_in_pieces_is_what_it_is_at_once(
+            // Never a piece of which `within_line` gives 0.
+            body in "((=[ \ta]?|[ \t\r]){0,5}(a4|=[0-9a-f]{2}|=?\r?\n)){0,40}",
+            most in 16_usize..100,
+        ) {
+            let (pieces, at_once) = in_pieces(&Encoding::QuotedPrintable, body.as_bytes(), most);
+            prop_assert_eq!(pieces, at_once);
+        }
+    }
+
+    #[test]
+    fn no_escape_is_cut() {
+        let body = b"=00=AA=AA=AA   =A0=0A";
+        let (pieces, at_once) = in_pieces(&Encoding::QuotedPrintable, body, 19);
+        assert_eq!(pieces, at_once);
+        for (bytes, end) in [
+            (&b"=00=AA=A"[..], 6),
+            (b"=00=AA=", 6),
+            (b"=00=AA", 6),
+            (b"ab =x=4", 5),
+            // The first two stand for themselves.
+            (b"===4", 2),
+            (b"==41", 4),
+            (b"ab=  ", 2),
+            (b"ab= \r", 2),
+            (b"ab= =", 2),
+            (b"ab= cd", 6),
+            (b"ab \r", 2),
+            (b"ab\r", 2),
+            (b"\r\r\r", 2),
+            // It can't be known, but there must be some progress.
+            (b"   ", 3),
+        ] {
+            let text = bytes.escape_ascii();
+            assert_eq!(whole(&Encoding::QuotedPrintable, bytes), end, "{text}");
         }
     }
 
