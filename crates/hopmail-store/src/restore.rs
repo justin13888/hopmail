@@ -49,6 +49,9 @@ pub const RESTORE_POINTS: [&str; 6] = [
     "restore.server",
 ];
 
+/// How many flaws are listed by file before the rest is only counted.
+const LISTED: usize = 10_000;
+
 /// What checking a backup came to. Nothing was changed.
 #[derive(Clone, Serialize, Deserialize)]
 pub enum BackupCheck {
@@ -73,6 +76,8 @@ pub struct Backup {
     pub accounts: Vec<BackupAccount>,
     /// Everything that's wrong, by file.
     pub flaws: Vec<Flaw>,
+    /// How many more files are lost than that lists: a disk that's gone may have had millions.
+    pub unlisted: u64,
 }
 
 /// An account in a backup.
@@ -126,10 +131,16 @@ pub enum Grade {
 impl Backup {
     /// How bad the worst of it is.
     pub fn worst(&self) -> Option<Grade> {
-        self.flaws.iter().map(|flaw| flaw.grade).max()
+        let unlisted = (self.unlisted > 0).then_some(Grade::Lost);
+        let listed = self.flaws.iter().map(|flaw| flaw.grade);
+        listed.chain(unlisted).max()
     }
 
     fn flaw(&mut self, grade: Grade, path: impl Into<Option<PathBuf>>, what: impl Into<String>) {
+        if grade == Grade::Lost && self.flaws.len() >= LISTED {
+            self.unlisted += 1;
+            return;
+        }
         self.flaws.push(Flaw {
             path: path.into(),
             what: what.into(),
