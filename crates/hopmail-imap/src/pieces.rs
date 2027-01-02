@@ -65,7 +65,13 @@ fn whole(encoding: &Encoding, bytes: &[u8]) -> usize {
 
 /// How much of a quoted-printable line, whose end isn't in `bytes`, means the same whatever follows.
 /// This goes from the start, as the parser does: only so is it known which `=` begins an escape.
-/// Nothing, if each byte is a space, or a `=` before one: those count only if the line goes on.
+///
+/// It's 0 if `bytes` is only these, whose meaning depends on what follows:
+/// - spaces and tabs, each maybe right after a `=`, and CRs, but no CR first, unless it's alone;
+/// - then maybe a last `=`, alone or with one more byte of any kind, such as `=4` or `=\r`.
+///
+/// [`whole`] then takes all of `bytes`, so spaces can be lost, and that last `=` cut from its escape
+/// or line end.
 fn within_line(bytes: &[u8]) -> usize {
     let (mut at, mut end) = (0, 0);
     loop {
@@ -306,7 +312,7 @@ mod tests {
 
         #[test]
         fn broken_quoted_printable_in_pieces_is_what_it_is_at_once(
-            // Never so many spaces, each maybe after a `=`, that they fill a piece.
+            // Never a piece of which `within_line` gives 0.
             body in "((=[ \ta]?|[ \t\r]){0,5}(a4|=[0-9a-f]{2}|=?\r?\n)){0,40}",
             most in 16_usize..100,
         ) {
