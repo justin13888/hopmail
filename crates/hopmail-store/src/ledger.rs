@@ -172,24 +172,29 @@ impl<S: State> Ledger<S> {
     }
 
     /// What the journal of a backup adds up to, brought into the empty `state`, and how it was
-    /// found. Nothing is written or logged.
-    pub fn read_copy(whose: &Whose<'_>, state: S) -> Result<(S, Opened), Broken> {
+    /// found. Nothing is written or logged. `again`: a restore of it may have been begun before.
+    pub fn read_copy(whose: &Whose<'_>, state: S, again: bool) -> Result<(S, Opened), Broken> {
         let mut replaying = Replaying::into(state);
         let replay = |r| replaying.take(r);
-        let found = hopmail_journal::read_copy(&whose.place(), whose.keys, replay)?;
+        let found = hopmail_journal::read_copy(&whose.place(), whose.keys, again, replay)?;
         replaying.known()?;
         Ok((replaying.settled(&found).0, found))
     }
 
     /// Opens the journal of a backup, which [`read_copy`](Self::read_copy) found to end at `end`.
     /// What was copied halfway is cut off.
-    pub fn open_copy(whose: &Whose<'_>, state: S, end: Position) -> Result<Self, Broken> {
+    pub fn open_copy(
+        whose: &Whose<'_>,
+        state: S,
+        end: Position,
+        again: bool,
+    ) -> Result<Self, Broken> {
         let mut replaying = Replaying::into(state);
         let replay = |r| replaying.take(r);
         let options = Options::default();
         let place = whose.place();
         let (journal, opened) =
-            Journal::open_copy(&place, whose.keys, whose.term, options, replay)?;
+            Journal::open_copy(&place, whose.keys, whose.term, options, again, replay)?;
         replaying.known()?;
         if opened.position != end {
             return Err(Broken::Invalid("the journal changed since it was checked"));

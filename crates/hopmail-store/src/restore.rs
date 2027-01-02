@@ -379,13 +379,14 @@ impl<'a> Checking<'a> {
             keys: &own_keys(keyring, SERVER_ACCOUNT),
             term: 0,
         };
-        let (server, opened) = match Ledger::read_copy(&whose, Directory::default()) {
-            Ok(read) => read,
-            Err(e) => {
-                self.fatal(whose.dir.join("journal"), e.to_string());
-                return None;
-            }
-        };
+        let (server, opened) =
+            match Ledger::read_copy(&whose, Directory::default(), self.backup.resumed) {
+                Ok(read) => read,
+                Err(e) => {
+                    self.fatal(whose.dir.join("journal"), e.to_string());
+                    return None;
+                }
+            };
         self.backup.server = extent(&opened);
         self.backup.found(&opened);
         if opened.lost {
@@ -452,7 +453,7 @@ impl<'a> Checking<'a> {
         let journal = whose.dir.join("journal");
         // Nobody sees the answers that are in it, so whose incarnation they have doesn't matter.
         let empty = MailState::new(Incarnation::random());
-        let (state, opened) = match Ledger::read_copy(whose, empty) {
+        let (state, opened) = match Ledger::read_copy(whose, empty, self.backup.resumed) {
             Ok(read) => read,
             Err(e) => {
                 self.fatal(journal, e.to_string());
@@ -632,7 +633,7 @@ pub(crate) fn restore(held: &Held, plan: &Plan, now: Time) -> Result<(), OpenErr
             keys: &own_keys(&plan.keyring, id),
             term: plan.term,
         };
-        let ledger = Ledger::open_copy(&whose, MailState::new(incarnation), end)?;
+        let ledger = Ledger::open_copy(&whose, MailState::new(incarnation), end, plan.resumed)?;
         let raised = ledger.commit(now, None, |state, next| {
             let changes = state.renumbered(next, now).ok_or(Error::Unsupported)?;
             Ok((changes, ()))
@@ -652,7 +653,7 @@ pub(crate) fn restore(held: &Held, plan: &Plan, now: Time) -> Result<(), OpenErr
         keys: &own_keys(&plan.keyring, SERVER_ACCOUNT),
         term: plan.term,
     };
-    let server = Ledger::open_copy(&whose, Directory::default(), plan.server)?;
+    let server = Ledger::open_copy(&whose, Directory::default(), plan.server, plan.resumed)?;
     let volume = Volume {
         incarnation,
         term: plan.term,

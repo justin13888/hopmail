@@ -105,7 +105,7 @@ impl Source<'_> {
         }
         let mut findings = Findings {
             dirs: self.dirs,
-            log: writer != Writer::Copied,
+            log: !writer.copied(),
             list: Vec::new(),
         };
         let mut repairs = Vec::new();

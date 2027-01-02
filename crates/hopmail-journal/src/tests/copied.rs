@@ -229,6 +229,43 @@ fn a_crash_while_a_copy_is_opened_changes_nothing() {
     }
 }
 
+/// Nor does a power cut, whatever it leaves of what was written after that.
+#[test]
+fn a_power_cut_after_a_copy_was_opened_loses_nothing() {
+    let grown = grown();
+    let one = grown.ends[1];
+    let big = [record("z", &[9; 600])];
+    let mut strict = 0;
+    for step in 0.. {
+        let mut finished = false;
+        for seed in 1..40 {
+            let disk = grown.copied([one + 400, one + 50]);
+            disk.crash_at(step);
+            let wrote = open_as(&disk, &grown.keys, Writer::Copied)
+                .and_then(|(mut journal, ..)| journal.commit(1000, None, &big));
+            finished = wrote.is_ok();
+            disk.power_cycle(Left::Some(seed * 0x2545_f491));
+            let as_if_new = read_as(&disk, &grown.keys, Writer::Copied);
+            strict += usize::from(as_if_new.is_ok_and(|(read, _)| read.lost));
+            let what = format!("step {step}, seed {seed}");
+            let (read, replayed) = read_as(&disk, &grown.keys, Writer::Reopened).unwrap();
+            assert!(!read.lost, "{what}: {read:?}");
+            let commit = read.position.commit;
+            assert!(commit == 2 || commit == 3 && step > 8, "{what}");
+            if commit == 2 {
+                assert_eq!(replayed.contents, grown.states[2], "{what}");
+            }
+            let (_, opened, _) = open_as(&disk, &grown.keys, Writer::Reopened).unwrap();
+            assert_eq!((opened.position, opened.cut), (read.position, read.cut));
+            assert_same(&disk);
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(strict > 0, "nothing was left that only a power cut leaves");
+}
+
 /// What was whole may have been acknowledged, so it's never cut off.
 #[test]
 fn what_does_not_look_cut_short_stays_lost() {

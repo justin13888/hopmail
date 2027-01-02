@@ -148,6 +148,16 @@ pub(crate) enum Writer {
     /// One may have been at work while these files were copied, at different times, from others
     /// (BAK.1).
     Copied,
+    /// The same, and then whoever opened that copy was stopped, perhaps by a power cut. What's damaged
+    /// was ruled out before they wrote anything.
+    Reopened,
+}
+
+impl Writer {
+    /// Whether the files are copies, made at different times.
+    pub fn copied(self) -> bool {
+        matches!(self, Self::Copied | Self::Reopened)
+    }
 }
 
 /// What's wrong with a copy, if anything, and whether that means commits are lost.
@@ -403,7 +413,7 @@ impl Found {
         let truth = &self.truth[..];
         // Before the next segment was begun, this one was finished.
         let live = writer == Writer::Busy && !followed;
-        let copied = writer == Writer::Copied && !followed;
+        let copied = writer.copied() && !followed;
         // What a crash may have kept from the second copy: the last thing written.
         let last = match &self.ends[..] {
             ends if self.closed => ends.last().map_or(self.head_end, |&(end, _)| end),
@@ -425,8 +435,12 @@ impl Found {
         // Of files that were copied at two moments, the lengths tell nothing: whatever comes after
         // the chain in either has to look cut short, or it's damage.
         let after = second.len() > truth.len() || copied && first.len() > truth.len();
+        let torn = writer == Writer::Reopened && second.len() == truth.len();
         let lost = !self.closed && !followed && (after || unsure);
-        let cut = (lost && copied).then(|| self.cut()).flatten();
+        let cut = match first.len().checked_sub(truth.len()) {
+            Some(torn_off) if lost && torn => Some(torn_off as u64),
+            _ => (lost && copied).then(|| self.cut()).flatten(),
+        };
         let lost = lost && cut.is_none();
         let copies = [0, 1].map(|i| {
             let bytes = match &self.copies[i] {

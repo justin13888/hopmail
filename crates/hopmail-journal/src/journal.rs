@@ -142,15 +142,19 @@ impl Journal {
     /// The last commit may then have been copied halfway. It's cut off in both copies, and
     /// [`Opened::cut`] says so: never use this on a journal that isn't such a copy, where the same
     /// can mean that an acknowledged commit is damaged. Nothing that was found is logged.
+    ///
+    /// `again`: this may have been called before on the same files, and been stopped by a power cut.
+    /// Then the first copy may also end in what only such a cut leaves.
     pub fn open_copy(
         place: &Place,
         keys: &Keyring,
         term: u64,
         options: Options,
+        again: bool,
         replay: impl FnMut(Replay),
     ) -> Result<(Self, Opened)> {
         let disk = Box::new(Filesystem);
-        Self::open_on(disk, place, keys, term, options, Writer::Copied, replay)
+        Self::open_on(disk, place, keys, term, options, copied(again), replay)
     }
 
     pub(crate) fn open_on(
@@ -417,8 +421,21 @@ pub fn read(place: &Place, keys: &Keyring, replay: impl FnMut(Replay)) -> Result
 }
 
 /// Reads a journal as [`Journal::open_copy`] would open it, without changing anything.
-pub fn read_copy(place: &Place, keys: &Keyring, replay: impl FnMut(Replay)) -> Result<Opened> {
-    read_on(&Filesystem, place, keys, Writer::Copied, replay)
+pub fn read_copy(
+    place: &Place,
+    keys: &Keyring,
+    again: bool,
+    replay: impl FnMut(Replay),
+) -> Result<Opened> {
+    read_on(&Filesystem, place, keys, copied(again), replay)
+}
+
+fn copied(again: bool) -> Writer {
+    if again {
+        Writer::Reopened
+    } else {
+        Writer::Copied
+    }
 }
 
 pub(crate) fn read_on(
