@@ -1,0 +1,30 @@
+# hopmail-server for `mise run dev`. Everything listens on loopback; state is in .dev/.
+# scripts/dev.sh copies this to .dev/server.toml.
+[log]
+level = "debug"
+format = "pretty"
+
+[telemetry]
+listen = "127.0.0.1:9092"
+
+[server]
+hostname = "localhost"
+domains = ["example.test"]
+volume = "/state/server/volume"
+root_key = "/state/server/keys/root.key"
+tls = { cert = "/state/tls/server.crt", key = "/state/tls/server.key" }
+service_ca = "/state/tls/ca.crt"
+
+[server.imap]
+listen = "127.0.0.1:10993"
+
+[server.jmap]
+listen = "127.0.0.1:10443"
+
+[server.lmtp]
+listen = "127.0.0.1:10024"
+
+# The drain's certificate is for the relay's `hostname` (INB.31).
+[[server.lmtp.peer]]
+name = "mx.localhost"
+role = "drain"
