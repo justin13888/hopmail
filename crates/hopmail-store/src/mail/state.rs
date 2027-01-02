@@ -1,12 +1,13 @@
 //! What an account's journal adds up to, in memory, and quick to ask.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
 
 use hopmail_journal::Record;
 use hopmail_model::{
     Commit, Counts, Incarnation, Keyword, Mailbox, MailboxId, Message, MessageId, ObjectId,
-    Protocol, Role, ThreadId, Time, Uid, WriteId, Written,
+    Protocol, Role, ThreadId, Time, Uid, UidValidity, WriteId, Written,
 };
 
 use super::record::{Change, Folder, Letter, Loose, Removal, Seen, SeenKey, ThreadKey, tombstones};
@@ -290,6 +291,32 @@ impl MailState {
         let loose = self.loose.iter().map(|(id, l)| (*id, l.gone.is_none()));
         let used = self.users.keys().map(|id| (*id, true));
         loose.chain(used).collect()
+    }
+
+    /// Every object that has to have a file, and what has to be in it (JRN.7).
+    pub fn objects(&self) -> BTreeMap<ObjectId, Commitment> {
+        let loose = self.loose.iter().filter(|(_, l)| l.gone.is_none());
+        let loose = loose.map(|(id, l)| (*id, l.commitment));
+        let letters = self.letters.values();
+        let used = letters.map(|l| (l.message.object, l.commitment));
+        loose.chain(used).collect()
+    }
+
+    /// Gives every mailbox a `UIDVALIDITY` that none had before, and that's no less than the time in
+    /// seconds: the clock may have given any up to then to mailboxes that aren't known here (BAK.7).
+    /// Each has one of its own, as new ones do, so that two can still swap names. `None` if there
+    /// are none left.
+    pub fn renumbered(&self, at: Commit, now: Time) -> Option<Vec<Change>> {
+        let time = u32::try_from(now.0 / 1000).unwrap_or(0);
+        let mut last = self.validity.max(time.saturating_sub(1));
+        let folders = self.folders.iter().map(|(id, folder)| {
+            last = last.checked_add(1)?;
+            let mut folder = folder.clone();
+            folder.mailbox.uid_validity = UidValidity(NonZeroU32::new(last)?);
+            folder.mailbox.modified = at;
+            Some(Change::Folder(*id, Some(folder)))
+        });
+        folders.collect()
     }
 
     /// What's to become of uploads and of objects nothing uses, and which files are to be deleted

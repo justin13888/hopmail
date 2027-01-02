@@ -502,8 +502,8 @@ impl World {
     }
 }
 
-/// That the server's own journal can't be written. Why has been logged.
-fn unwritten(whose: &Whose<'_>) -> impl FnOnce(Error) -> OpenError {
+/// That a journal can't be written. Why has been logged.
+pub(crate) fn unwritten(whose: &Whose<'_>) -> impl FnOnce(Error) -> OpenError {
     let dir = whose.dir.clone();
     move |error| OpenError::io(dir)(std::io::Error::other(error))
 }

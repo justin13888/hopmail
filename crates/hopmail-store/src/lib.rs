@@ -22,8 +22,8 @@
 //! # Modules
 //!
 //! Each uses only those before it in this list: `time`, `error`, `fields`, `object`, `ledger`,
-//! `password`, `mail`, `account`, `directory`, `volume`, `world`, `session` and `store`. In `mail`:
-//! `record`, `state`, `changes`, `draft` and `search`.
+//! `password`, `mail`, `account`, `directory`, `volume`, `world`, `restore`, `session` and `store`. In
+//! `mail`: `record`, `state`, `changes`, `draft` and `search`.
 
 mod account;
 mod directory;
@@ -33,6 +33,7 @@ mod ledger;
 mod mail;
 mod object;
 mod password;
+mod restore;
 mod session;
 mod store;
 mod time;
@@ -44,5 +45,6 @@ mod tests;
 
 pub use account::CRASH_POINTS;
 pub use error::OpenError;
+pub use restore::{Backup, BackupAccount, BackupCheck, Extent, Flaw, Grade, RESTORE_POINTS};
 pub use store::{Settings, VolumeStore};
 pub use volume::{Found, look, make_root_key};

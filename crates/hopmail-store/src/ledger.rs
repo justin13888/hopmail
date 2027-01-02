@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use hopmail_container::Keyring;
 use hopmail_core::telemetry::kind;
-use hopmail_journal::{Error as Broken, Journal, Options, Place, Position, Record, Replay};
+use hopmail_journal::{Error as Broken, Journal, Opened, Options, Place, Position, Record, Replay};
 use hopmail_model::{AccountId, Commit, Error, Result, Time, WriteId};
 use tokio::sync::watch;
 
@@ -71,6 +71,62 @@ impl Whose<'_> {
     }
 }
 
+/// A state that a journal is replayed into.
+struct Replaying<S> {
+    state: S,
+    /// Commits since the last checkpoint.
+    since: u64,
+    /// Whether this build could make sense of everything so far.
+    known: bool,
+}
+
+impl<S: State> Replaying<S> {
+    fn into(state: S) -> Self {
+        Self {
+            state,
+            since: 0,
+            known: true,
+        }
+    }
+
+    fn take(&mut self, replay: Replay) {
+        // The rest would add up to something else.
+        if !self.known {
+            return;
+        }
+        let state = &mut self.state;
+        let read = |records: &[Record]| -> Option<Vec<_>> {
+            records.iter().map(|record| state.read(record)).collect()
+        };
+        match replay {
+            Replay::State(records) => match read(&records) {
+                Some(changes) => state.restore(changes),
+                None => self.known = false,
+            },
+            Replay::Commit(commit) => match read(&commit.records) {
+                Some(changes) => {
+                    self.since += 1;
+                    state.apply(Commit(commit.number), Time(commit.time), changes);
+                }
+                None => self.known = false,
+            },
+        }
+    }
+
+    fn known(&self) -> Result<(), Broken> {
+        let known = self.known.then_some(());
+        known.ok_or(Broken::Malformed("a record"))
+    }
+
+    /// The state once that was all, and the commits since the last checkpoint.
+    fn settled(mut self, opened: &Opened) -> (S, u64) {
+        let last = Commit(opened.position.commit);
+        self.state
+            .settle(last, Commit(opened.oldest.saturating_sub(1)));
+        (self.state, self.since)
+    }
+}
+
 impl<S: State> Ledger<S> {
     /// Starts a journal where there's none, with nothing in it.
     pub fn create(whose: &Whose<'_>, state: S) -> Result<Self, Broken> {
@@ -83,39 +139,11 @@ impl<S: State> Ledger<S> {
     ///
     /// It's read before it's opened, since opening writes: one that's refused is left as it is, for
     /// whoever repairs it (JRN.6).
-    pub fn open(
-        whose: &Whose<'_>,
-        mut state: S,
-        recorded: Option<Position>,
-    ) -> Result<Self, Broken> {
-        let (mut since, mut known) = (0, true);
-        let replay = |replay| {
-            // The rest would add up to something else.
-            if !known {
-                return;
-            }
-            let read = |records: &[Record]| -> Option<Vec<_>> {
-                records.iter().map(|record| state.read(record)).collect()
-            };
-            match replay {
-                Replay::State(records) => match read(&records) {
-                    Some(changes) => state.restore(changes),
-                    None => known = false,
-                },
-                Replay::Commit(commit) => match read(&commit.records) {
-                    Some(changes) => {
-                        since += 1;
-                        state.apply(Commit(commit.number), Time(commit.time), changes);
-                    }
-                    None => known = false,
-                },
-            }
-        };
+    pub fn open(whose: &Whose<'_>, state: S, recorded: Option<Position>) -> Result<Self, Broken> {
+        let mut replaying = Replaying::into(state);
         let place = whose.place();
-        let found = hopmail_journal::read(&place, whose.keys, replay)?;
-        if !known {
-            return Err(Broken::Malformed("a record"));
-        }
+        let found = hopmail_journal::read(&place, whose.keys, |r| replaying.take(r))?;
+        replaying.known()?;
         // What's missing from the end of both copies shows only here (JRN.11).
         if let Some(was) = recorded {
             let is = found.position;
@@ -139,8 +167,34 @@ impl<S: State> Ledger<S> {
         if opened.position != found.position {
             return Err(Broken::Invalid("the journal changed while it was opened"));
         }
-        let last = Commit(opened.position.commit);
-        state.settle(last, Commit(opened.oldest.saturating_sub(1)));
+        let (state, since) = replaying.settled(&opened);
+        Ok(Self::new(journal, since, state))
+    }
+
+    /// What the journal of a backup adds up to, brought into the empty `state`, and how it was
+    /// found. Nothing is written or logged.
+    pub fn read_copy(whose: &Whose<'_>, state: S) -> Result<(S, Opened), Broken> {
+        let mut replaying = Replaying::into(state);
+        let replay = |r| replaying.take(r);
+        let found = hopmail_journal::read_copy(&whose.place(), whose.keys, replay)?;
+        replaying.known()?;
+        Ok((replaying.settled(&found).0, found))
+    }
+
+    /// Opens the journal of a backup, which [`read_copy`](Self::read_copy) found to end at `end`.
+    /// What was copied halfway is cut off.
+    pub fn open_copy(whose: &Whose<'_>, state: S, end: Position) -> Result<Self, Broken> {
+        let mut replaying = Replaying::into(state);
+        let replay = |r| replaying.take(r);
+        let options = Options::default();
+        let place = whose.place();
+        let (journal, opened) =
+            Journal::open_copy(&place, whose.keys, whose.term, options, replay)?;
+        replaying.known()?;
+        if opened.position != end {
+            return Err(Broken::Invalid("the journal changed since it was checked"));
+        }
+        let (state, since) = replaying.settled(&opened);
         Ok(Self::new(journal, since, state))
     }
 

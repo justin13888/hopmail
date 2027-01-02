@@ -16,6 +16,7 @@ mod damage;
 mod limits;
 mod logs;
 mod reopen;
+mod restore;
 mod upkeep;
 mod volume;
 

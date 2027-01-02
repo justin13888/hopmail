@@ -27,7 +27,22 @@ const FORMATS: [(&str, u32); 3] = [("hopmail-volume", 1), ("container", 1), ("sc
 /// The server's own account.
 pub(crate) const SERVER_ACCOUNT: AccountId = AccountId::from_bytes(SERVER);
 
+/// A line more, while a backup is put back (BAK.7). No build that doesn't know it opens such a volume,
+/// or makes a new one of it.
+const RESTORING: &str = "restoring 1";
+
+const UNFINISHED: &str =
+    "a restore of this volume wasn't finished: run `hopmail-server restore` again";
+
 type Result<T, E = OpenError> = std::result::Result<T, E>;
+
+/// How far a volume is, by what's there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Is(VolumeStatus),
+    /// Between the first and the last change of a restore.
+    Restoring,
+}
 
 /// The volume's exclusive lock. The kernel lets go of it with the process (UPG.1).
 pub(crate) struct Lock {
@@ -87,10 +102,23 @@ impl Held {
         path.try_exists().map_err(OpenError::io(path))
     }
 
-    /// How far it is. Refuses one that a later version wrote.
+    /// How far it is. Refuses one that a later version wrote, or that's half restored.
     pub fn status(&self) -> Result<VolumeStatus> {
+        match self.stage()? {
+            Stage::Is(status) => Ok(status),
+            Stage::Restoring => Err(unfinished(&self.dir)),
+        }
+    }
+
+    /// How far it is. Refuses one that a later version wrote.
+    pub fn stage(&self) -> Result<Stage> {
         let path = self.dir.join(FORMAT);
-        match std::fs::read_to_string(&path) {
+        let status = match std::fs::read_to_string(&path) {
+            Ok(text) if restoring(&text) => {
+                let rest = text.lines().filter(|line| line.trim() != RESTORING);
+                let rest: Vec<_> = rest.collect();
+                return read_format(&rest.join("\n")).map(|()| Stage::Restoring);
+            }
             Ok(text) => read_format(&text).map(|()| VolumeStatus::Ready),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // The last that's made before the key is shown.
@@ -105,7 +133,8 @@ impl Held {
                 Err(OpenError::Format("text that isn't".to_owned()))
             }
             Err(e) => Err(OpenError::io(path)(e)),
-        }
+        };
+        status.map(Stage::Is)
     }
 
     /// Makes the keys of a new volume, and gives the one to write down. What an earlier attempt left
@@ -163,8 +192,18 @@ impl Held {
         })
     }
 
-    /// Says that the volume is whole. The last thing that's done to a new one.
+    /// Says that the volume is whole. The last thing that's done to a new one, and to one that's
+    /// restored.
     pub fn finish(&self) -> Result<()> {
+        self.write_format(None)
+    }
+
+    /// Says that it's being restored, until [`finish`](Self::finish).
+    pub fn begin_restoring(&self) -> Result<()> {
+        self.write_format(Some(RESTORING))
+    }
+
+    fn write_format(&self, more: Option<&str>) -> Result<()> {
         let mut text = String::from(
             "# A volume of hopmail-server: mail, sealed. docs/storage/ in its source says how to\n\
              # read it. What follows are the versions of its formats.\n",
@@ -175,11 +214,15 @@ impl Held {
             text.push_str(&version.to_string());
             text.push('\n');
         }
-        write_new(&self.dir.join(FORMAT), text.as_bytes())
+        if let Some(more) = more {
+            text.push_str(more);
+            text.push('\n');
+        }
+        write_small(&self.dir.join(FORMAT), text.as_bytes())
     }
 
     /// The root key, from its mount.
-    fn root(&self) -> Result<RootKey> {
+    pub fn root(&self) -> Result<RootKey> {
         let path = &self.root_key;
         let text = std::fs::read_to_string(path).map_err(OpenError::io(path))?;
         RootKey::from_written(&Zeroizing::new(text)).map_err(OpenError::RootKey)
@@ -193,9 +236,13 @@ impl Held {
             return self.root();
         }
         let root = RootKey::generate().map_err(OpenError::Keyring)?;
-        let written = root.written();
-        write_new(path, written.expose_secret().as_bytes())?;
+        self.write_root(&root)?;
         Ok(root)
+    }
+
+    /// Writes the root key to its mount, where the caller has seen that there's none.
+    pub fn write_root(&self, root: &RootKey) -> Result<()> {
+        write_small(&self.root_key, root.written().expose_secret().as_bytes())
     }
 
     /// The root key and the keyring it opens.
@@ -229,17 +276,18 @@ pub enum Found {
 }
 
 /// Looks at the volume in `dir`, and changes nothing. One that has accounts but no `FORMAT` is an
-/// error: it was made, and isn't to be taken for a new one.
+/// error: it was made, and isn't to be taken for a new one. So is one that's half restored.
 pub fn look(dir: &Path) -> Result<Found> {
     // Looked at first: `FORMAT` is there before any account is.
     let inhabited = inhabited(dir)?;
     let format = dir.join(FORMAT);
-    if !format.try_exists().map_err(OpenError::io(format))? {
-        return if inhabited {
-            Err(OpenError::Accounts)
-        } else {
-            Ok(Found::Unmade)
-        };
+    match std::fs::read(&format) {
+        Ok(text) if restoring(&String::from_utf8_lossy(&text)) => return Err(unfinished(dir)),
+        // What else it says is for whoever takes the volume.
+        Ok(_) => {}
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(OpenError::io(format)(e)),
+        Err(_) if inhabited => return Err(OpenError::Accounts),
+        Err(_) => return Ok(Found::Unmade),
     }
     let path = dir.join(LOCK);
     let file = match File::open(&path) {
@@ -302,6 +350,15 @@ fn check_filesystem(kind: u32) -> Result<()> {
     Ok(())
 }
 
+/// Whether a `FORMAT` says that the volume is half restored.
+fn restoring(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == RESTORING)
+}
+
+fn unfinished(dir: &Path) -> OpenError {
+    OpenError::io(dir.join(FORMAT))(io::Error::other(UNFINISHED))
+}
+
 /// Checks that this build knows every format there is (UPG.5).
 fn read_format(text: &str) -> Result<()> {
     let lines = text.lines().map(str::trim);
@@ -361,8 +418,8 @@ pub(crate) fn make_dir(path: &Path) -> io::Result<()> {
     sync_above(path)
 }
 
-/// Writes a small plain file that isn't there yet, whole or not at all.
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes a small file, whole or not at all. One that's there is replaced in one step.
+pub(crate) fn write_small(path: &Path, bytes: &[u8]) -> Result<()> {
     let write = || {
         let id = u128::from_be_bytes(random_id()?);
         let temporary = path.with_file_name(format!(".tmp-{id:032x}"));

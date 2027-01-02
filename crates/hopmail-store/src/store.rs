@@ -14,6 +14,7 @@ use hopmail_model::{
 
 use crate::account::delivery_key;
 use crate::error::OpenError;
+use crate::restore::{self, BackupCheck, Plan};
 use crate::session::{AccountSession, blocking};
 use crate::time::ROUND;
 use crate::volume::Held;
@@ -52,6 +53,8 @@ struct Shared {
     world: RwLock<Option<Arc<World>>>,
     /// Held while the volume is made.
     making: std::sync::Mutex<()>,
+    /// A backup that was checked and can be restored.
+    plan: std::sync::Mutex<Option<Plan>>,
 }
 
 impl VolumeStore {
@@ -68,12 +71,7 @@ impl VolumeStore {
                 }
                 VolumeStatus::Absent | VolumeStatus::Unconfirmed => None,
             };
-            Ok(Shared {
-                held,
-                parsers,
-                world: RwLock::new(world.map(Arc::new)),
-                making: std::sync::Mutex::new(()),
-            })
+            Ok(Shared::new(held, parsers, world))
         });
         let opened = opened.await;
         let opened = opened.map_err(|e| OpenError::io("")(std::io::Error::other(e)))?;
@@ -95,6 +93,54 @@ impl VolumeStore {
             }
         });
         Ok(Self { shared })
+    }
+
+    /// Takes the volume as it is, to make one or to restore a backup. Nothing on one that's made is
+    /// opened: only [`Volumes`] and the two methods below are of use.
+    pub async fn take(settings: Settings, parsers: Arc<dyn Parsers>) -> Result<Self, OpenError> {
+        let taken = tokio::task::spawn_blocking(move || -> Result<_, OpenError> {
+            let held = Held::take(settings.volume, settings.root_key)?;
+            // One of a later version is neither made nor restored here.
+            held.stage()?;
+            Ok(Shared::new(Arc::new(held), parsers, None))
+        });
+        let taken = taken.await;
+        let taken = taken.map_err(|e| OpenError::io("")(std::io::Error::other(e)))?;
+        Ok(Self {
+            shared: Arc::new(taken?),
+        })
+    }
+
+    /// Checks everything in a backup that was copied to the volume, and changes nothing (BAK.7).
+    /// Needs the recovery key if there's no root key. A volume in use is
+    /// [`AlreadyExists`](Error::AlreadyExists).
+    pub async fn check_backup(&self, recovery_key: Option<&SecretText>) -> Result<BackupCheck> {
+        let (shared, typed) = (self.shared.clone(), recovery_key.cloned());
+        blocking(move || {
+            if shared.world().is_ok() {
+                return Err(Error::AlreadyExists);
+            }
+            let mut plan = shared.plan.lock().unwrap_or_else(PoisonError::into_inner);
+            let (answer, made) = restore::check(&shared.held, typed.as_ref(), Time::now());
+            *plan = made;
+            Ok(answer)
+        })
+        .await
+    }
+
+    /// Restores the backup that was last checked: old tokens and UIDs are void from then on. If not
+    /// all of it can be read, only with `accept_loss`. After an error it's to be checked again.
+    pub async fn restore_backup(&self, accept_loss: bool) -> Result<()> {
+        let shared = self.shared.clone();
+        blocking(move || {
+            let mut plan = shared.plan.lock().unwrap_or_else(PoisonError::into_inner);
+            let plan = plan.take().ok_or(Error::NotReady)?;
+            if plan.loses && !accept_loss {
+                return Err(Error::Damaged);
+            }
+            restore::restore(&shared.held, &plan, Time::now()).map_err(logged)
+        })
+        .await
     }
 
     /// Ends every session and closes every journal, so that the next start has nothing to repair.
@@ -150,6 +196,16 @@ impl VolumeStore {
 }
 
 impl Shared {
+    fn new(held: Arc<Held>, parsers: Arc<dyn Parsers>, world: Option<World>) -> Self {
+        Self {
+            held,
+            parsers,
+            world: RwLock::new(world.map(Arc::new)),
+            making: std::sync::Mutex::new(()),
+            plan: std::sync::Mutex::new(None),
+        }
+    }
+
     fn world(&self) -> Result<Arc<World>> {
         let world = self.world.read().unwrap_or_else(PoisonError::into_inner);
         world.clone().ok_or(Error::NotReady)
